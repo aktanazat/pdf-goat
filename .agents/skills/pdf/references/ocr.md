@@ -17,7 +17,7 @@ pdf-goat --agent convert ocr "$IN" -o "$W/searchable.pdf"
 ```
 
 - `standard` `PDF/A-2u` (or `2b`, or null with a warning), not validated: say so.
-- A warning that says running OCR again moves a file aside: lines may be missing; rerun the same command, up to three more times while it recurs, then report it. A warning that a file was moved aside alone is a repair; that run's text is good.
+- A warning that says running OCR again moves a file aside: lines may be missing; rerun the same command while the warning recurs and the output changes. When two runs in a row give the same missing lines, report those pages. A warning that a file was moved aside alone is a repair; that run's text is good.
 
 ## 3. Check the text layer
 
