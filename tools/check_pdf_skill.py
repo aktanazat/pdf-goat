@@ -214,8 +214,7 @@ DOC_VARS = {
     "create-pdfs": {"MD": "{fx}/memo.md", "CSS": "{fx}/memo.css", "HTML": "{fx}/flyer.html",
                     "IMG1": "{fx}/photo-png/agreement_p001.png",
                     "IMG2": "{fx}/photo-jpg/report_p003.jpg"},
-    "document-properties": {"IN": "{fx}/report.pdf", "ATTACH": "{fx}/notes.csv",
-                            "PDF_PW": "open-sesame"},
+    "document-properties": {"IN": "{fx}/report.pdf", "ATTACH": "{fx}/notes.csv"},
     "office": {"IN": "{fx}/report.pdf"},
 }
 
@@ -627,7 +626,11 @@ def blocks(text):
 
 def run_cmd(line, env):
     """Run one command line as shown; return (status, result or detail)."""
-    proc = subprocess.run(["bash", "-c", line], capture_output=True, text=True, env=env, timeout=1800)
+    # Only the synthetic recipe credential enters a fresh anonymous stdin pipe. The command text,
+    # child environment, outputs and durable recipes never contain a user's password.
+    credential = "skill-check-only" if re.search(r"security (encrypt|decrypt|permissions)\b", line) else None
+    proc = subprocess.run(["bash", "-c", line], input=credential, capture_output=True,
+                          text=True, env=env, timeout=1800)
     try:
         result = json.loads(proc.stdout)
     except json.JSONDecodeError:

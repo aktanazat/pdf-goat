@@ -73,60 +73,172 @@ fn save(doc: &Document, path: &Path) -> Result<(), GoatError> {
 }
 
 pub(crate) fn redact(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+    let find = optional::<String>(matches, "find")?;
+    let pattern = find.map(|find| pdf_text::hit_pattern(find)).transpose()?;
     let src = source(matches)?;
-    let out = output(matches, &src, "redacted", "pdf")?;
-    let find = required::<String>(matches, "find")?;
-    let pattern = pdf_text::hit_pattern(find)?;
     let mut doc = open(&src)?;
+    let digest = match optional::<String>(matches, "if_sha256")? {
+        Some(expected) => goat_common::selection::require_sha256(doc.source_bytes(), expected)?,
+        None => goat_common::selection::sha256(doc.source_bytes()),
+    };
+    let catalog = doc.catalog().map_err(EditError::from)?;
+    let form = doc
+        .resolve_key(&catalog, b"AcroForm")
+        .map_err(EditError::from)?;
+    if let Some(form) = form.as_dict()
+        && doc.resolve_key(form, b"XFA").map_err(EditError::from)? != pdf_core::Object::Null
+    {
+        return Err(GoatError::message(
+            "redact cannot remove XFA form data; this PDF has an XFA form",
+        ));
+    }
+    let page_count = doc.page_count().map_err(EditError::from)?;
+    let mut hits = vec![Vec::new(); page_count];
+    if let Some(regions) = matches.get_many::<String>("region") {
+        for region in regions {
+            let (index, [x0, y0, x1, y1]) = goat_common::selection::coordinates::<4>(region)?;
+            if index >= page_count {
+                return Err(GoatError::message("selected page is outside this PDF"));
+            }
+            let page = doc.page(index).map_err(EditError::from)?;
+            let crop = page
+                .crop_box()
+                .transform(&pdf_interp::unrotated_transform(&page));
+            if x0 < crop.x0 || y0 < crop.y0 || x1 <= x0 || y1 <= y0 || x1 > crop.x1 || y1 > crop.y1
+            {
+                return Err(GoatError::message(
+                    "selected region is outside the unrotated crop box or has no area",
+                ));
+            }
+            hits[index].push(Rect::new(x0, y0, x1, y1));
+        }
+    } else if let Some(pattern) = &pattern {
+        for (index, rects) in hits.iter_mut().enumerate() {
+            *rects = pdf_text::page_hits(&pdf_text::page_words(&doc, index)?, pattern)?;
+        }
+    }
     let mut widgets = Vec::new();
     let mut names = HashSet::new();
-    for index in 0..doc.page_count().map_err(EditError::from)? {
+    for (index, rects) in hits.iter().enumerate() {
+        let page = doc.page(index).map_err(EditError::from)?;
         for widget in pdf_forms::page_widgets(&doc, index)? {
             let object = doc.get(widget).map_err(EditError::from)?;
             let Some(dict) = object.as_dict() else {
                 continue;
             };
-            if matches!(
-                pdf_forms::widget_type(&doc, dict)?,
-                WidgetType::Text | WidgetType::ComboBox
-            ) {
-                let name = pdf_forms::field_full_name(&doc, dict)?;
-                if pattern.is_match(&pdf_forms::field_value_text(&doc, dict)?)? {
-                    names.insert(name.clone());
-                }
-                widgets.push((widget, name));
+            let name = pdf_forms::field_full_name(&doc, dict)?;
+            let selected = if let Some(pattern) = &pattern {
+                matches!(
+                    pdf_forms::widget_type(&doc, dict)?,
+                    WidgetType::Text | WidgetType::ComboBox
+                ) && pattern.is_match(&pdf_forms::field_value_text(&doc, dict)?)?
+            } else {
+                dict.get_array(b"Rect")
+                    .and_then(Rect::from_array)
+                    .is_some_and(|area| {
+                        redact::touches(
+                            area.transform(&pdf_interp::unrotated_transform(&page)),
+                            rects,
+                        )
+                    })
+            };
+            if selected {
+                names.insert(name.clone());
             }
+            widgets.push((widget, name));
         }
     }
-    let hits = (0..doc.page_count().map_err(EditError::from)?)
-        .map(|index| pdf_text::page_hits(&pdf_text::page_words(&doc, index)?, &pattern))
-        .collect::<Result<Vec<_>, GoatError>>()?;
     let fields = widgets
         .iter()
         .filter(|(_, name)| names.contains(name))
         .count();
+    let mut selected_fields: Vec<_> = names.iter().cloned().collect();
+    selected_fields.sort();
+    let count: usize = hits.iter().map(Vec::len).sum();
+    let mut result = receipt("redact", &src, &[]);
+    if let Some(find) = find {
+        result.insert("pattern".into(), find.clone().into());
+    }
+    result.insert("source_sha256".into(), digest.into());
+    result.insert("dry_run".into(), matches.get_flag("dry_run").into());
+    result.insert("redactions".into(), count.into());
+    result.insert("field_redactions".into(), fields.into());
+    result.insert("fields".into(), serde_json::json!(selected_fields));
+    result.insert(
+        "regions".into(),
+        hits.iter()
+            .enumerate()
+            .flat_map(|(index, rects)| {
+                rects.iter().map(
+                    move |r| serde_json::json!({"page":index + 1,"rect":[r.x0,r.y0,r.x1,r.y1]}),
+                )
+            })
+            .collect(),
+    );
+    let shared = (!names.is_empty())
+        .then_some("A selected field is cleared in every widget sharing its full name.");
+    result.insert("warnings".into(), shared.into_iter().chain([
+        "This is region removal, not document sanitization. Unselected content, metadata, bookmarks and attachments need separate review."
+    ]).collect());
+    if matches.get_flag("dry_run") {
+        return Ok(result);
+    }
+    let mut cleared = HashSet::new();
     for (widget, name) in widgets {
-        if names.remove(&name) {
-            // Forms clears inherited values, reset/rich-text copies and every
-            // matching widget appearance; a full rewrite removes stale objects.
+        if names.contains(&name) && cleared.insert(name) {
             pdf_forms::clear_field_value(&mut doc, widget)?;
         }
     }
-    let mut count = 0;
+    if count > 0 {
+        redact::materialize_resources(&mut doc)?;
+    }
     for (index, rects) in hits.iter().enumerate() {
         if !rects.is_empty() {
-            if count == 0 {
-                redact::materialize_resources(&mut doc)?;
-            }
             redact::apply(&mut doc, index, rects, [0.0; 3])?;
-            count += rects.len();
         }
     }
-    save(&doc, &out)?;
-    let mut result = receipt("redact", &src, &[out]);
-    result.insert("pattern".into(), find.clone().into());
-    result.insert("redactions".into(), count.into());
-    result.insert("field_redactions".into(), fields.into());
+    let bytes = doc
+        .save_to_bytes(&SaveOptions {
+            compress_streams: true,
+            object_streams: true,
+            garbage_collect: true,
+            ..SaveOptions::default()
+        })
+        .map_err(EditError::from)?;
+    let reopened = Document::load(bytes).map_err(EditError::from)?;
+    if reopened.page_count().map_err(EditError::from)? != page_count {
+        return Err(GoatError::message(
+            "redacted candidate lost pages when reopened",
+        ));
+    }
+    for index in 0..page_count {
+        let before = doc.page(index).map_err(EditError::from)?;
+        let after = reopened.page(index).map_err(EditError::from)?;
+        if before.crop_box() != after.crop_box()
+            || before.media_box() != after.media_box()
+            || before.rotation() != after.rotation()
+        {
+            return Err(GoatError::message(
+                "redacted candidate changed the page geometry",
+            ));
+        }
+        for widget in pdf_forms::page_widgets(&reopened, index)? {
+            let object = reopened.get(widget).map_err(EditError::from)?;
+            if let Some(field) = object.as_dict()
+                && names.contains(&pdf_forms::field_full_name(&reopened, field)?)
+            {
+                let value = pdf_forms::field_value_text(&reopened, field)?;
+                if !value.is_empty() && value != "Off" {
+                    return Err(GoatError::message(
+                        "selected field value survived redaction",
+                    ));
+                }
+            }
+        }
+    }
+    let out = output(matches, &src, "redacted", "pdf")?;
+    goat_common::paths::write_new(&out, reopened.source_bytes())?;
+    result.insert("outputs".into(), serde_json::json!([out.to_string_lossy()]));
     Ok(result)
 }
 

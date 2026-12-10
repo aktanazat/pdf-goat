@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 clap = { version = "4.6.7", default-features = false, features = ["std", "help", "usage", "error-context"] }
 goat-common = { workspace = true }
+libc = "0.2.189"
 pdf-codec = { workspace = true }
 pdf-core = { workspace = true }
 pdf-crypt = { workspace = true }
@@ -20,6 +21,7 @@ pdf-text = { workspace = true }
 # Python dicts keep insertion order; every JSON object the CLI prints must too.
 serde_json = { version = "1.0.151", features = ["preserve_order"] }
 unicode-normalization = "0.1"
+zeroize = "1.9.0"
 
 [dev-dependencies]
 goat-fixtures = { workspace = true }

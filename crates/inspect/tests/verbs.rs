@@ -4,6 +4,9 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use goat_common::{Ctx, GoatError, Registry};
@@ -40,6 +43,26 @@ fn run(home: &Path, args: &[&str]) -> Result<Map<String, Value>, GoatError> {
         .parse(&args)
         .unwrap_or_else(|failure| panic!("{failure:?}"));
     invocation.run(&Ctx::new(home))
+}
+
+fn with_passwords(
+    home: &Path,
+    args: &[&str],
+    secrets: &[(&str, &[u8])],
+) -> Result<Map<String, Value>, GoatError> {
+    let mut readers = Vec::new();
+    let mut arguments: Vec<String> = args.iter().map(|arg| (*arg).into()).collect();
+    for (flag, bytes) in secrets {
+        let (reader, mut writer) = UnixStream::pair().expect("private credential socket");
+        writer.write_all(bytes).expect("synthetic password");
+        drop(writer);
+        arguments.extend([(*flag).into(), reader.as_raw_fd().to_string()]);
+        readers.push(reader);
+    }
+    run(
+        home,
+        &arguments.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
 }
 
 fn plain_pdf(dir: &Path) -> String {
@@ -172,17 +195,10 @@ fn meta_get_reports_xmp_only_while_the_catalog_has_a_metadata_stream() {
 fn encrypt_then_decrypt_round_trips_and_locked_files_report_the_reference_errors() {
     let dir = tempfile::tempdir().expect("tempdir");
     let src = plain_pdf(dir.path());
-    let encrypted = run(
+    let encrypted = with_passwords(
         dir.path(),
-        &[
-            "security",
-            "encrypt",
-            &src,
-            "--password",
-            "usr",
-            "--owner",
-            "own",
-        ],
+        &["security", "encrypt", &src],
+        &[("--password-fd", b"usr"), ("--owner-fd", b"own")],
     )
     .expect("encrypt succeeds");
     assert_eq!(encrypted["algorithm"], "AES-256");
@@ -218,9 +234,10 @@ fn encrypt_then_decrypt_round_trips_and_locked_files_report_the_reference_errors
         error_text(&object)
     );
 
-    let decrypted = run(
+    let decrypted = with_passwords(
         dir.path(),
-        &["security", "decrypt", &locked, "--password", "usr"],
+        &["security", "decrypt", &locked],
+        &[("--password-fd", b"usr")],
     )
     .expect("decrypt succeeds");
     let open = Document::load(fs::read(output(&decrypted)).expect("decrypted output"))
@@ -235,16 +252,10 @@ fn encrypt_then_decrypt_round_trips_and_locked_files_report_the_reference_errors
 fn permissions_clears_the_flag_bits_the_switches_name() {
     let dir = tempfile::tempdir().expect("tempdir");
     let src = plain_pdf(dir.path());
-    let restricted = run(
+    let restricted = with_passwords(
         dir.path(),
-        &[
-            "security",
-            "permissions",
-            &src,
-            "--owner",
-            "own",
-            "--no-copy",
-        ],
+        &["security", "permissions", &src, "--no-copy"],
+        &[("--owner-fd", b"own")],
     )
     .expect("permissions succeeds");
     assert_eq!(restricted["no_copy"], true);
@@ -258,6 +269,157 @@ fn permissions_clears_the_flag_bits_the_switches_name() {
     assert_eq!(info["needs_password"], false);
     assert_eq!(info["permissions"]["copy"], false);
     assert_eq!(info["permissions"]["print"], true);
+}
+
+#[test]
+fn credential_transport_preserves_raw_bytes_and_wrong_password_never_creates_a_candidate() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = plain_pdf(dir.path());
+    let source_bytes = fs::read(&src).expect("source");
+    let synthetic = b"fixture with space at the end ";
+    let encrypted = with_passwords(
+        dir.path(),
+        &["security", "encrypt", &src],
+        &[
+            ("--password-fd", synthetic),
+            ("--owner-fd", b"separate synthetic owner"),
+        ],
+    )
+    .expect("encrypt through pipes");
+    let locked = output(&encrypted);
+    let wrong = dir.path().join("wrong.pdf");
+    let failure = with_passwords(
+        dir.path(),
+        &[
+            "security",
+            "decrypt",
+            &locked,
+            "-o",
+            wrong.to_str().expect("path"),
+        ],
+        &[("--password-fd", b"fixture with space at the end")],
+    )
+    .expect_err("trailing space must not be trimmed");
+    assert!(!failure.to_string().contains("fixture with space"));
+    assert!(!wrong.exists());
+    let decrypted = with_passwords(
+        dir.path(),
+        &["security", "decrypt", &locked],
+        &[("--password-fd", synthetic)],
+    )
+    .expect("exact bytes decrypt");
+    let before = Document::open(&src).expect("original");
+    let after = Document::open(output(&decrypted)).expect("candidate");
+    assert_eq!(
+        before.page_count().expect("count"),
+        after.page_count().expect("count")
+    );
+    for index in 0..before.page_count().expect("count") {
+        assert_eq!(
+            pdf_text::extract_page(&before, index, pdf_text::TextFlags::TEXT)
+                .expect("before text")
+                .text(),
+            pdf_text::extract_page(&after, index, pdf_text::TextFlags::TEXT)
+                .expect("after text")
+                .text()
+        );
+    }
+    assert_eq!(fs::read(&src).expect("original retained"), source_bytes);
+    assert!(
+        !serde_json::to_string(&encrypted)
+            .expect("receipt")
+            .contains("fixture with space")
+    );
+    assert!(
+        !serde_json::to_string(&goat_common::ledger::ledger_detail(&encrypted))
+            .expect("ledger detail")
+            .contains("synthetic")
+    );
+}
+
+#[test]
+fn encryption_rejects_regular_files_invalid_descriptors_and_existing_outputs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = plain_pdf(dir.path());
+    let file = fs::File::open(&src).expect("non-pipe descriptor");
+    let fd = file.as_raw_fd().to_string();
+    assert!(
+        run(
+            dir.path(),
+            &["security", "encrypt", &src, "--password-fd", &fd]
+        )
+        .expect_err("not a pipe")
+        .to_string()
+        .contains("pipe")
+    );
+    assert!(
+        run(
+            dir.path(),
+            &["security", "encrypt", &src, "--password-fd", "2147483647"]
+        )
+        .expect_err("closed descriptor")
+        .to_string()
+        .contains("not open")
+    );
+    let before = fs::read(&src).expect("source");
+    with_passwords(
+        dir.path(),
+        &["security", "encrypt", &src, "-o", &src],
+        &[("--password-fd", b"synthetic")],
+    )
+    .expect_err("never overwrite the source");
+    assert_eq!(fs::read(&src).expect("source retained"), before);
+    let rejected = dir.path().join("control-character.pdf");
+    with_passwords(
+        dir.path(),
+        &[
+            "security",
+            "encrypt",
+            &src,
+            "-o",
+            rejected.to_str().expect("path"),
+        ],
+        &[("--password-fd", b"do-not-trim-this-newline\n")],
+    )
+    .expect_err(
+        "AES-256 SASLprep rejects a control character; transport must not silently trim it",
+    );
+    assert!(!rejected.exists());
+}
+
+#[test]
+fn a_long_encryption_password_is_read_through_eof() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = plain_pdf(dir.path());
+    let long: Vec<u8> = (0..5000_u32).map(|i| b'a' + (i % 26) as u8).collect();
+    let encrypted = with_passwords(
+        dir.path(),
+        &["security", "encrypt", &src],
+        &[("--password-fd", &long)],
+    )
+    .expect("a 5000-byte password encrypts");
+    with_passwords(
+        dir.path(),
+        &["security", "decrypt", &output(&encrypted)],
+        &[("--password-fd", &long[..127])],
+    )
+    .expect("AES-256 keys on the first 127 bytes, so the reader kept them in order");
+    let mut late = long.clone();
+    late.push(b'\n');
+    let rejected = dir.path().join("late-newline.pdf");
+    with_passwords(
+        dir.path(),
+        &[
+            "security",
+            "encrypt",
+            &src,
+            "-o",
+            rejected.to_str().expect("path"),
+        ],
+        &[("--password-fd", &late)],
+    )
+    .expect_err("SASLprep sees a newline after byte 5000 only when the whole input is read");
+    assert!(!rejected.exists());
 }
 
 #[test]

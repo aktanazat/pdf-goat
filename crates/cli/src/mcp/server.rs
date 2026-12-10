@@ -53,7 +53,10 @@ rest of the command line, one token per item, exactly as the CLI takes it, for e
 as an error carrying pdf-goat's message. PNG and JPEG files in the result's outputs come \
 back as images: the first 4, each at most 5 MiB. A result over 24,000 bytes comes back \
 shortened, with the path of a file that holds all of it. A command that writes replaces \
-an existing -o file; `office run` executes scripts; `setup` downloads models.";
+an existing -o file, except redact, annotate --quad and security encrypt, decrypt and \
+permissions, which refuse one. Those three security commands read passwords from a private \
+pipe that MCP cannot pass, so they fail here. `office run` executes scripts; `setup` \
+downloads models.";
 
 const RENDER: &str = "\
 Render one page to a PNG and return the image, to look at a page or check a change. \

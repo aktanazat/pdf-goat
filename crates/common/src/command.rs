@@ -30,6 +30,7 @@ pub struct Verb {
 struct Traits {
     handler: Handler,
     ledger: bool,
+    exact_flags: bool,
     renamed: Vec<(String, String)>,
     without_default: Vec<String>,
 }
@@ -52,6 +53,7 @@ impl Verb {
             traits: Traits {
                 handler,
                 ledger: true,
+                exact_flags: false,
                 renamed: Vec::new(),
                 without_default: Vec::new(),
             },
@@ -61,6 +63,14 @@ impl Verb {
     /// The same verb, never written to the job ledger.
     pub fn unledgered(mut self) -> Self {
         self.traits.ledger = false;
+        self
+    }
+
+    /// The same verb with argparse's `allow_abbrev=False`: a long flag must be typed in full.
+    /// The root infers abbreviations, and clap propagates that setting to every subcommand,
+    /// so the verb's own command cannot switch it off.
+    pub fn exact_flags(mut self) -> Self {
+        self.traits.exact_flags = true;
         self
     }
 
@@ -264,7 +274,13 @@ impl Cli {
         let mut unrecognized = false;
         loop {
             let error = match self.root.clone().try_get_matches_from(with_program(&args)) {
-                Ok(matches) if !unrecognized => return self.invocation(matches),
+                Ok(matches) if !unrecognized => {
+                    let invocation = self.invocation(matches)?;
+                    if invocation.traits.exact_flags && self.abbreviates_a_flag(&args) {
+                        return Err(usage("unrecognized arguments"));
+                    }
+                    return Ok(invocation);
+                }
                 Ok(_) => return Err(usage("unrecognized arguments")),
                 Err(error) => error,
             };
@@ -335,6 +351,25 @@ impl Cli {
             .filter(|long| long.starts_with(prefix))
             .count()
             > 1
+    }
+
+    /// Whether a `--` option before any `--` separator names no long flag of the commands
+    /// it was parsed under, so clap matched it as an abbreviation.
+    fn abbreviates_a_flag(&self, args: &[OsString]) -> bool {
+        let path = command_path(&self.built, args);
+        args.iter()
+            .map(|arg| arg.to_string_lossy())
+            .take_while(|arg| arg != "--")
+            .any(|arg| {
+                arg.strip_prefix("--").is_some_and(|option| {
+                    let flag = option.split_once('=').map_or(option, |(flag, _)| flag);
+                    !path.iter().any(|command| {
+                        command
+                            .get_arguments()
+                            .any(|known| known.get_long() == Some(flag))
+                    })
+                })
+            })
     }
 
     /// The Python parser's message for a clap error other than help or unknown arguments.

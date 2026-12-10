@@ -262,3 +262,234 @@ fn rotated_pages_use_unrotated_annotation_coordinates() {
     let doc = Document::open(output(&note)).expect("note PDF");
     assert_eq!(doc.page(0).expect("page").rotation(), 90);
 }
+
+#[test]
+fn exact_markup_keeps_every_selected_occurrence_without_marking_matching_words_elsewhere() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let mut builder = PdfBuilder::new();
+    builder
+        .page(612.0, 792.0)
+        .text(120.0, 150.0, "repeat first-page");
+    builder
+        .page(612.0, 792.0)
+        .text(120.0, 150.0, "repeat")
+        .text(120.0, 220.0, "repeat second-range")
+        .set_box("CropBox", [50.0, 100.0, 550.0, 700.0])
+        .rotate(90);
+    let src = builder.save(home.path().join("repeated.pdf"));
+    let bytes = std::fs::read(&src).expect("original bytes");
+    let digest = goat_common::selection::sha256(&bytes);
+    let original = Document::open(&src).expect("original");
+    let first = pdf_text::extract_page(&original, 0, pdf_text::TextFlags::SEARCH_FOR)
+        .expect("first text")
+        .search("repeat");
+    let repeated = pdf_text::extract_page(&original, 1, pdf_text::TextFlags::SEARCH_FOR)
+        .expect("second text")
+        .search("repeat");
+    assert_eq!(first.len(), 1);
+    assert_eq!(repeated.len(), 2);
+    let selected = [(1, repeated[1]), (0, first[0])];
+    let arguments: Vec<_> = selected
+        .iter()
+        .map(|(page, quad)| {
+            format!(
+                "{}:{},{},{},{},{},{},{},{}",
+                page + 1,
+                quad.ul.x,
+                quad.ul.y,
+                quad.ur.x,
+                quad.ur.y,
+                quad.ll.x,
+                quad.ll.y,
+                quad.lr.x,
+                quad.lr.y
+            )
+        })
+        .collect();
+    for (kind, subtype) in [
+        ("highlight", "Highlight"),
+        ("underline", "Underline"),
+        ("strikeout", "StrikeOut"),
+    ] {
+        let out = home.path().join(format!("{kind}.pdf"));
+        let result = run(
+            home.path(),
+            &[
+                "annotate",
+                kind,
+                src.to_str().expect("path"),
+                "--quad",
+                &arguments[0],
+                "--quad",
+                &arguments[1],
+                "--if-sha256",
+                &digest,
+                "-o",
+                out.to_str().expect("path"),
+            ],
+        )
+        .expect("exact selected markup");
+        assert_eq!(result["marks"], 2);
+        assert_eq!(result["source_sha256"], digest);
+        assert_eq!(result["quads"][0]["page"], 2);
+        assert_eq!(result["quads"][1]["page"], 1);
+        let candidate = Document::open(&out).expect("reopen actual candidate bytes");
+        let listed = run(
+            home.path(),
+            &["annotate", "list", out.to_str().expect("path")],
+        )
+        .expect("read back persisted markup");
+        assert_eq!(listed["count"], 2);
+        for (index, quad) in &selected {
+            let page = candidate.page(*index).expect("page");
+            let array = candidate
+                .resolve_key(&page.dict, b"Annots")
+                .expect("annotations");
+            let annotations = array.as_array().expect("annotation array");
+            assert_eq!(
+                annotations.len(),
+                1,
+                "only the selected occurrence on page {}",
+                index + 1
+            );
+            let annotation = candidate
+                .resolve_dict(&annotations[0])
+                .expect("resolve")
+                .expect("annotation");
+            assert_eq!(annotation.get_name(b"Subtype"), Some(subtype.as_bytes()));
+            let actual: Vec<_> = annotation
+                .get_array(b"QuadPoints")
+                .expect("actual quads")
+                .iter()
+                .map(|v| v.as_f64().expect("coordinate"))
+                .collect();
+            let crop = page.crop_box();
+            let expected: Vec<_> = [quad.ul, quad.ur, quad.ll, quad.lr]
+                .iter()
+                .flat_map(|p| [crop.x0 + p.x, crop.y1 - p.y])
+                .collect();
+            assert_eq!(actual.len(), 8);
+            for (a, b) in actual.iter().zip(&expected) {
+                assert!((a - b).abs() < 0.00001, "actual persisted quad {a} != {b}");
+            }
+            let record = listed["annotations"]
+                .as_array()
+                .expect("listed marks")
+                .iter()
+                .find(|record| record["page"].as_u64() == Some((*index + 1) as u64))
+                .expect("selected page");
+            let quads = record["quads"]
+                .as_array()
+                .expect("persisted canonical quads");
+            assert_eq!(quads.len(), 1);
+            let actual = quads[0].as_array().expect("one complete quad");
+            let expected: Vec<_> = [quad.ul, quad.ur, quad.ll, quad.lr]
+                .iter()
+                .flat_map(|p| [p.x, p.y])
+                .collect();
+            assert_eq!(actual.len(), expected.len());
+            for (value, expected) in actual.iter().zip(&expected) {
+                assert!(
+                    (value.as_f64().expect("coordinate") - expected).abs() < 0.00001,
+                    "canonical readback preserves the selected occurrence"
+                );
+            }
+            assert_eq!(
+                pdf_text::extract_page(&candidate, *index, pdf_text::TextFlags::TEXT)
+                    .expect("candidate text")
+                    .text(),
+                pdf_text::extract_page(&original, *index, pdf_text::TextFlags::TEXT)
+                    .expect("original text")
+                    .text()
+            );
+        }
+        assert_eq!(candidate.page(1).expect("rotated page").rotation(), 90);
+        assert_eq!(std::fs::read(&src).expect("original preserved"), bytes);
+    }
+}
+
+#[test]
+fn exact_markup_refuses_stale_source_degenerate_outside_and_truncated_quads() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let src = source(home.path());
+    let digest = goat_common::selection::sha256(&std::fs::read(&src).expect("source"));
+    let out = home.path().join("rejected.pdf");
+    for quad in [
+        "1:1,1,2,1,1,2,2",
+        "3:1,1,2,1,1,2,2,2",
+        "1:1,1,2,1,2,2,1,2",
+        "1:0,0,600,0,0,10,600,10",
+        "1:1,1,1,1,1,1,1,1",
+        "1:NaN,1,2,1,1,2,2,2",
+    ] {
+        run(
+            home.path(),
+            &[
+                "annotate",
+                "highlight",
+                &src,
+                "--quad",
+                quad,
+                "--if-sha256",
+                &digest,
+                "-o",
+                out.to_str().expect("path"),
+            ],
+        )
+        .expect_err("invalid exact geometry");
+        assert!(!out.exists(), "{quad}");
+    }
+    run(
+        home.path(),
+        &[
+            "annotate",
+            "highlight",
+            &src,
+            "--quad",
+            "1:1,1,2,1,1,2,2,2",
+            "--if-sha256",
+            &"0".repeat(64),
+            "-o",
+            out.to_str().expect("path"),
+        ],
+    )
+    .expect_err("stale bytes");
+    assert!(!out.exists());
+}
+
+#[test]
+fn listing_keeps_an_annotation_whose_quadpoints_another_writer_left_incomplete() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let mut builder = PdfBuilder::new();
+    builder.page(200.0, 200.0).text(30.0, 60.0, "marked");
+    let mut doc = builder.build();
+    let mut highlight = pdf_core::Dict::new();
+    highlight.insert("Type", Object::name("Annot"));
+    highlight.insert("Subtype", Object::name("Highlight"));
+    highlight.insert(
+        "Rect",
+        pdf_core::Rect::new(20.0, 130.0, 80.0, 150.0).to_object(),
+    );
+    highlight.insert(
+        "QuadPoints",
+        (0..6)
+            .map(|n| Object::Real(f64::from(n)))
+            .collect::<Vec<_>>(),
+    );
+    let highlight = doc.add(highlight);
+    let mut page = doc.page(0).expect("page");
+    page.dict
+        .insert("Annots", vec![Object::Reference(highlight)]);
+    doc.set(page.id, page.dict);
+    let src = home.path().join("incomplete.pdf");
+    doc.save(&src, &pdf_core::SaveOptions::default())
+        .expect("fixture");
+    let listed = run(
+        home.path(),
+        &["annotate", "list", src.to_str().expect("path")],
+    )
+    .expect("a malformed range does not fail the listing");
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["annotations"][0]["type"], "Highlight");
+    assert!(listed["annotations"][0]["quads"].is_null());
+}

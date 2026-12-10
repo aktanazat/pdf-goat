@@ -1,5 +1,13 @@
 //! `security encrypt|decrypt|permissions|sanitize`.
 
+use std::fs::File;
+use std::io::{ErrorKind, Read};
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::FileTypeExt;
+use std::path::Path;
+
+use zeroize::{Zeroize, Zeroizing};
+
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use goat_common::args::{flag, optional, required};
 use goat_common::{Ctx, GoatError, Registry, Verb};
@@ -16,16 +24,12 @@ pub(crate) fn register(registry: &mut Registry) {
             Command::new("encrypt")
                 .about("encrypt with AES-256")
                 .arg(Arg::new("file").required(true))
-                .arg(
-                    Arg::new("password")
-                        .long("password")
-                        .required(true)
-                        .help("user password"),
-                )
-                .arg(Arg::new("owner").long("owner"))
+                .arg(password_arg("password_fd", "password-fd").required(true))
+                .arg(password_arg("owner_fd", "owner-fd"))
                 .arg(Arg::new("output").short('o').long("output")),
             encrypt,
-        ),
+        )
+        .exact_flags(),
     );
     registry.family_verb(
         "security",
@@ -33,10 +37,11 @@ pub(crate) fn register(registry: &mut Registry) {
             Command::new("decrypt")
                 .about("remove encryption")
                 .arg(Arg::new("file").required(true))
-                .arg(Arg::new("password").long("password").required(true))
+                .arg(password_arg("password_fd", "password-fd").required(true))
                 .arg(Arg::new("output").short('o').long("output")),
             decrypt,
-        ),
+        )
+        .exact_flags(),
     );
     registry.family_verb(
         "security",
@@ -44,8 +49,8 @@ pub(crate) fn register(registry: &mut Registry) {
             Command::new("permissions")
                 .about("restrict printing, copying, or changes")
                 .arg(Arg::new("file").required(true))
-                .arg(Arg::new("owner").long("owner").required(true))
-                .arg(Arg::new("user").long("user").default_value(""))
+                .arg(password_arg("owner_fd", "owner-fd").required(true))
+                .arg(password_arg("user_fd", "user-fd"))
                 .arg(
                     Arg::new("no_print")
                         .long("no-print")
@@ -63,7 +68,8 @@ pub(crate) fn register(registry: &mut Registry) {
                 )
                 .arg(Arg::new("output").short('o').long("output")),
             permissions,
-        ),
+        )
+        .exact_flags(),
     );
     registry.family_verb(
         "security",
@@ -79,16 +85,81 @@ pub(crate) fn register(registry: &mut Registry) {
     );
 }
 
+fn password_arg(id: &'static str, long: &'static str) -> Arg {
+    Arg::new(id)
+        .long(long)
+        .value_parser(clap::value_parser!(i32).range(0..))
+        .help("inherited anonymous pipe or socket descriptor containing password bytes through EOF; never a password value")
+}
+
+/// The password bytes on the descriptor `key` names, read through EOF. A buffer that held
+/// them is zeroized before it is freed: growth copies into a larger zeroizing buffer
+/// instead of letting `Vec` reallocate.
+fn password(matches: &ArgMatches, key: &str) -> Result<Zeroizing<Vec<u8>>, GoatError> {
+    let fd = *required::<i32>(matches, key)?;
+    if fd == 1 || fd == 2 {
+        return Err(GoatError::message(
+            "a password descriptor must not be stdout or stderr",
+        ));
+    }
+    // fcntl validates an untrusted numeric descriptor before Rust takes ownership. In contrast,
+    // BorrowedFd::borrow_raw would require the caller to have already proved it is open.
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if duplicate < 0 {
+        return Err(GoatError::message("password descriptor is not open"));
+    }
+    // SAFETY: fcntl returned a new, owned descriptor, closed exactly once by File.
+    let mut file = unsafe { File::from_raw_fd(duplicate) };
+    let kind = file
+        .metadata()
+        .map_err(|_| GoatError::message("cannot inspect password descriptor"))?
+        .file_type();
+    if !kind.is_fifo() && !kind.is_socket() {
+        return Err(GoatError::message(
+            "passwords must arrive through an anonymous pipe or private socket, not a file or terminal",
+        ));
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    let mut chunk = Zeroizing::new([0_u8; 1024]);
+    loop {
+        let read = match file.read(chunk.as_mut_slice()) {
+            Ok(0) => return Ok(bytes),
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(GoatError::message("cannot read password descriptor")),
+        };
+        if bytes.capacity() - bytes.len() < read {
+            let mut grown = Zeroizing::new(Vec::with_capacity(
+                (bytes.len() + read).max(2 * bytes.capacity()),
+            ));
+            grown.extend_from_slice(&bytes);
+            bytes = grown;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+}
+
+fn distinct_descriptors(matches: &ArgMatches, first: &str, second: &str) -> Result<(), GoatError> {
+    if let (Some(a), Some(b)) = (
+        optional::<i32>(matches, first)?,
+        optional::<i32>(matches, second)?,
+    ) && a == b
+    {
+        return Err(GoatError::message("each password needs its own descriptor"));
+    }
+    Ok(())
+}
+
 /// pikepdf's `Permissions()` default: everything but `modify_assembly`.
 const DEFAULT_PERMISSIONS: i32 = -1028;
 /// Every permission bit set, reserved bits 1 and 2 clear.
 const ALL_PERMISSIONS: i32 = -4;
 
-fn aes256(user: &str, owner: &str, permissions: i32) -> Encryption {
+fn aes256(user: &[u8], owner: &[u8], permissions: i32) -> Encryption {
     Encryption::New(NewEncryption {
         method: NewMethod::Aes256,
-        user_password: user.as_bytes().to_vec(),
-        owner_password: owner.as_bytes().to_vec(),
+        user_password: user.to_vec(),
+        owner_password: owner.to_vec(),
         permissions,
         encrypt_metadata: true,
     })
@@ -97,40 +168,66 @@ fn aes256(user: &str, owner: &str, permissions: i32) -> Encryption {
 fn encrypt(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let opened = doc::open_pikepdf(required::<String>(matches, "file")?)?;
     let out = doc::output_path(matches, &opened.display(), "encrypted")?;
-    let password = required::<String>(matches, "password")?;
-    let owner = optional::<String>(matches, "owner")?
-        .filter(|owner| !owner.is_empty())
-        .unwrap_or(password);
-    let options = pdf_core::SaveOptions {
-        encryption: aes256(password, owner, DEFAULT_PERMISSIONS),
+    distinct_descriptors(matches, "password_fd", "owner_fd")?;
+    let password = password(matches, "password_fd")?;
+    if password.is_empty() {
+        return Err(GoatError::message(
+            "encryption requires a nonempty user password",
+        ));
+    }
+    let owner = optional::<i32>(matches, "owner_fd")?
+        .map(|_| self::password(matches, "owner_fd"))
+        .transpose()?;
+    if owner.as_ref().is_some_and(|p| p.is_empty()) {
+        return Err(GoatError::message(
+            "an explicit owner password must not be empty",
+        ));
+    }
+    let owner = owner.as_deref().map(Vec::as_slice).unwrap_or(&password);
+    let mut options = pdf_core::SaveOptions {
+        encryption: aes256(&password, owner, DEFAULT_PERMISSIONS),
         ..doc::pikepdf_save_options()
     };
-    doc::save(&opened.doc, &out, &options)?;
+    save_checked(
+        &opened.doc,
+        &out,
+        &mut options,
+        Some((&password, owner, DEFAULT_PERMISSIONS)),
+    )?;
     let mut result = doc::result("sec-encrypt", opened.inputs(), vec![out]);
     result.insert("algorithm".to_owned(), Value::String("AES-256".to_owned()));
     Ok(result)
 }
 
 fn decrypt(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
-    let password = required::<String>(matches, "password")?;
+    let password = password(matches, "password_fd")?;
     let opened = doc::open_with(
         required::<String>(matches, "file")?,
         Lib::PikePdf,
-        Some(password.as_bytes()),
+        Some(&password),
     )?;
     if opened.doc.needs_password() {
         return Err(doc::invalid_password(&opened.path));
     }
     let out = doc::output_path(matches, &opened.display(), "decrypted")?;
-    doc::save(&opened.doc, &out, &doc::pikepdf_save_options())?;
+    save_checked(&opened.doc, &out, &mut doc::pikepdf_save_options(), None)?;
     Ok(doc::result("sec-decrypt", opened.inputs(), vec![out]))
 }
 
 fn permissions(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let opened = doc::open_pikepdf(required::<String>(matches, "file")?)?;
     let out = doc::output_path(matches, &opened.display(), "restricted")?;
-    let owner = required::<String>(matches, "owner")?;
-    let user = required::<String>(matches, "user")?;
+    distinct_descriptors(matches, "owner_fd", "user_fd")?;
+    let owner = password(matches, "owner_fd")?;
+    if owner.is_empty() {
+        return Err(GoatError::message(
+            "permissions require a nonempty owner password",
+        ));
+    }
+    let user = optional::<i32>(matches, "user_fd")?
+        .map(|_| password(matches, "user_fd"))
+        .transpose()?;
+    let user = user.as_deref().map_or(&[][..], Vec::as_slice);
     let (no_print, no_copy, no_modify) = (
         flag(matches, "no_print")?,
         flag(matches, "no_copy")?,
@@ -146,16 +243,70 @@ fn permissions(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, G
     if no_modify {
         bits &= !(8 | 32 | 256 | 1024);
     }
-    let options = pdf_core::SaveOptions {
-        encryption: aes256(user, owner, bits),
+    let mut options = pdf_core::SaveOptions {
+        encryption: aes256(user, &owner, bits),
         ..doc::pikepdf_save_options()
     };
-    doc::save(&opened.doc, &out, &options)?;
+    save_checked(&opened.doc, &out, &mut options, Some((user, &owner, bits)))?;
     let mut result = doc::result("sec-permissions", opened.inputs(), vec![out]);
     result.insert("no_print".to_owned(), Value::Bool(no_print));
     result.insert("no_copy".to_owned(), Value::Bool(no_copy));
     result.insert("no_modify".to_owned(), Value::Bool(no_modify));
     Ok(result)
+}
+
+fn save_checked(
+    source: &Document,
+    out: &str,
+    options: &mut pdf_core::SaveOptions,
+    passwords: Option<(&[u8], &[u8], i32)>,
+) -> Result<(), GoatError> {
+    let bytes = source.save_to_bytes(options);
+    if let Encryption::New(encryption) = &mut options.encryption {
+        encryption.user_password.zeroize();
+        encryption.owner_password.zeroize();
+    }
+    let mut reopened = Document::load(bytes.map_err(doc::pdf_error)?).map_err(doc::pdf_error)?;
+    if let Some((user, owner, permissions)) = passwords {
+        if !reopened.is_encrypted() {
+            return Err(GoatError::message("candidate encryption is missing"));
+        }
+        reopened
+            .authenticate(user)
+            .map_err(|_| GoatError::message("candidate user password failed readback"))?;
+        if reopened.permissions() != Some(permissions) {
+            return Err(GoatError::message(
+                "candidate permission bits failed readback",
+            ));
+        }
+        reopened
+            .authenticate(owner)
+            .map_err(|_| GoatError::message("candidate owner password failed readback"))?;
+        if owner != user && !reopened.is_owner() {
+            return Err(GoatError::message(
+                "candidate owner credentials failed readback",
+            ));
+        }
+    } else if reopened.is_encrypted() {
+        return Err(GoatError::message("decrypted candidate is still encrypted"));
+    }
+    let count = source.page_count().map_err(doc::pdf_error)?;
+    if reopened.page_count().map_err(doc::pdf_error)? != count {
+        return Err(GoatError::message("candidate page count failed readback"));
+    }
+    for index in 0..count {
+        let before = source.page(index).map_err(doc::pdf_error)?;
+        let after = reopened.page(index).map_err(doc::pdf_error)?;
+        if before.crop_box() != after.crop_box()
+            || before.media_box() != after.media_box()
+            || before.rotation() != after.rotation()
+        {
+            return Err(GoatError::message(
+                "candidate page geometry failed readback",
+            ));
+        }
+    }
+    goat_common::paths::write_new(Path::new(out), reopened.source_bytes())
 }
 
 /// A dictionary that PyMuPDF's scrub prints with `/S /JavaScript` somewhere inside.

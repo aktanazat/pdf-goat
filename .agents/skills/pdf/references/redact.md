@@ -18,8 +18,8 @@ pdf-goat --agent redact "$IN" --find '\d{3}-\d{2}-\d{4}' -o "$W/redacted-1.pdf"
 pdf-goat --agent redact "$W/redacted-1.pdf" --find 'Acme Corp' -o "$W/redacted.pdf"
 ```
 
-- `--find` is a case-insensitive regex over the page's words. A space matches any run of whitespace, line breaks included: `Acme Corp` also finds the name split across two lines.
-- Returns `pattern`, `redactions` (areas removed) and `field_redactions` (form values cleared). `redactions` must be at least the `search` count from step 1; `0` means the pattern missed.
+- `redactions` must be at least the `search` count; `0` means it missed.
+- A selected region: repeat `--region PAGE:X0,Y0,X1,Y1` with `--if-sha256 SHA` (no `--find`); `--dry-run` lists regions first. New output paths only; XFA refused.
 
 ## 3. Prove it
 
@@ -30,8 +30,7 @@ pdf-goat --agent text "$W/redacted.pdf"
 pdf-goat --agent render "$W/redacted.pdf" --pages 1 --dpi 144 --clip 50,115,420,215 --mark 337.8,191.9,404.5,204.8 --mark 197.8,124.6,253.6,137.5 -o "$W/look"
 ```
 
-- Both searches return `count: 0`, and `text` contains neither value: the text is gone, not covered.
-- Open the render: a black box fills each magenta outline (the old rects) and the rest of the line is intact.
+- Searches `count: 0` and `text` lacks both values: necessary, not sufficient for claiming irreversible removal.
 
 ## 4. Clean what redaction does not touch
 
@@ -45,7 +44,7 @@ pdf-goat --agent meta get "$W/clean.pdf"
 
 ## 5. Scans
 
-`redact` finds text only, so a scan needs `ocr.md` first. Set `SCANTEXT` to the OCR'd file:
+Regex needs a text layer (`ocr.md` first); `--region` works on image pixels directly.
 
 ```bash
 pdf-goat --agent redact "$SCANTEXT" --find 'Revenue grew' -o "$W/scan-redacted.pdf"

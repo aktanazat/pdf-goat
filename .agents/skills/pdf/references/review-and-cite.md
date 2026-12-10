@@ -10,9 +10,9 @@ pdf-goat --agent preflight "$IN"
 pdf-goat --agent inspect "$IN"
 ```
 
-- `info`: `pages`, `needs_password` (true: get the password, then `security decrypt`), `has_text` (false: it is a scan, run `ocr.md` first), `has_forms`, `page_sizes_pt`, `metadata`.
-- `preflight`: `risk` and each `findings[].code` (here `untagged` and `missing_language`). Mention findings that matter for the job.
-- `inspect`: one entry per page with `rotation`, `width_pt`, `height_pt`, `annotation_count`, `form_field_count`, `link_count`. It pages 25 at a time; follow `next_page` with `--start-page`.
+- `info`: `pages`, `needs_password`, `has_text` (file-level; false means look at page images, or OCR if searchable text is needed), `has_forms`, `page_sizes_pt`.
+- `preflight`: `risk` and `findings[].code`.
+- `inspect`: per page `rotation`, size, annotation/field/link counts; 25 pages at a time, follow `next_page` with `--start-page`.
 
 ## 2. Read it
 
@@ -58,8 +58,8 @@ pdf-goat --agent annotate note "$W/review-1.pdf" --page 1 --at 196,192 --text "C
 pdf-goat --agent annotate list "$W/review-2.pdf"
 ```
 
-- `annotate highlight` returns `marks`: the number of matches it highlighted. `0` means the text was not found.
-- `annotate list` returns `count` and `annotations[]` with `page`, `type`, `rect`, `content`: here a `Highlight` and a `Text` note with your comment. Highlight rects are padded a few points around the words.
+- `marks: 0` means not found.
+- Only selected occurrences: repeat `--quad PAGE:ULX,ULY,URX,URY,LLX,LLY,LRX,LRY --if-sha256 SHA` instead of `--find`, every selected range, to a new path; compare `annotate list` `quads` with what you sent. Never highlight every match of a repeated quote as the user's selection.
 
 ## 6. Academic transcripts
 
