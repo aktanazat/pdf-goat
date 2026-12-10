@@ -91,10 +91,8 @@ def cases(pdf: Path, small: Path, scratch: Path) -> list[tuple[str, list[str]]]:
                 "security",
                 "encrypt",
                 str(pdf),
-                "--password",
-                "u",
-                "--owner",
-                "o",
+                "--password-fd",
+                "0",
                 "-o",
                 str(out),
             ],
@@ -108,6 +106,8 @@ def run_trial(
     started = time.perf_counter()
     proc = subprocess.run(
         ["/usr/bin/time", "-l", str(CLI), "--agent", *argv],
+        # A harmless benchmark credential travels over a fresh stdin pipe, never argv or env.
+        input="benchmark-only" if argv[:2] == ["security", "encrypt"] else None,
         capture_output=True,
         text=True,
         env=env,
@@ -176,6 +176,9 @@ def bench(
                             _clear_cache(home)
                         for stale in ("diff", "render"):
                             shutil.rmtree(scratch / stale, ignore_errors=True)
+                        if name in {"redact", "sec-encrypt"}:
+                            # These operations intentionally refuse existing candidate outputs.
+                            Path(argv[argv.index("-o") + 1]).unlink(missing_ok=True)
                         try:
                             samples.append(run_trial(argv, env, timeout))
                         except subprocess.TimeoutExpired:

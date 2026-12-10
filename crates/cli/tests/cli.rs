@@ -158,3 +158,93 @@ fn office_rejects_a_non_positive_timeout_and_ledgers_the_failure() {
     let (_, body) = run(home.path(), &["jobs", "--limit", "-1"]);
     assert_eq!(body["count"], 3, "a negative limit lists every row");
 }
+
+#[test]
+fn encryption_uses_a_real_private_stdin_pipe_without_echoing_or_ledgering_the_credential() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let home = home();
+    let mut builder = goat_fixtures::PdfBuilder::new();
+    builder
+        .page(200.0, 200.0)
+        .text(30.0, 60.0, "Harmless encryption fixture");
+    let source = builder.save(home.path().join("source.pdf"));
+    let encrypted = home.path().join("encrypted.pdf");
+    let synthetic = b"not-a-real-credential-7Qx ";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pdf-goat"))
+        .args(["--agent", "security", "encrypt"])
+        .arg(&source)
+        .args(["--password-fd", "0", "-o"])
+        .arg(&encrypted)
+        .env("PDF_GOAT_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("real CLI child");
+    let mut input = child.stdin.take().expect("anonymous pipe");
+    input.write_all(synthetic).expect("synthetic credential");
+    drop(input);
+    let output = child.wait_with_output().expect("complete output");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let body: Value = serde_json::from_slice(&output.stdout).expect("receipt");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["algorithm"], "AES-256");
+    assert!(encrypted.exists());
+    for bytes in [
+        &output.stdout,
+        &output.stderr,
+        &std::fs::read(home.path().join("ledger.db")).expect("actual job ledger"),
+    ] {
+        assert!(
+            !bytes
+                .windows(synthetic.len() - 1)
+                .any(|part| part == &synthetic[..synthetic.len() - 1])
+        );
+    }
+    let (_, locked) = run(
+        home.path(),
+        &["preflight", encrypted.to_str().expect("path")],
+    );
+    assert_eq!(locked["needs_password"], true);
+}
+
+#[test]
+fn removed_password_value_flags_are_not_accepted_as_descriptor_abbreviations() {
+    for (verb, flag) in [
+        ("encrypt", "--password"),
+        ("decrypt", "--password"),
+        ("permissions", "--owner"),
+    ] {
+        let home = home();
+        let (code, body) = run(
+            home.path(),
+            &["security", verb, "does-not-need-to-exist.pdf", flag, "1234"],
+        );
+        assert_eq!(code, 1);
+        assert_eq!(
+            body["verb"], "pdf-goat",
+            "obsolete flag must fail parsing, not reach the file or descriptor"
+        );
+        assert!(!home.path().join("ledger.db").exists());
+        let (code, body) = run(
+            home.path(),
+            &[
+                "security",
+                verb,
+                "does-not-need-to-exist.pdf",
+                flag,
+                "private-fixture-only",
+            ],
+        );
+        assert_eq!(code, 1);
+        assert!(!body.to_string().contains("private-fixture-only"));
+        assert!(!home.path().join("ledger.db").exists());
+    }
+}

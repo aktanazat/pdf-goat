@@ -1726,6 +1726,7 @@ dependencies = [
  "clap",
  "goat-common",
  "goat-fixtures",
+ "libc",
  "pdf-codec",
  "pdf-core",
  "pdf-crypt",
@@ -1734,6 +1735,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]
