@@ -261,6 +261,56 @@ fn deletion_preserves_remaining_order_and_source() {
 }
 
 #[test]
+fn page_deletion_removes_the_page_content_and_refuses_an_empty_document() {
+    let case = Case::new();
+    let input = case.text(
+        "page-removal.pdf",
+        &["keep-one", "remove-page-body", "keep-three"],
+    );
+    let original = std::fs::read(&input).expect("original bytes");
+    let out = case.path("candidate.pdf");
+    case.run(&[
+        "delete",
+        &input,
+        "--pages",
+        "1-3",
+        "-o",
+        out.to_str().expect("path"),
+    ])
+    .expect_err("every page cannot be removed");
+    assert!(!out.exists());
+    let result = case
+        .run(&[
+            "delete",
+            &input,
+            "--pages",
+            "2",
+            "-o",
+            out.to_str().expect("path"),
+        ])
+        .expect("delete");
+    let candidate = case.output(&result);
+    assert_eq!(candidate.page_count().expect("count"), 2);
+    assert_eq!(labels(&candidate), ["keep-one", "keep-three"]);
+    for id in candidate.object_ids() {
+        let object = candidate.get(id).expect("object");
+        if let Some(stream) = object.as_stream() {
+            let bytes = candidate
+                .decode_stream(stream)
+                .expect("decode remaining object")
+                .data;
+            assert!(
+                !bytes
+                    .windows(b"remove-page-body".len())
+                    .any(|part| part == b"remove-page-body"),
+                "removed page stream remained reachable"
+            );
+        }
+    }
+    assert_eq!(std::fs::read(&input).expect("original unchanged"), original);
+}
+
+#[test]
 fn deletion_disables_removed_outline_targets_and_keeps_surviving_links() {
     let case = Case::new();
     let input = linked(&case);
