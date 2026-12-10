@@ -45,10 +45,10 @@ pdf-goat --agent render "$IN" --pages 1 --dpi 144 --clip 50,180,420,215 --mark 1
 
 ```bash
 pdf-goat --agent setup status
-pdf-goat --agent search "$IN" "monthly fee" --meaning --limit 3
+pdf-goat --agent search "$IN" "monthly fee" --meaning
 ```
 
-- `installed: false`: run `pdf-goat --agent setup meaning` once (~30 MB). Scores only rank: read the hit text.
+- `installed: false`: run `pdf-goat --agent setup meaning` once (~30 MB). Scores only rank: read every ranked hit's text until the scores stop being relevant.
 
 ## 5. Mark up a review
 

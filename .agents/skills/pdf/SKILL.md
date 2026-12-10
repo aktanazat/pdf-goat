@@ -17,7 +17,7 @@ pdf-goat --agent info "$IN"
 ```
 
 - One JSON object back: `ok`, `inputs`, `outputs` (every file written), command fields; failure is exit 1 with `error` (report as written).
-- `capabilities <family or command>` gives `schemas` with every argument: read it before an unfamiliar command. `pdf-goat --agent jobs --limit 5` shows recent runs.
+- `capabilities <family or command>` gives `schemas` with every argument: read it before an unfamiliar command. `pdf-goat --agent jobs` shows recent runs (the last 20; raise `--limit` to see as many as you need).
 
 MCP (`pdf-goat-mcp`; omp `xd://mcp__pdf_goat_capabilities`, `_run`, `_render`):
 

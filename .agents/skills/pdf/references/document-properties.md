@@ -78,7 +78,9 @@ pdf-goat --agent render "$W/smaller.pdf" --pages 1 --dpi 96 -o "$W/smaller-look"
 
 ```bash
 pdf-goat --agent count "$IN"
-pdf-goat --agent inspect "$IN" --limit 1
+pdf-goat --agent inspect "$IN"
 pdf-goat --agent get fonts "$IN"
 pdf-goat --agent get object "$IN" catalog
 ```
+
+- `inspect` pages 25 at a time: follow `next_page` with `--start-page` until it is gone.
