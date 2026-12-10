@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::GoatError;
@@ -322,6 +323,29 @@ pub fn mkdir_parents(path: &Path) -> Result<(), GoatError> {
         Err(_) if path.is_dir() => Ok(()),
         Err(error) => Err(GoatError::os(&error, path)),
     }
+}
+
+/// Publish a complete candidate without replacing a source, symlink, hard link, or older output.
+/// The caller has already validated the serialized bytes. A failed write removes only the file
+/// this invocation created; an existing destination is never opened for writing.
+pub fn write_new(path: &Path, bytes: &[u8]) -> Result<(), GoatError> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| GoatError::os(&error, path))?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        if let Err(cleanup) = fs::remove_file(path) {
+            return Err(GoatError::message(format!(
+                "candidate write failed ({error}); incomplete output cleanup failed at {} ({cleanup})",
+                path.display()
+            )));
+        }
+        return Err(GoatError::os(&error, path));
+    }
+    Ok(())
 }
 
 /// `AtomicOutput`: write the sibling `{path}.part`, then [`commit`](Self::commit) renames it

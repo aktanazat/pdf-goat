@@ -12,6 +12,7 @@ pub mod parse;
 pub mod paths;
 pub mod pool;
 pub mod py;
+pub mod selection;
 pub mod textcache;
 
 pub use command::{Cli, Handler, Invocation, ParseFailure, Registry, Verb};
