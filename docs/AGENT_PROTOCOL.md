@@ -101,6 +101,73 @@ Every passage on the selected pages is scored and returned in score order. There
 
 Meaning search never reaches the network and never truncates a passage. Upstream Model2Vec inference stops at 512 tokens by default; a passage longer than that is embedded whole here, so a dense page contributes its last paragraph as well as its first. The model has to be on disk first: `setup meaning` downloads the pinned revision, checks every file against a recorded size and SHA-256, and writes progress to stderr; `setup status` reports what is installed. A search with the model absent, or with the optional dependencies absent, fails with the command or the install line that fixes it.
 
+### Standalone source-bound removal and markup
+
+`redact FILE --region PAGE:X0,Y0,X1,Y1 --if-sha256 SHA [-o OUTPUT]`
+removes actual content in an explicit region. `--region` is repeatable across
+pages; it cannot be combined with `--find`. Page numbers are one-based positions
+in the exact input bytes, not durable live page IDs. The full SHA-256 is required
+for regions and checked against the bytes loaded by this invocation. Coordinates
+use the unrotated crop-local frame below, including `/UserUnit`. Invalid, reversed,
+empty, nonfinite, or out-of-page regions fail rather than being clipped.
+
+`redact --dry-run` returns every selected `{page, rect}`, the source digest, and
+affected full field names without writing a candidate. Shared field values and
+appearances are cleared at every widget with the same full name. `redact` refuses
+a document with XFA form data, with `--find` or `--region`.
+Region removal uses the existing glyph, image-sample, hidden-content and nested
+form rewriter; it is not a black-overlay substitute. Intersected annotations,
+their popups and replies are removed. This does not sanitize unselected content,
+metadata, bookmarks or attachments. A successful command alone is not the full
+redaction proof: independently inspect extraction, decoded objects and images,
+rendered pixels, and re-OCR the affected pages before disclosing the result.
+
+`annotate highlight|underline|strikeout FILE --quad PAGE:ULX,ULY,URX,URY,LLX,LLY,LRX,LRY
+--if-sha256 SHA [-o OUTPUT]` marks exact selected ranges without searching for the
+same words elsewhere. Repeat `--quad` for every range, including ranges on other
+pages. The points must be a nonempty convex quad in the same canonical frame.
+`--find` and `--pages` are mutually exclusive with exact quads. The host retains
+its original page-occurrence IDs, UTF-16 ranges and full quote; it supplies actual
+selection geometry rather than assuming the native and Rust text indexes agree.
+The receipt lists all input quads, and `annotate list` independently reads each
+annotation's actual persisted `quads` in canonical coordinates.
+
+Redaction and exact-quad markup reopen the serialized candidate before publishing.
+They refuse an existing destination, including source aliases, and create the new
+file readable only by its owner (mode 0600), as the security commands below do.
+Page deletion continues to use `delete --pages`; it removes pages from the page
+tree and garbage-collects the rewrite, and refuses removal of every page. Page
+organization is not a promise to remove all copies of sensitive data from
+document metadata or form structures.
+
+### Standalone encryption credentials
+
+`security encrypt` and `security decrypt` require `--password-fd FD`.
+Encryption optionally takes a distinct `--owner-fd FD`; without it the user
+password also serves as the owner password. `security permissions` requires
+`--owner-fd FD` and optionally takes a distinct `--user-fd FD`. Its absent user
+password remains empty. An explicitly empty owner or encryption user password
+is refused. The former password-value flags are removed, not accepted as aliases:
+these three commands take a long flag only as typed in full, so `--password 3` is
+not read as `--password-fd 3`.
+
+The host supplies a private inherited pipe/socket and closes its writer after
+the raw password bytes. The descriptor number, not the password, goes on argv.
+Input is read through EOF and is not trimmed. The PDF algorithm's existing
+password normalization still applies: AES-256 applies SASLprep and uses the first
+127 bytes of the result; a prohibited control character such as a newline is
+rejected, not silently removed.
+Files, terminals, stdout/stderr and invalid descriptors are refused. Transport and
+save-option credential buffers are zeroized after use. Neither environment variables nor returned or
+ledgered objects carry the credential. Certificate-signing transport is separate
+and unchanged by this contract.
+
+Each security candidate is reopened and authenticated with the supplied user and
+owner credentials; encryption/permission bits, page count and geometry are checked
+before a new destination is created. Decryption likewise reopens without encryption.
+The ordinary MCP `run` adapter does not provide a private credential descriptor;
+callers must use an existing host-owned private pipe, not put passwords in MCP args.
+
 ### Standalone Office commands
 
 `office run SCRIPT --input FILE [-o OUTPUT]` runs a trusted local Python script
@@ -131,7 +198,7 @@ recalculation through `document.calculateAll()`. Exported PDFs use the existing
 
 ### Rectangle coordinates
 
-Every `rect` a result carries is `[x0, y0, x1, y1]` in points on the page's crop box, measured from its top-left corner with y increasing downward. `/Rotate` is ignored: a page rotated 90 or 270 degrees returns the same rectangle it returns unrotated, because extraction reads the unrotated page. To place a rectangle in PDF user space, the space of `/MediaBox`, `/CropBox` and an annotation `/Rect`, add the crop box origin and flip once about the crop box top: `pdf_x = crop.x0 + x` and `pdf_y = crop.y1 - y`, where `crop` is the page's `/CropBox`, or its `/MediaBox` when the page sets no crop box. Two shortcuts are wrong: flipping about the displayed page height misses a cropped or origin-shifted page, and inverting MuPDF's page transformation matrix misses a page that combines an offset crop box with a nonzero `/Rotate`. Search rectangles are unions of cached word boxes rounded to 0.1 pt; `get text-blocks` reports the extractor's own block box unrounded, and the two agree within that rounding.
+Every `rect` a result carries is `[x0, y0, x1, y1]` in points on the page's crop box, measured from its top-left corner with y increasing downward. `/Rotate` is ignored: a page rotated 90 or 270 degrees returns the same rectangle it returns unrotated, because extraction reads the unrotated page. To place a rectangle in PDF user space, the space of `/MediaBox`, `/CropBox` and an annotation `/Rect`, undo `/UserUnit` and flip once about the crop box top: `pdf_x = crop.x0 + x / unit` and `pdf_y = crop.y1 - y / unit`, where `unit` is `/UserUnit` (normally 1) and `crop` is the page's `/CropBox`, or its `/MediaBox` when the page sets no crop box. Two shortcuts are wrong: flipping about the displayed page height misses a cropped or origin-shifted page, and inverting MuPDF's page transformation matrix misses a page that combines an offset crop box with a nonzero `/Rotate`. Search rectangles are unions of cached word boxes rounded to 0.1 pt; `get text-blocks` reports the extractor's own block box unrounded, and the two agree within that rounding.
 
 `edit add-text --at x,y` and `edit add-image --rect x0,y0,x1,y1` take positions in this frame, so a `search` rectangle can be used as given: `--at` is the start of the text's baseline, and `add-text --fit --rect x0,y0,x1,y1` draws the text at the largest size that fits the rectangle, no larger than `--size` when that is given. Both results carry `page` and `bbox`, the drawn box in the same frame. For text, `bbox` is the union of the new glyphs' extraction boxes rounded to 0.1 pt, which is what `search` returns for that text; for an image it is the box the image fills after keeping its aspect ratio and centring it in `--rect` (all of `--rect` with `--stretch`; the upright box around the turned image with `--rotate`). `--pages` draws on each listed page in the order given: `page` and `bbox` then describe the first, and `placements` lists `{page, bbox}` for every page drawn, one entry without `--pages`. `add-text` also reports `font`, the PostScript name of the face it drew with, and `size`, the font size it drew at, rounded to 0.01 pt.
 
