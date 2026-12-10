@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use clap::{Arg, ArgMatches, Command};
+use clap::{Arg, ArgAction, ArgMatches, Command};
 use goat_common::args::{float_value, int_value, optional, required};
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use pdf_core::{Dict, Document, Matrix, Object, Point, Rect};
@@ -676,7 +676,7 @@ fn strikeout(matches: &ArgMatches, _: &Ctx) -> ResultMap {
 }
 fn markup(matches: &ArgMatches, kind: &str) -> ResultMap {
     let (mut doc, source) = open(required::<String>(matches, "file")?, "pymupdf")?;
-    let find = required::<String>(matches, "find")?;
+    let find = optional::<String>(matches, "find")?;
     let ink = color_arg(
         matches,
         "color",
@@ -686,114 +686,227 @@ fn markup(matches: &ArgMatches, kind: &str) -> ResultMap {
             &[1.0, 0.0, 0.0]
         },
     )?;
-    let pages = goat_common::parse::page_indices(
-        optional::<String>(matches, "pages")?.map(String::as_str),
-        doc.page_count().map_err(error)?,
-    )?;
-    let mut marks = 0;
-    for index in pages {
-        let inverse = crate::page_transform(&mut doc.page(index).map_err(error)?)
+    let mut selected = Vec::new();
+    let digest = if let Some(quads) = matches.get_many::<String>("quad") {
+        let digest = goat_common::selection::require_sha256(
+            doc.source_bytes(),
+            required::<String>(matches, "if_sha256")?,
+        )?;
+        let page_count = doc.page_count().map_err(error)?;
+        for value in quads {
+            let (index, coordinates) = goat_common::selection::coordinates::<8>(value)?;
+            if index >= page_count {
+                return Err(GoatError::message("selected page is outside this PDF"));
+            }
+            let page = doc.page(index).map_err(error)?;
+            let crop = page
+                .crop_box()
+                .transform(&pdf_interp::unrotated_transform(&page));
+            let points = [
+                Point::new(coordinates[0], coordinates[1]),
+                Point::new(coordinates[2], coordinates[3]),
+                Point::new(coordinates[4], coordinates[5]),
+                Point::new(coordinates[6], coordinates[7]),
+            ];
+            if points
+                .iter()
+                .any(|p| p.x < crop.x0 || p.y < crop.y0 || p.x > crop.x1 || p.y > crop.y1)
+            {
+                return Err(GoatError::message(
+                    "selected quad is outside the unrotated crop box",
+                ));
+            }
+            let perimeter = [points[0], points[1], points[3], points[2]];
+            let crosses = [0, 1, 2, 3].map(|i| {
+                let a = perimeter[i];
+                let b = perimeter[(i + 1) % 4];
+                let c = perimeter[(i + 2) % 4];
+                (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+            });
+            if !crosses.iter().all(|n| n.is_finite() && *n > 0.0)
+                && !crosses.iter().all(|n| n.is_finite() && *n < 0.0)
+            {
+                return Err(GoatError::message(
+                    "selected quad must be a nonempty convex UL,UR,LL,LR range",
+                ));
+            }
+            selected.push((index, points));
+        }
+        Some(digest)
+    } else {
+        let find =
+            find.ok_or_else(|| GoatError::message("choose --find or exact --quad geometry"))?;
+        let pages = goat_common::parse::page_indices(
+            optional::<String>(matches, "pages")?.map(String::as_str),
+            doc.page_count().map_err(error)?,
+        )?;
+        for index in pages {
+            for quad in
+                pdf_text::extract_page(&doc, index, pdf_text::TextFlags::SEARCH_FOR)?.search(find)
+            {
+                selected.push((index, [quad.ul, quad.ur, quad.ll, quad.lr]));
+            }
+        }
+        None
+    };
+    for (index, points) in &selected {
+        let inverse = crate::page_transform(&mut doc.page(*index).map_err(error)?)
             .invert()
             .ok_or_else(|| GoatError::value_error("invalid page transform"))?;
-        let hits =
-            pdf_text::extract_page(&doc, index, pdf_text::TextFlags::SEARCH_FOR)?.search(find);
-        for quad in hits {
-            let points = [quad.ul, quad.ur, quad.ll, quad.lr].map(|p| p.transform(&inverse));
-            let [ul, ur, ll, lr] = points;
-            let height = ((ul.x - ll.x).powi(2) + (ul.y - ll.y).powi(2)).sqrt();
-            let mut rect = expanded(bounds(&points), height / 16.0);
-            let mut resources = Dict::new();
-            let mut content = if kind == "highlight" {
-                let norm = ((lr.x - ll.x).powi(2) + (lr.y - ll.y).powi(2)).sqrt();
-                let multiplier = if norm == 0.0 {
-                    0.0
-                } else {
-                    height / 4.2425 / norm
-                };
-                let (x, y) = ((lr.x - ll.x) * multiplier, (lr.y - ll.y) * multiplier);
-                let mll = Point::new(ll.x - x - y, ll.y - y + x);
-                let mul = Point::new(ul.x - x + y, ul.y - y - x);
-                let mlr = Point::new(lr.x + x - y, lr.y + y + x);
-                let mur = Point::new(ur.x + x + y, ur.y + y - x);
-                rect = rect.union(&bounds(&[mll, mul, mlr, mur]));
-                let mut state = Dict::new();
-                state.insert("BM", Object::name("Multiply"));
-                let mut gs = Dict::new();
-                gs.insert("H", state);
-                resources.insert("ExtGState", gs);
-                format!(
-                    "q\n/H gs\n/H gs\n{}{} m\n{} {} {} c\n{} l\n{} {} {} c\nf\n\nQ\n",
-                    color(&ink, false),
-                    point_string(ll),
-                    point_string(mll),
-                    point_string(mul),
-                    point_string(ul),
-                    point_string(ur),
-                    point_string(mur),
-                    point_string(mlr),
-                    point_string(lr)
-                )
-                .into_bytes()
-            } else {
-                let t = if kind == "underline" {
-                    1.0 / 7.0
-                } else {
-                    3.0 / 7.0
-                };
-                let a = Point::new(ll.x + (ul.x - ll.x) * t, ll.y + (ul.y - ll.y) * t);
-                let b = Point::new(lr.x + (ur.x - lr.x) * t, lr.y + (ur.y - lr.y) * t);
-                format!(
-                    "{}{} w\n{} m\n{} l\nS\n",
-                    color(&ink, true),
-                    mu(height / 16.0),
-                    point_string(a),
-                    point_string(b)
-                )
-                .into_bytes()
-            };
-            let mut d = annotation(
-                &doc,
-                index,
-                match kind {
-                    "highlight" => "Highlight",
-                    "underline" => "Underline",
-                    _ => "StrikeOut",
-                },
-                rect,
-            )?;
-            d.insert("C", numbers(&ink));
-            d.insert(
-                "QuadPoints",
-                numbers(&points.iter().flat_map(|p| [p.x, p.y]).collect::<Vec<_>>()),
-            );
-            if kind == "highlight" {
-                d.insert("BM", Object::name("Multiply"));
-            }
-            add(
-                &mut doc,
-                index,
-                d,
-                rect,
-                std::mem::take(&mut content),
-                resources,
-            )?;
-            marks += 1;
-        }
+        add_markup(
+            &mut doc,
+            *index,
+            points.map(|p| p.transform(&inverse)),
+            kind,
+            &ink,
+        )?;
     }
-    let output = output(matches, &source, kind, "pdf")?;
-    save(&doc, &output, true)?;
+    let path = output(matches, &source, kind, "pdf")?;
+    if digest.is_some() {
+        let bytes = doc
+            .save_to_bytes(&pdf_core::SaveOptions {
+                compress_streams: true,
+                object_streams: true,
+                garbage_collect: true,
+                encryption: pdf_core::Encryption::Remove,
+                ..pdf_core::SaveOptions::default()
+            })
+            .map_err(error)?;
+        let reopened = Document::load(bytes).map_err(error)?;
+        if reopened.page_count().map_err(error)? != doc.page_count().map_err(error)? {
+            return Err(GoatError::message(
+                "annotated candidate lost pages when reopened",
+            ));
+        }
+        goat_common::paths::write_new(&path, reopened.source_bytes())?;
+    } else {
+        save(&doc, &path, true)?;
+    }
     let mut result = result(
         &format!("annot-{kind}"),
         &source,
-        vec![output.to_string_lossy().into_owned()],
+        vec![path.to_string_lossy().into_owned()],
     );
-    result.insert("find".into(), json!(find));
-    result.insert("marks".into(), json!(marks));
+    if let Some(find) = find {
+        result.insert("find".into(), json!(find));
+    }
+    if let Some(digest) = digest {
+        result.insert("source_sha256".into(), json!(digest));
+    }
+    result.insert("marks".into(), json!(selected.len()));
+    result.insert("quads".into(), selected.iter().map(|(index, points)| {
+        json!({"page":index + 1,"quad":points.iter().flat_map(|p| [p.x,p.y]).collect::<Vec<_>>()})
+    }).collect());
     Ok(result)
+}
+
+fn add_markup(
+    doc: &mut Document,
+    index: usize,
+    points: [Point; 4],
+    kind: &str,
+    ink: &[f64],
+) -> Result<(), GoatError> {
+    let [ul, ur, ll, lr] = points;
+    let height = ((ul.x - ll.x).powi(2) + (ul.y - ll.y).powi(2)).sqrt();
+    let mut rect = expanded(bounds(&points), height / 16.0);
+    let mut resources = Dict::new();
+    let content = if kind == "highlight" {
+        let norm = ((lr.x - ll.x).powi(2) + (lr.y - ll.y).powi(2)).sqrt();
+        let multiplier = if norm == 0.0 {
+            0.0
+        } else {
+            height / 4.2425 / norm
+        };
+        let (x, y) = ((lr.x - ll.x) * multiplier, (lr.y - ll.y) * multiplier);
+        let mll = Point::new(ll.x - x - y, ll.y - y + x);
+        let mul = Point::new(ul.x - x + y, ul.y - y - x);
+        let mlr = Point::new(lr.x + x - y, lr.y + y + x);
+        let mur = Point::new(ur.x + x + y, ur.y + y - x);
+        rect = rect.union(&bounds(&[mll, mul, mlr, mur]));
+        let mut state = Dict::new();
+        state.insert("BM", Object::name("Multiply"));
+        let mut gs = Dict::new();
+        gs.insert("H", state);
+        resources.insert("ExtGState", gs);
+        format!(
+            "q\n/H gs\n/H gs\n{}{} m\n{} {} {} c\n{} l\n{} {} {} c\nf\n\nQ\n",
+            color(ink, false),
+            point_string(ll),
+            point_string(mll),
+            point_string(mul),
+            point_string(ul),
+            point_string(ur),
+            point_string(mur),
+            point_string(mlr),
+            point_string(lr)
+        )
+        .into_bytes()
+    } else {
+        let t = if kind == "underline" {
+            1.0 / 7.0
+        } else {
+            3.0 / 7.0
+        };
+        let a = Point::new(ll.x + (ul.x - ll.x) * t, ll.y + (ul.y - ll.y) * t);
+        let b = Point::new(lr.x + (ur.x - lr.x) * t, lr.y + (ur.y - lr.y) * t);
+        format!(
+            "{}{} w\n{} m\n{} l\nS\n",
+            color(ink, true),
+            mu(height / 16.0),
+            point_string(a),
+            point_string(b)
+        )
+        .into_bytes()
+    };
+    let mut d = annotation(
+        doc,
+        index,
+        match kind {
+            "highlight" => "Highlight",
+            "underline" => "Underline",
+            _ => "StrikeOut",
+        },
+        rect,
+    )?;
+    d.insert("C", numbers(ink));
+    d.insert(
+        "QuadPoints",
+        numbers(&points.iter().flat_map(|p| [p.x, p.y]).collect::<Vec<_>>()),
+    );
+    if kind == "highlight" {
+        d.insert("BM", Object::name("Multiply"));
+    }
+    add(doc, index, d, rect, content, resources)
 }
 
 fn listed(subtype: &[u8]) -> bool {
     !matches!(subtype, b"Link" | b"Popup" | b"Widget")
+}
+/// `QuadPoints` in the search frame, `[x1, y1, ..., x4, y4]` per range. Another writer's
+/// array can be malformed, and viewers then fall back to `/Rect`: `None` unless it holds
+/// whole ranges of finite numbers.
+fn quads(value: &Object, matrix: &Matrix) -> Option<Vec<Vec<f64>>> {
+    let (ranges, []) = value.as_array()?.as_chunks::<8>() else {
+        return None;
+    };
+    ranges
+        .iter()
+        .map(|range| {
+            range
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[x, y]| {
+                    let x = x.as_f64().filter(|x| x.is_finite())?;
+                    let y = y.as_f64().filter(|y| y.is_finite())?;
+                    let point = Point::new(x, y).transform(matrix);
+                    Some([point.x, point.y])
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|points| points.concat())
+        })
+        .collect()
 }
 fn list(matches: &ArgMatches, _: &Ctx) -> ResultMap {
     let (doc, source) = open(required::<String>(matches, "file")?, "pymupdf")?;
@@ -811,7 +924,12 @@ fn list(matches: &ArgMatches, _: &Ctx) -> ResultMap {
             let rect = crate::annotation_rect(&d, page.rotation(), &matrix);
             let content = text(&doc.resolve_key(&d, b"Contents").map_err(error)?);
             let author = text(&doc.resolve_key(&d, b"T").map_err(error)?);
-            items.push(json!({"page":index+1,"type":String::from_utf8_lossy(subtype),"rect":rect_json(rect,1),"content":if content.is_empty(){Value::Null}else{json!(content)},"author":if author.is_empty(){Value::Null}else{json!(author)}}));
+            let mut item = json!({"page":index+1,"type":String::from_utf8_lossy(subtype),"rect":rect_json(rect,1),"content":if content.is_empty(){Value::Null}else{json!(content)},"author":if author.is_empty(){Value::Null}else{json!(author)}});
+            if let Some(quads) = quads(&doc.resolve_key(&d, b"QuadPoints").map_err(error)?, &matrix)
+            {
+                item["quads"] = json!(quads);
+            }
+            items.push(item);
         }
     }
     let mut result = result("annot-list", &source, Vec::new());
@@ -916,10 +1034,14 @@ pub(crate) fn register(registry: &mut Registry) {
         registry.family_verb(
             "annotate",
             Verb::new(
-                out(option(
-                    option(required_arg(base(name, help), "find"), "pages"),
-                    "color",
-                )),
+                out(base(name, help)
+                    .arg(Arg::new("find").long("find").required_unless_present("quad").conflicts_with("quad"))
+                    .arg(Arg::new("pages").long("pages").conflicts_with("quad"))
+                    .arg(Arg::new("quad").long("quad").action(ArgAction::Append).requires("if_sha256")
+                        .help("repeatable page:ulx,uly,urx,ury,llx,lly,lrx,lry in unrotated crop-local points; no text search"))
+                    .arg(Arg::new("if_sha256").long("if-sha256").requires("quad")
+                        .help("exact SHA-256 of the selected input bytes"))
+                    .arg(Arg::new("color").long("color"))),
                 handler,
             ),
         );
