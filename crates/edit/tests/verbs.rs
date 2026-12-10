@@ -691,3 +691,226 @@ fn hidden_forms_and_inline_images_are_removed_where_the_visible_word_was_redacte
     assert!(neighbour_survives);
     assert!(words(&reopened).iter().any(|word| word == "unrelated"));
 }
+
+#[test]
+fn exact_region_redaction_is_pinned_and_removes_only_the_selected_page_occurrence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut builder = PdfBuilder::new();
+    builder
+        .page(612.0, 792.0)
+        .text(120.0, 150.0, "repeated keep-one");
+    builder
+        .page(612.0, 792.0)
+        .text(120.0, 150.0, "drop-only repeated keep-two")
+        .set_box("CropBox", [50.0, 100.0, 550.0, 700.0])
+        .rotate(90);
+    let src = builder.save(dir.path().join("selected.pdf"));
+    let before = fs::read(&src).expect("original bytes");
+    let digest = goat_common::selection::sha256(&before);
+    let original = Document::open(&src).expect("original PDF");
+    let hit = pdf_text::extract_page(&original, 1, TextFlags::WORDS)
+        .expect("page text")
+        .words()
+        .into_iter()
+        .find(|word| word.text == "drop-only")
+        .expect("selected occurrence")
+        .rect;
+    let region = format!("2:{},{},{},{}", hit.x0, hit.y0, hit.x1, hit.y1);
+    let out = dir.path().join("candidate.pdf");
+    let args = [
+        "redact",
+        src.to_str().expect("path"),
+        "--region",
+        &region,
+        "--if-sha256",
+        &digest,
+        "-o",
+        out.to_str().expect("path"),
+    ];
+    let preview = run(dir.path(), &[args.as_slice(), &["--dry-run"]].concat()).expect("preview");
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["outputs"], serde_json::json!([]));
+    assert_eq!(
+        preview["regions"],
+        serde_json::json!([{"page":2,"rect":[hit.x0,hit.y0,hit.x1,hit.y1]}])
+    );
+    assert!(!out.exists(), "preview must not publish a candidate");
+    let receipt = run(dir.path(), &args).expect("remove selected region");
+    assert_eq!(receipt["source_sha256"], digest);
+    let candidate = Document::open(&out).expect("independent reopen");
+    assert_eq!(candidate.page_count().expect("pages"), 2);
+    assert_eq!(words(&candidate), ["repeated", "keep-one"]);
+    assert_eq!(
+        pdf_text::extract_page(&candidate, 1, TextFlags::WORDS)
+            .expect("page two")
+            .words()
+            .into_iter()
+            .map(|w| w.text)
+            .collect::<Vec<_>>(),
+        ["repeated", "keep-two"]
+    );
+    assert_eq!(
+        candidate.page(1).expect("page").crop_box(),
+        original.page(1).expect("page").crop_box()
+    );
+    assert_eq!(candidate.page(1).expect("page").rotation(), 90);
+    assert_streams_omit(&candidate, b"drop-only");
+    assert_eq!(fs::read(&src).expect("untouched original"), before);
+    let existing = fs::read(&out).expect("accepted candidate");
+    run(dir.path(), &args).expect_err("must not overwrite an existing candidate");
+    assert_eq!(fs::read(&out).expect("candidate retained"), existing);
+}
+
+#[test]
+fn exact_region_redaction_rejects_stale_and_invalid_geometry_without_writing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = fixture(dir.path(), "safe");
+    let bytes = fs::read(&src).expect("source");
+    let digest = goat_common::selection::sha256(&bytes);
+    let out = dir.path().join("rejected.pdf");
+    for region in [
+        "0:1,2,3,4",
+        "2:1,2,3,4",
+        "1:10,10,5,20",
+        "1:0,0,613,792",
+        "1:0,0,1,2,3",
+        "1:NaN,0,1,2",
+    ] {
+        run(
+            dir.path(),
+            &[
+                "redact",
+                &src,
+                "--region",
+                region,
+                "--if-sha256",
+                &digest,
+                "-o",
+                out.to_str().expect("path"),
+            ],
+        )
+        .expect_err("invalid exact target must fail");
+        assert!(!out.exists(), "{region}");
+    }
+    run(
+        dir.path(),
+        &[
+            "redact",
+            &src,
+            "--region",
+            "1:0,0,100,100",
+            "--if-sha256",
+            &"0".repeat(64),
+            "-o",
+            out.to_str().expect("path"),
+        ],
+    )
+    .expect_err("changed source must fail");
+    assert!(!out.exists());
+    assert_eq!(fs::read(&src).expect("retained input"), bytes);
+}
+
+#[test]
+fn rectangle_removal_deletes_image_samples_annotations_and_replies_not_just_a_cover() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut builder = PdfBuilder::new();
+    builder.page(200.0, 200.0).image_rgb(
+        [20.0, 20.0, 120.0, 120.0],
+        10,
+        10,
+        &[12, 34, 56].repeat(100),
+    );
+    let mut doc = builder.build();
+    let mut note = Dict::new();
+    note.insert("Type", Object::name("Annot"));
+    note.insert("Subtype", Object::name("Text"));
+    note.insert(
+        "Rect",
+        pdf_core::Rect::new(25.0, 165.0, 35.0, 175.0).to_object(),
+    );
+    note.insert("Contents", Object::text("remove-note-body"));
+    let note = doc.add(note);
+    let mut reply = Dict::new();
+    reply.insert("Type", Object::name("Annot"));
+    reply.insert("Subtype", Object::name("Text"));
+    reply.insert(
+        "Rect",
+        pdf_core::Rect::new(150.0, 25.0, 170.0, 45.0).to_object(),
+    );
+    reply.insert("IRT", note);
+    reply.insert("Contents", Object::text("remove-reply-body"));
+    let reply = doc.add(reply);
+    let mut page = doc.page(0).expect("page");
+    page.dict.insert(
+        "Annots",
+        vec![Object::Reference(note), Object::Reference(reply)],
+    );
+    doc.set(page.id, page.dict);
+    let src = dir.path().join("pixels.pdf");
+    doc.save(&src, &pdf_core::SaveOptions::default())
+        .expect("synthetic source");
+    let digest = goat_common::selection::sha256(&fs::read(&src).expect("source"));
+    let result = run(
+        dir.path(),
+        &[
+            "redact",
+            src.to_str().expect("path"),
+            "--region",
+            "1:20,20,70,70",
+            "--if-sha256",
+            &digest,
+        ],
+    )
+    .expect("actual rectangle removal");
+    let candidate = Document::open(output(&result)).expect("candidate");
+    assert_streams_omit(&candidate, b"remove-note-body");
+    assert_streams_omit(&candidate, b"remove-reply-body");
+    let images: Vec<_> = candidate
+        .object_ids()
+        .into_iter()
+        .filter_map(|id| {
+            let object = candidate.get(id).expect("object");
+            let stream = object.as_stream()?;
+            (stream.dict.get_name(b"Subtype") == Some(b"Image")).then(|| {
+                candidate
+                    .decode_stream(stream)
+                    .expect("actual image samples")
+                    .data
+            })
+        })
+        .collect();
+    assert_eq!(images.len(), 1, "no retained original image copy");
+    assert_eq!(
+        &images[0][(2 * 10 + 2) * 3..(2 * 10 + 2) * 3 + 3],
+        &[255, 255, 255]
+    );
+    assert_eq!(
+        &images[0][(8 * 10 + 8) * 3..(8 * 10 + 8) * 3 + 3],
+        &[12, 34, 56]
+    );
+}
+
+#[test]
+fn redaction_never_writes_over_its_input_or_an_existing_output() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = fixture(dir.path(), "secret-value unrelated");
+    let original = fs::read(&src).expect("source bytes");
+    run(
+        dir.path(),
+        &["redact", &src, "--find", "secret-value", "-o", &src],
+    )
+    .expect_err("the only unredacted copy must survive");
+    assert_eq!(fs::read(&src).expect("source after"), original);
+    let existing = dir.path().join("existing.pdf");
+    fs::write(&existing, b"earlier result").expect("existing output");
+    let existing = existing.to_str().expect("path");
+    run(
+        dir.path(),
+        &["redact", &src, "--find", "secret-value", "-o", existing],
+    )
+    .expect_err("an earlier output must survive");
+    assert_eq!(
+        fs::read(existing).expect("existing after"),
+        b"earlier result"
+    );
+}

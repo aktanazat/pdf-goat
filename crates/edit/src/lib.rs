@@ -4,9 +4,10 @@
 //! covered vector segments, and saves a garbage-collected full rewrite. Effective
 //! page resources are materialized before editing so ancestor dictionaries cannot
 //! retain the old form streams. Hidden optional content is included in removal.
-//! Matched text/combo fields are cleared through `pdf_forms`, including inherited
-//! values, reset defaults, rich text and every shared widget appearance. This
-//! intentionally fixes the Python path's appearance-only field clearing.
+//! Matched text/combo fields, or with `--region` every field whose widget a region
+//! touches, are cleared through `pdf_forms`, including inherited values, reset defaults,
+//! rich text and every shared widget appearance. This intentionally fixes the Python
+//! path's appearance-only field clearing. A document with XFA form data is refused.
 //!
 //! The matcher searches page words and field values, not arbitrary metadata or
 //! attachments. Table exports follow pdfplumber's default ruled-table extraction.
@@ -93,13 +94,17 @@ pub fn register(registry: &mut Registry) {
     let output = || Arg::new("output").short('o').long("output");
     registry.command(Verb::new(
         Command::new("redact")
-            .about("redact words matching a regular expression")
+            .about("remove text and image content at matched words or exact selected regions")
             .arg(file())
             .arg(
-                Arg::new("find").long("find").required(true).help(
-                    "case-insensitive regex over the page's words; the same matcher as search",
-                ),
+                Arg::new("find").long("find").required_unless_present("region")
+                    .conflicts_with("region").help("case-insensitive regex over the page's words"),
             )
+            .arg(Arg::new("region").long("region").action(ArgAction::Append)
+                .requires("if_sha256").help("repeatable page:x0,y0,x1,y1 in unrotated crop-local points"))
+            .arg(Arg::new("if_sha256").long("if-sha256").help("exact SHA-256 of the selected input bytes"))
+            .arg(Arg::new("dry_run").long("dry-run").action(ArgAction::SetTrue)
+                .help("return every selected region and affected shared field without writing a PDF"))
             .arg(output()),
         commands::redact,
     ));

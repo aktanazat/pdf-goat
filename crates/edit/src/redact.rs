@@ -216,21 +216,26 @@ pub(crate) fn apply(
     Ok(())
 }
 
-fn remove_annotations(doc: &Document, page: &mut Dict, rects: &[Rect]) -> Result<(), EditError> {
+fn remove_annotations(
+    doc: &mut Document,
+    page: &mut Dict,
+    rects: &[Rect],
+) -> Result<(), EditError> {
     let value = doc.resolve_key(page, b"Annots")?;
     let Some(annots) = value.as_array() else {
         return Ok(());
     };
     let mut remove = HashSet::new();
-    for annot in annots {
+    let mut positions = HashSet::new();
+    for (index, annot) in annots.iter().enumerate() {
         let value = doc.resolve(annot)?;
         if let Some(dict) = value.as_dict() {
-            let removable = matches!(
-                dict.get_name(b"Subtype"),
-                Some(b"Link" | b"FreeText" | b"Redact")
-            );
+            // Widget values and every shared appearance are cleared by the form owner first.
             let area = dict.get_array(b"Rect").and_then(Rect::from_array);
-            if removable && area.is_some_and(|area| touches(area, rects)) {
+            if dict.get_name(b"Subtype") != Some(b"Widget")
+                && area.is_some_and(|area| touches(area, rects))
+            {
+                positions.insert(index);
                 if let Some(reference) = annot.as_reference() {
                     remove.insert(reference);
                 }
@@ -240,14 +245,45 @@ fn remove_annotations(doc: &Document, page: &mut Dict, rects: &[Rect]) -> Result
             }
         }
     }
+    // Replies and popups can carry the removed note's contents outside its visible rectangle.
+    loop {
+        let previous = remove.len();
+        for (index, annot) in annots.iter().enumerate() {
+            let value = doc.resolve(annot)?;
+            if let Some(dict) = value.as_dict()
+                && [b"IRT".as_slice(), b"Parent"]
+                    .iter()
+                    .any(|key| dict.get_ref(key).is_some_and(|id| remove.contains(&id)))
+            {
+                positions.insert(index);
+                if let Some(reference) = annot.as_reference() {
+                    remove.insert(reference);
+                }
+                if let Some(popup) = dict.get_ref(b"Popup") {
+                    remove.insert(popup);
+                }
+            }
+        }
+        if remove.len() == previous {
+            break;
+        }
+    }
     page.insert(
         "Annots",
         annots
             .iter()
-            .filter(|annot| !annot.as_reference().is_some_and(|r| remove.contains(&r)))
-            .cloned()
+            .enumerate()
+            .filter(|(index, annot)| {
+                !positions.contains(index)
+                    && !annot.as_reference().is_some_and(|id| remove.contains(&id))
+            })
+            .map(|(_, annot)| annot.clone())
             .collect::<Vec<_>>(),
     );
+    // Structure-tree object references must not keep detached annotation bodies recoverable.
+    for id in remove {
+        doc.set(id, Object::Null);
+    }
     Ok(())
 }
 
