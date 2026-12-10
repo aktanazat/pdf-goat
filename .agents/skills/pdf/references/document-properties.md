@@ -48,19 +48,18 @@ pdf-goat --agent accessibility check "$W/a11y.pdf"
 
 ## 5. Passwords and permissions
 
+Each credential command reads the password from a fresh private stdin pipe the host writes and closes; `0` is a descriptor, not a password. Never put it in argv, env or MCP args (MCP `run` has no pipe). No trimming and newline rejected, so write the bytes without one; outputs must be new paths.
+
 ```bash
-pdf-goat --agent security encrypt "$W/meta.pdf" --password "$PDF_PW" -o "$W/locked.pdf"
+pdf-goat --agent security encrypt "$W/meta.pdf" --password-fd 0 -o "$W/locked.pdf"
 pdf-goat --agent preflight "$W/locked.pdf"
-pdf-goat --agent security decrypt "$W/locked.pdf" --password "$PDF_PW" -o "$W/unlocked.pdf"
+pdf-goat --agent security decrypt "$W/locked.pdf" --password-fd 0 -o "$W/unlocked.pdf"
 pdf-goat --agent info "$W/unlocked.pdf"
-pdf-goat --agent security permissions "$W/meta.pdf" --owner "$PDF_PW" --no-print --no-copy -o "$W/restricted.pdf"
+pdf-goat --agent security permissions "$W/meta.pdf" --owner-fd 0 --no-print --no-copy -o "$W/restricted.pdf"
 pdf-goat --agent info "$W/restricted.pdf"
 ```
 
-- Keep the password in an environment variable (`PDF_PW` here) and never print it.
-- `security encrypt`: `algorithm` `AES-256`; `--owner` sets a separate owner password. On the locked file `info`, `text` and `inspect` fail, and `preflight` returns `needs_password: true` with `risk: "unknown"`.
-- `security decrypt` returns `ok`; `info` on the result shows `encrypted: false` and the page count. A wrong password fails with `PasswordError: …: invalid password`.
-- `security permissions` returns `no_print`, `no_copy`, `no_modify`; the file opens without a password and `info` `permissions` shows `print` and `copy` false. Readers are trusted to honour these flags; they are not protection.
+- Permission flags rely on readers honouring them; they are not protection.
 
 ## 6. Size and damage
 

@@ -8,7 +8,7 @@
 pdf-goat --agent info "$IN"
 ```
 
-- `has_text: false` means the pages are images only: `search`, `text` and `redact` find nothing until OCR. If `has_text` is true, OCR only with `--force` (it redoes the text layer).
+- `has_text: false`: no text layer. An existing layer is redone only with `--force`.
 
 ## 2. OCR
 
