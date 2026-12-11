@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use goat_common::GoatError;
 use pdf_core::{Dict, Document, ObjRef, Object};
 
-use crate::appearance::{child_dict, dict};
+use crate::appearance::{child_dict, dict, store_child};
 use crate::{error, field_full_name, page_widgets, update_widget_appearance};
 
 const MAX_DEPTH: usize = 128;
@@ -85,6 +85,62 @@ pub fn clear_field_value(doc: &mut Document, widget: ObjRef) -> Result<(), GoatE
     }
     for id in widgets {
         update_widget_appearance(doc, id)?;
+    }
+    Ok(())
+}
+
+/// Take `widgets` out of the field tree before their annotations are deleted.
+///
+/// Each widget leaves its parent's `/Kids`, or `/AcroForm /Fields` when it is
+/// a field itself, and a field left without kids leaves its own parent the
+/// same way, up the tree. Fields that go are nulled, so a stray reference
+/// cannot keep their values, and are dropped from `/CO`. Deleting the widget
+/// annotations themselves is the caller's.
+pub fn detach_widgets(doc: &mut Document, widgets: &HashSet<ObjRef>) -> Result<(), GoatError> {
+    let mut removed = widgets.clone();
+    let mut pending: Vec<_> = widgets.iter().copied().collect();
+    while let Some(id) = pending.pop() {
+        let Some(parent) = dict(doc, &Object::Reference(id))?.get_ref(b"Parent") else {
+            continue;
+        };
+        let mut field = dict(doc, &Object::Reference(parent))?;
+        let kids = doc.resolve_key(&field, b"Kids").map_err(error)?;
+        let kept: Vec<_> = kids
+            .as_array()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|kid| !kid.as_reference().is_some_and(|kid| removed.contains(&kid)))
+            .cloned()
+            .collect();
+        if kept.is_empty() {
+            if removed.insert(parent) {
+                pending.push(parent);
+            }
+        } else {
+            store_child(doc, &mut field, "Kids", Object::Array(kept));
+            doc.set(parent, field);
+        }
+    }
+    let catalog_id = doc.catalog_ref().map_err(error)?;
+    let mut catalog = doc.catalog().map_err(error)?;
+    let mut acro = child_dict(doc, &catalog, b"AcroForm")?;
+    if !acro.is_empty() {
+        for key in ["Fields", "CO"] {
+            let list = doc.resolve_key(&acro, key.as_bytes()).map_err(error)?;
+            if let Some(items) = list.as_array() {
+                let kept: Vec<_> = items
+                    .iter()
+                    .filter(|item| !item.as_reference().is_some_and(|id| removed.contains(&id)))
+                    .cloned()
+                    .collect();
+                store_child(doc, &mut acro, key, Object::Array(kept));
+            }
+        }
+        store_child(doc, &mut catalog, "AcroForm", Object::Dict(acro));
+        doc.set(catalog_id, catalog);
+    }
+    for id in removed.difference(widgets) {
+        doc.set(*id, Object::Null);
     }
     Ok(())
 }

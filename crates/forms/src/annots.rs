@@ -761,7 +761,11 @@ fn markup(matches: &ArgMatches, kind: &str) -> ResultMap {
             &ink,
         )?;
     }
-    let path = output(matches, &source, kind, "pdf")?;
+    let path = if digest.is_some() {
+        goat_common::paths::new_output(&crate::forms::requested(matches, &source, kind, "pdf")?)?
+    } else {
+        output(matches, &source, kind, "pdf")?
+    };
     if digest.is_some() {
         let bytes = doc
             .save_to_bytes(&pdf_core::SaveOptions {
@@ -921,7 +925,7 @@ fn list(matches: &ArgMatches, _: &Ctx) -> ResultMap {
             if !listed(subtype) {
                 continue;
             }
-            let rect = crate::annotation_rect(&d, page.rotation(), &matrix);
+            let rect = crate::annotation_rect(&doc, &d, page.rotation(), &matrix)?;
             let content = text(&doc.resolve_key(&d, b"Contents").map_err(error)?);
             let author = text(&doc.resolve_key(&d, b"T").map_err(error)?);
             let mut item = json!({"page":index+1,"type":String::from_utf8_lossy(subtype),"rect":rect_json(rect,1),"content":if content.is_empty(){Value::Null}else{json!(content)},"author":if author.is_empty(){Value::Null}else{json!(author)}});

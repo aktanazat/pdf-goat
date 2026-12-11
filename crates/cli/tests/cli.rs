@@ -248,3 +248,187 @@ fn removed_password_value_flags_are_not_accepted_as_descriptor_abbreviations() {
         assert!(!home.path().join("ledger.db").exists());
     }
 }
+
+/// Runs `pdf-goat --agent args...` with `input` on a private stdin pipe.
+fn piped(home: &Path, args: &[&str], input: &[u8]) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pdf-goat"))
+        .arg("--agent")
+        .args(args)
+        .env("PDF_GOAT_HOME", home)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("real CLI child");
+    let mut stdin = child.stdin.take().expect("anonymous pipe");
+    std::io::Write::write_all(&mut stdin, input).expect("input");
+    drop(stdin);
+    child.wait_with_output().expect("complete output")
+}
+
+fn source_pdf(home: &Path) -> String {
+    let mut builder = goat_fixtures::PdfBuilder::new();
+    builder
+        .page(200.0, 200.0)
+        .text(30.0, 60.0, "secret-value harmless fixture");
+    builder
+        .save(home.join("source.pdf"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn assert_nowhere(home: &Path, output: &std::process::Output, secret: &str) {
+    for bytes in [&output.stdout, &output.stderr] {
+        assert!(
+            !String::from_utf8_lossy(bytes).contains(secret),
+            "{secret} was echoed"
+        );
+    }
+    if let Ok(ledger) = std::fs::read(home.join("ledger.db")) {
+        assert!(
+            !ledger
+                .windows(secret.len())
+                .any(|part| part == secret.as_bytes()),
+            "{secret} was ledgered"
+        );
+    }
+}
+
+#[test]
+fn signing_takes_no_abbreviated_password_flag_and_echoes_no_value_given_for_one() {
+    let home = home();
+    let source = source_pdf(home.path());
+    let identity = home.path().join("identity.p12");
+    std::fs::write(&identity, b"read only after the password").expect("p12 stand-in");
+    let secret = "Hunter2-review-secret-7Qx";
+    for flag in ["--password", "--password-env"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pdf-goat"))
+            .args(["--agent", "security", "sign", &source, "--p12"])
+            .arg(&identity)
+            .args([flag, secret])
+            .env("PDF_GOAT_HOME", home.path())
+            .output()
+            .expect("run pdf-goat");
+        assert_eq!(output.status.code(), Some(1), "{flag}");
+        let body: Value = serde_json::from_slice(&output.stdout).expect("JSON error");
+        assert_eq!(body["ok"], false, "{flag}");
+        assert_nowhere(home.path(), &output, secret);
+    }
+}
+
+#[test]
+fn a_password_saslprep_refuses_is_named_nowhere_in_output_or_the_ledger() {
+    let home = home();
+    let source = source_pdf(home.path());
+    let encrypted = home.path().join("encrypted.pdf");
+    let output = piped(
+        home.path(),
+        &[
+            "security",
+            "encrypt",
+            &source,
+            "--password-fd",
+            "0",
+            "-o",
+            encrypted.to_str().expect("path"),
+        ],
+        b"bell\x07-ZqMarker-7Qx",
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let body: Value = serde_json::from_slice(&output.stdout).expect("JSON error");
+    assert!(
+        body["error"]
+            .as_str()
+            .expect("message")
+            .contains("SASLprep"),
+        "{body}"
+    );
+    assert!(
+        home.path().join("ledger.db").exists(),
+        "the failure is recorded"
+    );
+    for part in ["U+0007", "u0007", "ZqMarker"] {
+        assert_nowhere(home.path(), &output, part);
+    }
+    assert!(!encrypted.exists());
+}
+
+#[test]
+fn encryption_refuses_a_dangling_symlink_at_the_output_without_following_it() {
+    let home = home();
+    let source = source_pdf(home.path());
+    let link = home.path().join("encrypted.pdf");
+    let elsewhere = home.path().join("elsewhere");
+    std::os::unix::fs::symlink(elsewhere.join("deep").join("planted.pdf"), &link)
+        .expect("dangling link");
+    let output = piped(
+        home.path(),
+        &[
+            "security",
+            "encrypt",
+            &source,
+            "--password-fd",
+            "0",
+            "-o",
+            link.to_str().expect("path"),
+        ],
+        b"fixture-password",
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        !elsewhere.exists(),
+        "nothing is created where the link points"
+    );
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .expect("the link stays")
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn a_redaction_cut_short_leaves_nothing_at_the_output_and_can_run_again() {
+    let home = home();
+    // Samples that do not compress keep the candidate far past a one-block file size limit.
+    let samples: Vec<u8> = (0..64 * 64 * 3_u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let mut builder = goat_fixtures::PdfBuilder::new();
+    builder
+        .page(612.0, 792.0)
+        .text(72.0, 72.0, "secret-value unrelated")
+        .image_rgb([300.0, 300.0, 400.0, 400.0], 64, 64, &samples);
+    let source = builder.save(home.path().join("source.pdf"));
+    let out = home.path().join("redacted.pdf");
+    // SIGXFSZ ends the process in the middle of writing the candidate.
+    let cut = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("ulimit -f 1; exec \"$0\" --agent redact \"$1\" --find secret-value -o \"$2\"")
+        .arg(env!("CARGO_BIN_EXE_pdf-goat"))
+        .arg(&source)
+        .arg(&out)
+        .env("PDF_GOAT_HOME", home.path())
+        .output()
+        .expect("run under a file size limit");
+    assert!(!cut.status.success());
+    assert!(
+        std::fs::symlink_metadata(&out).is_err(),
+        "a write cut short leaves nothing at -o"
+    );
+    let (code, body) = run(
+        home.path(),
+        &[
+            "redact",
+            source.to_str().expect("path"),
+            "--find",
+            "secret-value",
+            "-o",
+            out.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code, 0, "{body}");
+    let (code, opened) = run(home.path(), &["preflight", out.to_str().expect("path")]);
+    assert_eq!(code, 0, "{opened}");
+    assert_eq!(opened["ok"], true);
+}

@@ -91,6 +91,59 @@ pub(crate) fn redact(
     Ok(Some(Stream::new(dict, pixels.rgb)))
 }
 
+/// Whether `image`, drawn through `ctm`, still paints a sample that
+/// [`redact`] would blank for `rects`: a colour or alpha sample other than
+/// white and opaque, or a painted stencil sample.
+pub(crate) fn residue(image: &PdfImage, ctm: Matrix, rects: &[Rect]) -> Result<bool, EditError> {
+    let rects = rects
+        .iter()
+        .copied()
+        .filter(|rect| intersects(ctm, *rect))
+        .collect::<Vec<_>>();
+    if rects.is_empty() {
+        return Ok(false);
+    }
+    let inverse = ctm
+        .invert()
+        .ok_or_else(|| EditError::Message("cannot read a singular image transform".into()))?;
+    if image.is_mask() {
+        let pixels = image.decode_stencil()?;
+        return painted(
+            &pixels.data,
+            pixels.width,
+            pixels.height,
+            1,
+            inverse,
+            &rects,
+            |c| c >= 128,
+        );
+    }
+    let pixels = image.decode_rgb()?;
+    if painted(
+        &pixels.rgb,
+        pixels.width,
+        pixels.height,
+        3,
+        inverse,
+        &rects,
+        |c| c != 255,
+    )? {
+        return Ok(true);
+    }
+    match pixels.alpha {
+        Some(alpha) => painted(
+            &alpha.data,
+            alpha.width,
+            alpha.height,
+            1,
+            inverse,
+            &rects,
+            |c| c != 255,
+        ),
+        None => Ok(false),
+    }
+}
+
 /// Separating-axis test of a transformed image square and an axis-aligned area.
 pub(crate) fn intersects(ctm: Matrix, rect: Rect) -> bool {
     let image = [
@@ -137,14 +190,31 @@ fn dictionary(width: u32, height: u32) -> Dict {
     dict
 }
 
-fn blank(
-    data: &mut [u8],
+/// The samples each rectangle covers, as `(x0..x1, y0..y1)` sample ranges of a
+/// `width` by `height` image whose unit square `inverse` maps device space to.
+fn spans(
+    width: u32,
+    height: u32,
+    inverse: Matrix,
+    rects: &[Rect],
+) -> impl Iterator<Item = (std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let transform = inverse.concat(&Matrix::scale(f64::from(width), f64::from(height)));
+    rects.iter().filter_map(move |rect| {
+        let r = rect.transform(&transform);
+        let x0 = (r.x0 + 0.001).floor().clamp(0.0, f64::from(width)) as usize;
+        let x1 = (r.x1 - 0.001).ceil().clamp(0.0, f64::from(width)) as usize;
+        // ImageEvent.ctm already maps top-down image rows, unlike a raw Do CTM.
+        let y0 = (r.y0 + 0.001).floor().clamp(0.0, f64::from(height)) as usize;
+        let y1 = (r.y1 - 0.001).ceil().clamp(0.0, f64::from(height)) as usize;
+        (x0 < x1 && y0 < y1).then_some((x0..x1, y0..y1))
+    })
+}
+
+fn check_dimensions(
+    data: &[u8],
     width: u32,
     height: u32,
     components: usize,
-    white: u8,
-    inverse: Matrix,
-    rects: &[Rect],
 ) -> Result<(), EditError> {
     let expected = (width as usize)
         .checked_mul(height as usize)
@@ -154,22 +224,47 @@ fn blank(
             "decoded image samples have invalid dimensions".into(),
         ));
     }
-    let transform = inverse.concat(&Matrix::scale(f64::from(width), f64::from(height)));
-    for rect in rects {
-        let r = rect.transform(&transform);
-        let x0 = (r.x0 + 0.001).floor().clamp(0.0, f64::from(width)) as usize;
-        let x1 = (r.x1 - 0.001).ceil().clamp(0.0, f64::from(width)) as usize;
-        // ImageEvent.ctm already maps top-down image rows, unlike a raw Do CTM.
-        let y0 = (r.y0 + 0.001).floor().clamp(0.0, f64::from(height)) as usize;
-        let y1 = (r.y1 - 0.001).ceil().clamp(0.0, f64::from(height)) as usize;
-        if x0 >= x1 || y0 >= y1 {
-            continue;
-        }
-        for y in y0..y1 {
-            let begin = (y * width as usize + x0) * components;
-            let end = (y * width as usize + x1) * components;
+    Ok(())
+}
+
+fn blank(
+    data: &mut [u8],
+    width: u32,
+    height: u32,
+    components: usize,
+    white: u8,
+    inverse: Matrix,
+    rects: &[Rect],
+) -> Result<(), EditError> {
+    check_dimensions(data, width, height, components)?;
+    for (columns, rows) in spans(width, height, inverse, rects) {
+        for y in rows {
+            let begin = (y * width as usize + columns.start) * components;
+            let end = (y * width as usize + columns.end) * components;
             data[begin..end].fill(white);
         }
     }
     Ok(())
+}
+
+fn painted(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    components: usize,
+    inverse: Matrix,
+    rects: &[Rect],
+    shows: impl Fn(u8) -> bool,
+) -> Result<bool, EditError> {
+    check_dimensions(data, width, height, components)?;
+    for (columns, rows) in spans(width, height, inverse, rects) {
+        for y in rows {
+            let begin = (y * width as usize + columns.start) * components;
+            let end = (y * width as usize + columns.end) * components;
+            if data[begin..end].iter().any(|sample| shows(*sample)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }

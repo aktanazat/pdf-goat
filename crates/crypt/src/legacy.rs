@@ -2,6 +2,7 @@
 //! derivation, `/O` and `/U`, user and owner authentication).
 
 use md5::{Digest, Md5};
+use zeroize::Zeroizing;
 
 use crate::rc4;
 
@@ -23,8 +24,8 @@ pub(crate) struct Params<'a> {
     pub encrypt_metadata: bool,
 }
 
-fn pad_password(password: &[u8]) -> [u8; 32] {
-    let mut out = PAD;
+fn pad_password(password: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut out = Zeroizing::new(PAD);
     let n = password.len().min(32);
     out[..n].copy_from_slice(&password[..n]);
     out[n..].copy_from_slice(&PAD[..32 - n]);
@@ -41,17 +42,19 @@ fn xor_key(key: &[u8], i: u8) -> Vec<u8> {
     key.iter().map(|b| b ^ i).collect()
 }
 
-/// Algorithm 2: the file key from the user password.
+/// Algorithm 2: the file key from the user password. The padded password and
+/// what follows it are hashed as one zeroized message longer than a block, so
+/// the hasher reads the password in place instead of buffering it.
 pub(crate) fn file_key(params: &Params<'_>, user_password: &[u8]) -> Vec<u8> {
-    let mut md5 = Md5::new();
-    md5.update(pad_password(user_password));
-    md5.update(params.o);
-    md5.update((params.p as u32).to_le_bytes());
-    md5.update(params.id0);
+    let mut message = Zeroizing::new(Vec::with_capacity(72 + params.id0.len()));
+    message.extend_from_slice(&*pad_password(user_password));
+    message.extend_from_slice(params.o);
+    message.extend_from_slice(&(params.p as u32).to_le_bytes());
+    message.extend_from_slice(params.id0);
     if params.revision >= 4 && !params.encrypt_metadata {
-        md5.update([0xff; 4]);
+        message.extend_from_slice(&[0xff; 4]);
     }
-    let mut hash: [u8; 16] = md5.finalize().into();
+    let mut hash: [u8; 16] = Md5::digest(&*message).into();
     let n = params.key_len;
     if params.revision >= 3 {
         hash = rehash_50(hash, n);
@@ -61,7 +64,7 @@ pub(crate) fn file_key(params: &Params<'_>, user_password: &[u8]) -> Vec<u8> {
 
 /// Algorithm 3 steps a to d: the RC4 key derived from the owner password.
 fn owner_key(revision: u8, key_len: usize, owner_password: &[u8]) -> Vec<u8> {
-    let mut hash: [u8; 16] = Md5::digest(pad_password(owner_password)).into();
+    let mut hash: [u8; 16] = Md5::digest(pad_password(owner_password).as_slice()).into();
     if revision >= 3 {
         hash = rehash_50(hash, key_len);
     }
@@ -82,7 +85,7 @@ pub(crate) fn compute_o(
         owner_password
     };
     let key = owner_key(revision, key_len, owner_password);
-    let mut data = rc4::apply(&key, &pad_password(user_password));
+    let mut data = rc4::apply(&key, &*pad_password(user_password));
     if revision >= 3 {
         for i in 1..=19 {
             data = rc4::apply(&xor_key(&key, i), &data);
@@ -124,12 +127,12 @@ pub(crate) fn check_user(params: &Params<'_>, u: &[u8; 32], password: &[u8]) -> 
 /// recovering the padded user password from `/O`.
 pub(crate) fn check_owner(params: &Params<'_>, u: &[u8; 32], password: &[u8]) -> Option<Vec<u8>> {
     let key = owner_key(params.revision, params.key_len, password);
-    let mut user_password = params.o.to_vec();
+    let mut user_password = Zeroizing::new(params.o.to_vec());
     if params.revision == 2 {
-        user_password = rc4::apply(&key, &user_password);
+        user_password = Zeroizing::new(rc4::apply(&key, &user_password));
     } else {
         for i in (0..=19).rev() {
-            user_password = rc4::apply(&xor_key(&key, i), &user_password);
+            user_password = Zeroizing::new(rc4::apply(&xor_key(&key, i), &user_password));
         }
     }
     check_user(params, u, &user_password)

@@ -134,7 +134,9 @@ pub fn register(registry: &mut Registry) {
                 .group(ArgGroup::new("box").args(["rect", "field"]).multiple(true))
                 .arg(output()),
             sec_sign,
-        ),
+        )
+        // `--password` would otherwise be read as `--password-env`, and its value echoed.
+        .exact_flags(),
     );
     registry.family_verb(
         "security",
@@ -227,10 +229,11 @@ fn sec_sign(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, Goat
     let (signer, signer_name) = match optional::<String>(matches, "p12")? {
         Some(p12) => {
             let password = match optional::<String>(matches, "password_env")? {
+                // The name is not repeated: a password typed in its place must not be echoed.
                 Some(var) => std::env::var(var).map_err(|_| {
-                    GoatError::message(format!(
-                        "the environment variable {var} named by --password-env is not set"
-                    ))
+                    GoatError::message(
+                        "the environment variable named by --password-env is not set",
+                    )
                 })?,
                 None => String::new(),
             };

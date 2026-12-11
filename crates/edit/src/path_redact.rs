@@ -3,13 +3,14 @@ use pdf_core::{Matrix, Object, Operation, Point, Rect};
 use crate::redact::covered;
 
 /// MuPDF's covered-line-art rule applies to each moveto/rectangle segment,
-/// with conservative control-point bounds and stroke/miter expansion.
+/// with conservative control-point bounds and stroke/miter expansion. Returns
+/// the kept operations and, per removed segment, the rectangle that covered it.
 pub(crate) fn filter(
     path: Vec<Operation>,
     ctm: Matrix,
     stroke: Option<(f64, i64, f64)>,
     rects: &[Rect],
-) -> Vec<Operation> {
+) -> (Vec<Operation>, Vec<usize>) {
     let mut segments: Vec<Vec<Operation>> = Vec::new();
     let mut clip = None;
     for operation in path {
@@ -28,9 +29,11 @@ pub(crate) fn filter(
         }
     }
     let mut kept = Vec::new();
+    let mut removed = Vec::new();
     for segment in segments {
-        if !bounds(&segment, ctm, stroke).is_some_and(|area| covered(area, rects)) {
-            kept.extend(segment);
+        match bounds(&segment, ctm, stroke).and_then(|area| covered(area, rects)) {
+            Some(region) => removed.push(region),
+            None => kept.extend(segment),
         }
     }
     if !kept.is_empty()
@@ -38,7 +41,7 @@ pub(crate) fn filter(
     {
         kept.push(clip);
     }
-    kept
+    (kept, removed)
 }
 
 fn bounds(path: &[Operation], ctm: Matrix, stroke: Option<(f64, i64, f64)>) -> Option<Rect> {

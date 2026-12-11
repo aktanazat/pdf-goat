@@ -28,6 +28,7 @@ use std::fmt;
 
 use pdf_core::{Document, Matrix, ObjRef, Page, Rect};
 
+pub use annot::annotation_area;
 pub use device::{
     AnnotationEvent, BlendMode, Brush, ClipEvent, ContentSource, Device, FillEvent, FormCall,
     FormEvent, Glyph, GlyphPos, GlyphText, GroupEvent, ImageEvent, ImageMaskEvent,

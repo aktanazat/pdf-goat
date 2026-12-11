@@ -18,8 +18,9 @@ pdf-goat --agent redact "$IN" --find '\d{3}-\d{2}-\d{4}' -o "$W/redacted-1.pdf"
 pdf-goat --agent redact "$W/redacted-1.pdf" --find 'Acme Corp' -o "$W/redacted.pdf"
 ```
 
-- `redactions` must be at least the `search` count; `0` means it missed.
-- A selected region: repeat `--region PAGE:X0,Y0,X1,Y1` with `--if-sha256 SHA` (no `--find`); `--dry-run` lists regions first. New output paths only; XFA refused.
+- `regions` holds one rectangle per match: at least the `search` count. `removed` counts what came out (`glyphs`, `images`, `paths`, `annotations`, `widgets`); `glyphs: 0` means it missed.
+- A selected region: repeat `--region PAGE:X0,Y0,X1,Y1` with `--if-sha256 SHA` (no `--find`). It deletes the widgets it touches, not just their values; a region that removed nothing is named in `warnings`. `--dry-run` does everything but write: per-region `removed`, and the `annotations` it would delete with their replies and popups.
+- The candidate is reread first: if anything but the black box still shows in a selected area, nothing is written. New output paths only (a symlink there is refused, not followed); XFA refused.
 
 ## 3. Prove it
 

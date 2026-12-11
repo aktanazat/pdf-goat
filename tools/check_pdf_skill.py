@@ -5,8 +5,9 @@ The skill in .agents/skills/pdf (SKILL.md and references/*.md) tells agents whic
 pdf-goat commands to run and which result fields prove a job worked. This script
 builds synthetic inputs with pdf-goat itself, then runs:
 
-- every pdf-goat line of every ```bash block, exactly as written, through bash,
-  with the variables each reference names ($IN, $W, ...) pointing at the inputs;
+- every pdf-goat line of every ```bash block, exactly as written, through bash with
+  no stdin (as an agent's shell runs it), with the variables each reference names
+  ($IN, $W, ...) pointing at the inputs; a line may pipe into pdf-goat;
 - every ```mcp example through the pdf-goat-mcp server over stdio JSON-RPC;
 - every inline `pdf-goat --agent ...` example that has no placeholders.
 
@@ -31,9 +32,12 @@ Usage:
                    directory under the system temp dir
 
 Signing uses a throwaway root and signer made with the openssl CLI in the work dir.
+The password recipes read $PW_ITEM, a login keychain item this script adds with a
+synthetic password and deletes when it ends.
 A command that needs something this machine lacks (macOS for OCR and its fonts, say,
-office2pdf, LibreOffice, openssl, the meaning model, the network, pdf-goat-mcp) is
-listed as not run with the reason, and so is every command that reads its output.
+office2pdf, LibreOffice, openssl, the security command, the meaning model, the network,
+pdf-goat-mcp) is listed as not run with the reason, and so is every command that reads
+its output.
 Exit status 0 means nothing failed. Python standard library only; every PDF is made
 and read by pdf-goat.
 """
@@ -43,6 +47,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -214,7 +219,8 @@ DOC_VARS = {
     "create-pdfs": {"MD": "{fx}/memo.md", "CSS": "{fx}/memo.css", "HTML": "{fx}/flyer.html",
                     "IMG1": "{fx}/photo-png/agreement_p001.png",
                     "IMG2": "{fx}/photo-jpg/report_p003.jpg"},
-    "document-properties": {"IN": "{fx}/report.pdf", "ATTACH": "{fx}/notes.csv"},
+    "document-properties": {"IN": "{fx}/report.pdf", "ATTACH": "{fx}/notes.csv",
+                            "PW_ITEM": "{pw_item}"},
     "office": {"IN": "{fx}/report.pdf"},
 }
 
@@ -344,14 +350,15 @@ EXPECT = {
         (r'search "\$IN" "123-45-6789"', [("count", "=", 1),
                                           ("hits.0.rect", "~", [337.8, 191.9, 404.5, 204.8])]),
         (r'text "\$IN" --mask', [("pages.0.text", "has", "[REDACTED]")]),
-        (r'-o "\$W/redacted-1.pdf"', [("redactions", "=", 1)]),
-        (r'-o "\$W/redacted.pdf"', [("redactions", "=", 1)]),
+        # The match is part of the word "123-45-6789.", and redaction takes whole words.
+        (r'-o "\$W/redacted-1.pdf"', [("regions", "len", 1), ("removed.glyphs", "=", 12)]),
+        (r'-o "\$W/redacted.pdf"', [("regions", "len", 1), ("removed.glyphs", "=", 9)]),
         (r'search "\$W/redacted.pdf" "123-45-6789"', [("count", "=", 0)]),
         (r'search "\$W/redacted.pdf" "Acme Corp"', [("count", "=", 0)]),
         (r'text "\$W/redacted.pdf"', [("pages.0.text", "has", "Account number")]),
         (r"security sanitize", [("removed", "=", REMOVED)]),
         (r'meta get "\$W/clean.pdf"', [("metadata", "=", {"format": "PDF 1.7"})]),
-        (r'-o "\$W/scan-redacted.pdf"', [("redactions", "=", 1)]),
+        (r'-o "\$W/scan-redacted.pdf"', [("regions", "len", 1), ("removed.glyphs", "set", None)]),
         (r'search "\$W/scan-redacted.pdf"', [("count", "=", 0)]),
         (r'get images "\$W/scan-redacted.pdf"', [("count", "=", 2)]),
     ],
@@ -566,6 +573,33 @@ def make_identity(directory):
     return {"P12": f"{directory}/signer.p12", "CA": f"{directory}/ca.pem", "P12_PW": P12_PASSWORD}
 
 
+# The synthetic password the keychain item for the password recipes holds.
+KEYCHAIN_PASSWORD = "skill-check-only"
+
+
+def add_keychain_item(work):
+    """Add the item $PW_ITEM names; return (service, None), or (None, why it cannot run)."""
+    security = shutil.which("security")
+    if not security:
+        return None, "the security command is not on PATH, so there is no keychain item"
+    service = f"pdf-skill-check {os.path.basename(work)}"
+    proc = subprocess.run([security, "add-generic-password", "-a", "pdf-skill-check",
+                           "-s", service, "-w", KEYCHAIN_PASSWORD],
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if proc.returncode != 0:
+        return None, f"security add-generic-password failed: {proc.stderr.strip()}"
+    return service, None
+
+
+def delete_keychain_item(service):
+    """Delete the item add_keychain_item added; return why that failed, or None."""
+    proc = subprocess.run(["security", "delete-generic-password", "-s", service],
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if proc.returncode != 0:
+        return f"keychain item {service!r} was not deleted: {proc.stderr.strip()}"
+    return None
+
+
 def unavailable(network, identity, models_dir, models_ok):
     """Map a text a command line contains to the reason it cannot run on this machine."""
     reasons = {}
@@ -624,17 +658,27 @@ def blocks(text):
     return out
 
 
+def runs_pdf_goat(line):
+    """Whether a bash line runs pdf-goat, alone or as the last command of a pipeline."""
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    last = len(tokens) - tokens[::-1].index("|") if "|" in tokens else 0
+    return tokens[last:last + 1] == ["pdf-goat"]
+
+
 def run_cmd(line, env):
     """Run one command line as shown; return (status, result or detail)."""
-    # Only the synthetic recipe credential enters a fresh anonymous stdin pipe. The command text,
-    # child environment, outputs and durable recipes never contain a user's password.
-    credential = "skill-check-only" if re.search(r"security (encrypt|decrypt|permissions)\b", line) else None
-    proc = subprocess.run(["bash", "-c", line], input=credential, capture_output=True,
-                          text=True, env=env, timeout=1800)
+    # No stdin, as in an agent's shell: a recipe that needs a password must bring its own pipe.
+    proc = subprocess.run(["bash", "-c", line], stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, env=env)
     try:
         result = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        return "FAIL", f"exit {proc.returncode}, no JSON: {proc.stdout[-200:]} {proc.stderr[-200:]}"
+        return "FAIL", f"exit {proc.returncode}, no JSON: {proc.stdout} {proc.stderr}"
     if proc.returncode != 0 or result.get("ok") is not True:
         return "FAIL", f"exit {proc.returncode}: {result.get('error')}"
     missing = [path for path in result.get("outputs", []) if not os.path.exists(path)]
@@ -834,7 +878,7 @@ def doc_commands(name, text, env, reasons, skipped, reruns, mcp, mcp_reason):
             for line in (raw.strip() for raw in body):
                 if not line or line.startswith("#"):
                     continue
-                if not line.startswith("pdf-goat "):
+                if not runs_pdf_goat(line):
                     commands.append((line, "FAIL", "not a pdf-goat command"))
                     continue
                 attempt(line, lambda line: run_cmd(line, env))
@@ -888,6 +932,9 @@ def main():
     build_inputs(binary, fx, env)
     identity = make_identity(f"{work}/identity")
     reasons = unavailable(args.network, identity, models, models_ok)
+    pw_item, keychain_reason = add_keychain_item(work)
+    if keychain_reason:
+        reasons["$PW_ITEM"] = keychain_reason
 
     client = None
 
@@ -905,7 +952,8 @@ def main():
             recipe = f"{work}/recipes/{name}"
             os.makedirs(recipe)
             denv = dict(env, W=recipe)
-            denv.update({key: value.format(fx=fx, work=work) for key, value in DOC_VARS[name].items()})
+            denv.update({key: value.format(fx=fx, work=work, pw_item=pw_item)
+                         for key, value in DOC_VARS[name].items()})
             if name == "certificate-signing" and identity:
                 denv.update(identity)
             with open(os.path.join(SKILL, doc), encoding="utf-8") as handle:
@@ -936,6 +984,10 @@ def main():
     finally:
         if client is not None:
             client.close()
+        if pw_item:
+            leftover = delete_keychain_item(pw_item)
+            if leftover:
+                failures.append(leftover)
 
     with open(os.path.join(SKILL, "SKILL.md"), encoding="utf-8") as handle:
         skill_text = handle.read()

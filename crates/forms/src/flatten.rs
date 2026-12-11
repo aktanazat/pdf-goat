@@ -65,31 +65,46 @@ fn qnum(value: f64) -> String {
         .to_owned()
 }
 
-fn placement(annotation: &Dict, appearance: &Dict, rotate: u16) -> Option<Matrix> {
-    if annotation.get_i64(b"F").unwrap_or(0) & 3 != 0 {
-        return None;
+fn placement(
+    doc: &Document,
+    annotation: &Dict,
+    appearance: &Dict,
+    rotate: u16,
+) -> Result<Option<Matrix>, GoatError> {
+    let flags = doc
+        .resolve_key(annotation, b"F")
+        .map_err(error)?
+        .as_i64()
+        .unwrap_or(0);
+    if flags & 3 != 0 {
+        return Ok(None);
     }
-    let mut rect = annotation
-        .get_array(b"Rect")
-        .and_then(Rect::from_array)?
-        .normalized();
-    let bbox = appearance
-        .get_array(b"BBox")
-        .and_then(Rect::from_array)?
-        .normalized();
-    let mut matrix = appearance
-        .get_array(b"Matrix")
+    let Some(mut rect) = crate::rect(doc, annotation)? else {
+        return Ok(None);
+    };
+    let Some(bbox) = doc
+        .resolve_numbers(appearance, b"BBox")
+        .map_err(error)?
+        .as_deref()
+        .and_then(Rect::from_array)
+    else {
+        return Ok(None);
+    };
+    let mut matrix = doc
+        .resolve_numbers(appearance, b"Matrix")
+        .map_err(error)?
+        .as_deref()
         .and_then(Matrix::from_array)
         .unwrap_or(Matrix::IDENTITY);
-    let no_rotate = rotate != 0 && annotation.get_i64(b"F").unwrap_or(0) & 16 != 0;
+    let no_rotate = rotate != 0 && flags & 16 != 0;
     let rotation = Matrix::rotate(f64::from(rotate));
     if no_rotate {
         matrix = matrix.concat(&rotation);
-        rect = crate::fixed_annotation_rect(rect, annotation.get_i64(b"F").unwrap_or(0), rotate);
+        rect = crate::fixed_annotation_rect(rect, flags, rotate);
     }
     let target = bbox.transform(&matrix);
     if target.width() == 0.0 || target.height() == 0.0 {
-        return None;
+        return Ok(None);
     }
     let matrix = Matrix::translate(-target.x0, -target.y0)
         .concat(&Matrix::scale(
@@ -97,11 +112,11 @@ fn placement(annotation: &Dict, appearance: &Dict, rotate: u16) -> Option<Matrix
             rect.height() / target.height(),
         ))
         .concat(&Matrix::translate(rect.x0, rect.y0));
-    Some(if no_rotate {
+    Ok(Some(if no_rotate {
         rotation.concat(&matrix)
     } else {
         matrix
-    })
+    }))
 }
 
 fn generate(doc: &mut Document, acro: &Dict) -> Result<(), GoatError> {
@@ -126,11 +141,8 @@ fn generate(doc: &mut Document, acro: &Dict) -> Result<(), GoatError> {
                     doc.set(widget, field);
                 }
                 Some(b"Tx" | b"Ch") => {
-                    let rect = field
-                        .get_array(b"Rect")
-                        .and_then(Rect::from_array)
-                        .ok_or_else(|| GoatError::message("widget has no rectangle"))?
-                        .normalized();
+                    let rect = crate::rect(doc, &field)?
+                        .ok_or_else(|| GoatError::message("widget has no rectangle"))?;
                     let old = normal(doc, &field)?;
                     let old = doc.resolve(&old).map_err(error)?;
                     let mut dictionary =
@@ -303,7 +315,7 @@ fn flatten_appearances(
                 merge_resources(doc, &mut res, &defaults)?;
                 appearance_stream.dict.insert("Resources", res);
             }
-            let Some(matrix) = placement(&annot, &appearance_stream.dict, rotation) else {
+            let Some(matrix) = placement(doc, &annot, &appearance_stream.dict, rotation)? else {
                 continue;
             };
             appearance_stream

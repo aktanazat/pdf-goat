@@ -6,10 +6,10 @@ use clap::ArgMatches;
 use clap::parser::ValueSource;
 use goat_common::args::{optional, required};
 use goat_common::parse::{parse_color, parse_pages, parse_point, parse_rect, selected_page};
-use goat_common::paths::{default_out, ensure_parent, out_dir, resolve};
+use goat_common::paths::{default_out, ensure_parent, new_output, out_dir, resolve};
 use goat_common::py::parse_float;
 use goat_common::{Ctx, GoatError};
-use pdf_core::{Document, Point, Rect, SaveOptions};
+use pdf_core::{Document, ObjRef, Point, Rect, SaveOptions};
 use pdf_forms::WidgetType;
 use pdf_text::{Block, TextFlags};
 use serde_json::{Map, Value};
@@ -20,16 +20,21 @@ fn source(matches: &ArgMatches) -> Result<PathBuf, GoatError> {
     resolve(required::<String>(matches, "file")?)
 }
 
+/// `-o`, or the default name beside the source.
+fn requested(
+    matches: &ArgMatches,
+    src: &Path,
+    suffix: &str,
+    ext: &str,
+) -> Result<String, GoatError> {
+    match optional::<String>(matches, "output")?.filter(|s| !s.is_empty()) {
+        Some(path) => Ok(path.clone()),
+        None => default_out(&src.to_string_lossy(), suffix, ext),
+    }
+}
+
 fn output(matches: &ArgMatches, src: &Path, suffix: &str, ext: &str) -> Result<PathBuf, GoatError> {
-    let fallback;
-    let path = match optional::<String>(matches, "output")?.filter(|s| !s.is_empty()) {
-        Some(path) => path.as_str(),
-        None => {
-            fallback = default_out(&src.to_string_lossy(), suffix, ext)?;
-            &fallback
-        }
-    };
-    ensure_parent(path)
+    ensure_parent(&requested(matches, src, suffix, ext)?)
 }
 
 fn open(src: &Path) -> Result<Document, GoatError> {
@@ -117,10 +122,19 @@ pub(crate) fn redact(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Val
             *rects = pdf_text::page_hits(&pdf_text::page_words(&doc, index)?, pattern)?;
         }
     }
+    // Find mode clears the field values the pattern matches. Region mode deletes the widgets a
+    // region touches and clears the value they share with the field's widgets elsewhere.
     let mut widgets = Vec::new();
     let mut names = HashSet::new();
+    let mut deleted = HashSet::new();
     for (index, rects) in hits.iter().enumerate() {
-        let page = doc.page(index).map_err(EditError::from)?;
+        let touched: HashSet<ObjRef> = if pattern.is_none() && !rects.is_empty() {
+            redact::touched_widgets(&doc, index, rects)?
+                .into_iter()
+                .collect()
+        } else {
+            HashSet::new()
+        };
         for widget in pdf_forms::page_widgets(&doc, index)? {
             let object = doc.get(widget).map_err(EditError::from)?;
             let Some(dict) = object.as_dict() else {
@@ -133,68 +147,43 @@ pub(crate) fn redact(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Val
                     WidgetType::Text | WidgetType::ComboBox
                 ) && pattern.is_match(&pdf_forms::field_value_text(&doc, dict)?)?
             } else {
-                dict.get_array(b"Rect")
-                    .and_then(Rect::from_array)
-                    .is_some_and(|area| {
-                        redact::touches(
-                            area.transform(&pdf_interp::unrotated_transform(&page)),
-                            rects,
-                        )
-                    })
+                touched.contains(&widget)
             };
             if selected {
                 names.insert(name.clone());
+                if pattern.is_none() {
+                    deleted.insert(widget);
+                }
             }
             widgets.push((widget, name));
         }
     }
-    let fields = widgets
-        .iter()
-        .filter(|(_, name)| names.contains(name))
-        .count();
-    let mut selected_fields: Vec<_> = names.iter().cloned().collect();
-    selected_fields.sort();
-    let count: usize = hits.iter().map(Vec::len).sum();
-    let mut result = receipt("redact", &src, &[]);
-    if let Some(find) = find {
-        result.insert("pattern".into(), find.clone().into());
-    }
-    result.insert("source_sha256".into(), digest.into());
-    result.insert("dry_run".into(), matches.get_flag("dry_run").into());
-    result.insert("redactions".into(), count.into());
-    result.insert("field_redactions".into(), fields.into());
-    result.insert("fields".into(), serde_json::json!(selected_fields));
-    result.insert(
-        "regions".into(),
-        hits.iter()
-            .enumerate()
-            .flat_map(|(index, rects)| {
-                rects.iter().map(
-                    move |r| serde_json::json!({"page":index + 1,"rect":[r.x0,r.y0,r.x1,r.y1]}),
-                )
-            })
-            .collect(),
-    );
-    let shared = (!names.is_empty())
-        .then_some("A selected field is cleared in every widget sharing its full name.");
-    result.insert("warnings".into(), shared.into_iter().chain([
-        "This is region removal, not document sanitization. Unselected content, metadata, bookmarks and attachments need separate review."
-    ]).collect());
-    if matches.get_flag("dry_run") {
-        return Ok(result);
-    }
+    let kept: Vec<_> = widgets
+        .into_iter()
+        .filter(|(widget, name)| names.contains(name) && !deleted.contains(widget))
+        .collect();
     let mut cleared = HashSet::new();
-    for (widget, name) in widgets {
-        if names.contains(&name) && cleared.insert(name) {
-            pdf_forms::clear_field_value(&mut doc, widget)?;
+    for (widget, name) in &kept {
+        if cleared.insert(name) {
+            pdf_forms::clear_field_value(&mut doc, *widget)?;
         }
     }
+    if !deleted.is_empty() {
+        pdf_forms::detach_widgets(&mut doc, &deleted)?;
+    }
+    let count: usize = hits.iter().map(Vec::len).sum();
     if count > 0 {
         redact::materialize_resources(&mut doc)?;
     }
+    let policy = redact::Policy {
+        fill: [0.0; 3],
+        widgets: pattern.is_none().then_some(&deleted),
+        strict: true,
+    };
+    let mut reports = Vec::new();
     for (index, rects) in hits.iter().enumerate() {
         if !rects.is_empty() {
-            redact::apply(&mut doc, index, rects, [0.0; 3])?;
+            reports.push((index, redact::apply(&mut doc, index, rects, &policy)?));
         }
     }
     let bytes = doc
@@ -211,7 +200,7 @@ pub(crate) fn redact(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Val
             "redacted candidate lost pages when reopened",
         ));
     }
-    for index in 0..page_count {
+    for (index, rects) in hits.iter().enumerate() {
         let before = doc.page(index).map_err(EditError::from)?;
         let after = reopened.page(index).map_err(EditError::from)?;
         if before.crop_box() != after.crop_box()
@@ -235,11 +224,94 @@ pub(crate) fn redact(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Val
                 }
             }
         }
+        if !rects.is_empty() {
+            redact::verify(&reopened, index, rects, pattern.is_none())?;
+        }
     }
-    let out = output(matches, &src, "redacted", "pdf")?;
+    let mut removed = redact::Removed::default();
+    let mut regions = Vec::new();
+    let mut annotations = Vec::new();
+    let mut idle = Vec::new();
+    for (index, report) in &reports {
+        removed.add(&report.total);
+        let page = doc.page(*index).map_err(EditError::from)?;
+        let frame = pdf_interp::unrotated_transform(&page);
+        for (rect, counts) in hits[*index].iter().zip(&report.regions) {
+            if *counts == redact::Removed::default() {
+                idle.push(format!(
+                    "{}:{},{},{},{}",
+                    index + 1,
+                    rect.x0,
+                    rect.y0,
+                    rect.x1,
+                    rect.y1
+                ));
+            }
+            regions.push(serde_json::json!({
+                "page": index + 1,
+                "rect": [rect.x0, rect.y0, rect.x1, rect.y1],
+                "removed": removed_json(counts),
+            }));
+        }
+        for deleted in &report.annotations {
+            let (reason, parent) = match deleted.reason {
+                redact::Reason::Region => ("region", None),
+                redact::Reason::Reply(id) => ("reply", Some(id.num)),
+                redact::Reason::Popup(id) => ("popup", Some(id.num)),
+            };
+            annotations.push(serde_json::json!({
+                "page": index + 1,
+                "type": deleted.subtype,
+                "rect": deleted.area.map(|area| frame_box(area.transform(&frame))),
+                "object": deleted.object.map(|id| id.num),
+                "reason": reason,
+                "parent": parent,
+            }));
+        }
+    }
+    let mut selected_fields: Vec<_> = names.iter().cloned().collect();
+    selected_fields.sort();
+    let mut result = receipt("redact", &src, &[]);
+    if let Some(find) = find {
+        result.insert("pattern".into(), find.clone().into());
+    }
+    result.insert("source_sha256".into(), digest.into());
+    result.insert("dry_run".into(), matches.get_flag("dry_run").into());
+    result.insert("removed".into(), removed_json(&removed));
+    result.insert("field_redactions".into(), kept.len().into());
+    result.insert("fields".into(), serde_json::json!(selected_fields));
+    result.insert("regions".into(), Value::Array(regions));
+    result.insert("annotations".into(), Value::Array(annotations));
+    let mut warnings = Vec::new();
+    if !names.is_empty() {
+        warnings
+            .push("A selected field is cleared in every widget sharing its full name.".to_owned());
+    }
+    if pattern.is_none() {
+        warnings.extend(
+            idle.iter()
+                .map(|region| format!("Region {region} removed nothing.")),
+        );
+    }
+    warnings.push("This is region removal, not document sanitization. Unselected content, metadata, bookmarks and attachments need separate review.".to_owned());
+    result.insert("warnings".into(), serde_json::json!(warnings));
+    if matches.get_flag("dry_run") {
+        return Ok(result);
+    }
+    let out = new_output(&requested(matches, &src, "redacted", "pdf")?)?;
     goat_common::paths::write_new(&out, reopened.source_bytes())?;
     result.insert("outputs".into(), serde_json::json!([out.to_string_lossy()]));
     Ok(result)
+}
+
+fn removed_json(removed: &redact::Removed) -> Value {
+    serde_json::json!({
+        "glyphs": removed.glyphs,
+        "images": removed.images,
+        "paths": removed.paths,
+        "annotations": removed.annotations,
+        "widgets": removed.widgets,
+    })
 }
 
 pub(crate) fn edit_text(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
@@ -274,7 +346,16 @@ pub(crate) fn edit_text(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, 
             if count == 0 {
                 redact::materialize_resources(&mut doc)?;
             }
-            redact::apply(&mut doc, index, &rects, [1.0; 3])?;
+            redact::apply(
+                &mut doc,
+                index,
+                &rects,
+                &redact::Policy {
+                    fill: [1.0; 3],
+                    widgets: None,
+                    strict: false,
+                },
+            )?;
             for edit in &edits {
                 edit_text::insert(&mut doc, index, edit)?;
             }

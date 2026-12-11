@@ -188,13 +188,13 @@ fn rc4_128_cannot_leave_metadata_clear() {
 }
 
 #[test]
-fn aes_256_rejects_a_password_saslprep_prohibits() {
+fn aes_256_rejects_a_password_saslprep_prohibits_without_naming_its_character() {
     let mut p = params(NewMethod::Aes256);
     p.user_password = b"line\nbreak".to_vec();
     let err = SecurityHandler::for_new_document(&p, ID0).unwrap_err();
     assert_eq!(
         err.to_string(),
-        "unsupported encryption: password contains U+000A, which SASLprep prohibits"
+        "unsupported encryption: password contains a character that SASLprep prohibits"
     );
 }
 

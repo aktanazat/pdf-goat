@@ -285,6 +285,25 @@ pub fn ensure_parent(path: &str) -> Result<PathBuf, GoatError> {
     Ok(resolved)
 }
 
+/// The path for a verb that publishes with [`write_new`]: the parent directory resolved and
+/// created, and the last component kept as given. A symlink there, dangling or not, is then
+/// refused by the publish instead of followed to wherever it points.
+pub fn new_output(path: &str) -> Result<PathBuf, GoatError> {
+    let expanded = expanduser(path);
+    let Some(name) = expanded.file_name() else {
+        return Err(GoatError::message(format!(
+            "output path names no file: {path}"
+        )));
+    };
+    let parent = expanded
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = resolve_lenient(parent)?;
+    mkdir_parents(&parent)?;
+    Ok(parent.join(name))
+}
+
 /// `out_dir(a, src, suffix)`: the requested directory, or `{stem}_{suffix}` in the working
 /// directory, resolved and created.
 pub fn out_dir(requested: Option<&str>, source: &str, suffix: &str) -> Result<PathBuf, GoatError> {
@@ -325,27 +344,88 @@ pub fn mkdir_parents(path: &Path) -> Result<(), GoatError> {
     }
 }
 
-/// Publish a complete candidate without replacing a source, symlink, hard link, or older output.
-/// The caller has already validated the serialized bytes. A failed write removes only the file
-/// this invocation created; an existing destination is never opened for writing.
+/// Publish a complete candidate as a new file at `path`, readable only by its owner, without
+/// replacing anything already there: a source, a hard link, a symlink (dangling or not), or an
+/// older output. The caller has already validated the bytes. They reach disk in a private
+/// temporary file beside `path` first, and the final name appears only through a rename that
+/// refuses an existing one, so a write that is cut short leaves nothing at `path` and the same
+/// command can run again.
 pub fn write_new(path: &Path, bytes: &[u8]) -> Result<(), GoatError> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|error| GoatError::os(&error, path))?;
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        if let Err(cleanup) = fs::remove_file(path) {
-            return Err(GoatError::message(format!(
-                "candidate write failed ({error}); incomplete output cleanup failed at {} ({cleanup})",
-                path.display()
-            )));
-        }
-        return Err(GoatError::os(&error, path));
+    let (temporary, mut file) = temporary_beside(path)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let Err(error) = written.and_then(|()| rename_new(&temporary, path)) else {
+        return Ok(());
+    };
+    if let Err(cleanup) = fs::remove_file(&temporary) {
+        return Err(GoatError::message(format!(
+            "candidate write failed ({error}); temporary file cleanup failed at {} ({cleanup})",
+            temporary.display()
+        )));
     }
-    Ok(())
+    Err(GoatError::os(&error, path))
+}
+
+/// A new private file `.{name}.{pid}-{nanoseconds}-{n}.part` in `path`'s directory.
+fn temporary_beside(path: &Path) -> Result<(PathBuf, fs::File), GoatError> {
+    let Some(name) = path.file_name() else {
+        return Err(GoatError::message(format!(
+            "output path names no file: {}",
+            path.display()
+        )));
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let mut attempt = 0_u64;
+    loop {
+        let mut temporary = OsString::from(".");
+        temporary.push(name);
+        temporary.push(format!(".{}-{stamp}-{attempt}.part", std::process::id()));
+        let temporary = path.with_file_name(temporary);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+        {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(error) => return Err(GoatError::os(&error, path)),
+        }
+    }
+}
+
+/// `rename` that fails with `EEXIST` instead of replacing whatever `to` names.
+#[cfg(target_os = "macos")]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both pointers are NUL-terminated paths that outlive the call.
+    match unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// `rename` that fails with `EEXIST` instead of replacing whatever `to` names.
+#[cfg(target_os = "linux")]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both pointers are NUL-terminated paths that outlive the call.
+    match unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// `AtomicOutput`: write the sibling `{path}.part`, then [`commit`](Self::commit) renames it

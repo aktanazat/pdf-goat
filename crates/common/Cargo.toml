@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 blake2 = "0.10.6"
 clap = { version = "4.6.7", default-features = false, features = ["std", "help", "usage", "error-context"] }
+libc = "0.2.189"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 # Python dicts keep insertion order; every JSON object the CLI prints must too.
 serde_json = { version = "1.0.151", features = ["preserve_order"] }

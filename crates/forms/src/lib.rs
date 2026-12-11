@@ -23,7 +23,7 @@ mod flatten;
 mod forms;
 
 pub use appearance::{set_field_value, update_widget_appearance};
-pub use clear::clear_field_value;
+pub use clear::{clear_field_value, detach_widgets};
 pub use flatten::flatten;
 
 use std::collections::HashSet;
@@ -220,13 +220,24 @@ pub(crate) fn fixed_annotation_rect(rect: Rect, flags: i64, rotation: u16) -> Re
     }
 }
 
-pub(crate) fn annotation_rect(field: &Dict, rotation: u16, matrix: &pdf_core::Matrix) -> Rect {
-    let rect = field
-        .get_array(b"Rect")
-        .and_then(Rect::from_array)
-        .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0))
-        .normalized();
-    fixed_annotation_rect(rect, field.get_i64(b"F").unwrap_or(0), rotation).transform(matrix)
+/// An annotation's `/Rect`, with an indirect array or indirect numbers resolved.
+pub(crate) fn rect(doc: &Document, annotation: &Dict) -> Result<Option<Rect>, GoatError> {
+    Ok(doc
+        .resolve_numbers(annotation, b"Rect")
+        .map_err(error)?
+        .as_deref()
+        .and_then(Rect::from_array))
+}
+
+pub(crate) fn annotation_rect(
+    doc: &Document,
+    field: &Dict,
+    rotation: u16,
+    matrix: &pdf_core::Matrix,
+) -> Result<Rect, GoatError> {
+    let rect = rect(doc, field)?.unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+    let flags = doc.resolve_key(field, b"F").map_err(error)?.as_i64();
+    Ok(fixed_annotation_rect(rect, flags.unwrap_or(0), rotation).transform(matrix))
 }
 
 pub(crate) fn result(verb: &str, input: &str, outputs: Vec<String>) -> Map<String, Value> {
@@ -281,7 +292,7 @@ fn list(matches: &ArgMatches, _: &Ctx) -> Result<Map<String, Value>, GoatError> 
             }
             let kind = widget_type(&doc, &field)?;
             let value = field_value_text(&doc, &field)?;
-            let rect = annotation_rect(&field, page.rotation(), &transform);
+            let rect = annotation_rect(&doc, &field, page.rotation(), &transform)?;
             let mut item = Map::new();
             item.insert("name".into(), json!(field_full_name(&doc, &field)?));
             item.insert("type".into(), json!(kind.field_type_string()));

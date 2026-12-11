@@ -75,7 +75,7 @@ Locate the target (`search`, `get text-blocks`, `form list`, `inspect`), render 
 | text or image placed | `bbox`, `font`, `size` | `search` inside `bbox`; render `--mark` |
 | form filled | `unknown_fields` empty | `form list` `value`, `checked` |
 | form flattened | `flattened: true` | `form list` `field_count` 0; `search` |
-| redaction | `redactions` | `search` count 0, `text`, render |
+| redaction | `regions`, `removed` | `search` count 0, `text`, render |
 | certificate signature | `signer`, `self_signed`, `pades_level`, `timestamp` | `security verify` |
 | pages moved | `merged_pages`, `order`, `deleted_pages`, `rotated_pages` | `info`, `text`, `inspect` |
 | OCR | `standard`, `warnings` | `info` `has_text`, `search` a visible word |

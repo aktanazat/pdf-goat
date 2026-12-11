@@ -1,7 +1,7 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
-use goat_common::paths::write_new;
+use goat_common::paths::{new_output, write_new};
 use goat_common::selection::{coordinates, require_sha256, sha256};
 
 #[test]
@@ -34,8 +34,11 @@ fn a_new_candidate_never_replaces_an_existing_file_or_source_alias() {
     fs::write(&source, b"unchanged source fixture").expect("source");
     let hard = dir.path().join("hard.pdf");
     let soft = dir.path().join("soft.pdf");
+    let dangling = dir.path().join("dangling.pdf");
+    let elsewhere = dir.path().join("elsewhere");
     fs::hard_link(&source, &hard).expect("hard link");
     symlink(&source, &soft).expect("symlink");
+    symlink(elsewhere.join("planted.pdf"), &dangling).expect("dangling symlink");
     for path in [&source, &hard, &soft] {
         write_new(path, b"replacement must fail").expect_err("no overwrite");
         assert_eq!(
@@ -43,11 +46,38 @@ fn a_new_candidate_never_replaces_an_existing_file_or_source_alias() {
             b"unchanged source fixture"
         );
     }
+    // The output's own name is never resolved, so a link there is refused, not followed.
+    let output = new_output(dangling.to_str().expect("path")).expect("output path");
+    assert_eq!(
+        output,
+        dir.path()
+            .canonicalize()
+            .expect("directory")
+            .join("dangling.pdf")
+    );
+    write_new(&output, b"must not land at the link's target").expect_err("no follow");
+    assert!(!elsewhere.exists());
     let candidate = dir.path().join("candidate.pdf");
     write_new(&candidate, b"complete synthetic candidate").expect("new candidate");
     assert_eq!(
         fs::read(&candidate).expect("read candidate"),
         b"complete synthetic candidate"
+    );
+    // Refused and completed writes leave no temporary file behind.
+    let mut names: Vec<_> = fs::read_dir(dir.path())
+        .expect("list")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "candidate.pdf",
+            "dangling.pdf",
+            "hard.pdf",
+            "soft.pdf",
+            "source.pdf"
+        ]
     );
     assert_eq!(
         fs::metadata(&candidate)

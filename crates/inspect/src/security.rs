@@ -167,7 +167,7 @@ fn aes256(user: &[u8], owner: &[u8], permissions: i32) -> Encryption {
 
 fn encrypt(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let opened = doc::open_pikepdf(required::<String>(matches, "file")?)?;
-    let out = doc::output_path(matches, &opened.display(), "encrypted")?;
+    let out = doc::new_output_path(matches, &opened.display(), "encrypted")?;
     distinct_descriptors(matches, "password_fd", "owner_fd")?;
     let password = password(matches, "password_fd")?;
     if password.is_empty() {
@@ -209,14 +209,14 @@ fn decrypt(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatE
     if opened.doc.needs_password() {
         return Err(doc::invalid_password(&opened.path));
     }
-    let out = doc::output_path(matches, &opened.display(), "decrypted")?;
+    let out = doc::new_output_path(matches, &opened.display(), "decrypted")?;
     save_checked(&opened.doc, &out, &mut doc::pikepdf_save_options(), None)?;
     Ok(doc::result("sec-decrypt", opened.inputs(), vec![out]))
 }
 
 fn permissions(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let opened = doc::open_pikepdf(required::<String>(matches, "file")?)?;
-    let out = doc::output_path(matches, &opened.display(), "restricted")?;
+    let out = doc::new_output_path(matches, &opened.display(), "restricted")?;
     distinct_descriptors(matches, "owner_fd", "user_fd")?;
     let owner = password(matches, "owner_fd")?;
     if owner.is_empty() {

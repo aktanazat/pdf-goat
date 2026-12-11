@@ -820,6 +820,21 @@ impl Document {
         })
     }
 
+    /// `dict[key]` as an array with the array and every item resolved, the way
+    /// page boxes are read, so an indirect `/Rect`, `/BBox` or `/Matrix` and
+    /// indirect numbers inside one still give their geometry. `None` when the
+    /// value is absent or not an array.
+    pub fn resolve_numbers(&self, dict: &Dict, key: &[u8]) -> Result<Option<Vec<Object>>> {
+        let Some(items) = self.resolve_array(&self.resolve_key(dict, key)?)? else {
+            return Ok(None);
+        };
+        items
+            .iter()
+            .map(|item| self.resolve(item))
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
+
     /// The stream `object` resolves to, if it is one.
     pub fn resolve_stream(&self, object: &Object) -> Result<Option<Stream>> {
         Ok(match self.resolve(object)? {

@@ -111,16 +111,35 @@ for regions and checked against the bytes loaded by this invocation. Coordinates
 use the unrotated crop-local frame below, including `/UserUnit`. Invalid, reversed,
 empty, nonfinite, or out-of-page regions fail rather than being clipped.
 
-`redact --dry-run` returns every selected `{page, rect}`, the source digest, and
-affected full field names without writing a candidate. Shared field values and
-appearances are cleared at every widget with the same full name. `redact` refuses
-a document with XFA form data, with `--find` or `--region`.
-Region removal uses the existing glyph, image-sample, hidden-content and nested
-form rewriter; it is not a black-overlay substitute. Intersected annotations,
-their popups and replies are removed. This does not sanitize unselected content,
-metadata, bookmarks or attachments. A successful command alone is not the full
-redaction proof: independently inspect extraction, decoded objects and images,
-rendered pixels, and re-OCR the affected pages before disclosing the result.
+`redact --dry-run` runs the whole rewrite and its checks in memory and returns
+what the run would write, without writing a candidate: every selected
+`{page, rect, removed}`, the totals in `removed` (`glyphs`, `images`, `paths`,
+`annotations`, `widgets`), each annotation it would delete as
+`{page, type, rect, object, reason, parent}` (`reason` is `region`, `reply` or
+`popup`; `parent` is the deleted annotation a reply or popup belongs to), the
+source digest, and the affected full field names. A region that removed nothing
+is named in `warnings`. `redact` refuses a document with XFA form data, with
+`--find` or `--region`.
+Region removal uses the glyph, image-sample, hidden-content, soft-mask and nested
+form rewriter; it is not a black-overlay substitute. The glyphs removed between
+two kept ones leave one displacement or move, never their own widths. Alternate
+and replacement text (`/Alt`, `/ActualText`, `/E`) of marked content and structure
+elements that lose content goes with it, and the page's `/Thumb` is dropped.
+Annotations are selected where a viewer draws them, from their resolved `/Rect`,
+flags, page rotation and appearance; they are removed with their popups and
+replies. A widget a region touches is deleted, appearance, icon, caption and
+options included, and detached from its field; the value it shares with the
+field's widgets elsewhere is cleared there. `--find` instead clears matched text
+and combo box values at every widget with the same full name. A tiling pattern
+that draws text or images, or a function-based or mesh shading, is removed when
+a region covers it and fails the command when it lies partly inside one. The
+serialized candidate is reopened and read as a viewer shows it, annotations and
+hidden content included: if a glyph, image sample, annotation or (for `--region`)
+widget other than the fill still shows inside a selected rectangle, nothing is
+written. This does not sanitize unselected content, metadata, bookmarks or
+attachments. A successful command alone is not the full redaction proof:
+independently inspect extraction, decoded objects and images, rendered pixels,
+and re-OCR the affected pages before disclosing the result.
 
 `annotate highlight|underline|strikeout FILE --quad PAGE:ULX,ULY,URX,URY,LLX,LLY,LRX,LRY
 --if-sha256 SHA [-o OUTPUT]` marks exact selected ranges without searching for the
@@ -133,8 +152,13 @@ The receipt lists all input quads, and `annotate list` independently reads each
 annotation's actual persisted `quads` in canonical coordinates.
 
 Redaction and exact-quad markup reopen the serialized candidate before publishing.
-They refuse an existing destination, including source aliases, and create the new
-file readable only by its owner (mode 0600), as the security commands below do.
+They refuse an existing destination, including source aliases and symlinks, and
+create the new file readable only by its owner (mode 0600), as the security
+commands below do. The candidate is written to a private temporary file beside
+the destination and flushed to disk, then given the destination's name by a
+rename that refuses an existing one. The destination's own name is never
+resolved, so a dangling symlink there is refused rather than followed, and a
+write cut short leaves nothing at the destination: the same command can run again.
 Page deletion continues to use `delete --pages`; it removes pages from the page
 tree and garbage-collects the rewrite, and refuses removal of every page. Page
 organization is not a promise to remove all copies of sensitive data from
@@ -149,16 +173,18 @@ password also serves as the owner password. `security permissions` requires
 password remains empty. An explicitly empty owner or encryption user password
 is refused. The former password-value flags are removed, not accepted as aliases:
 these three commands take a long flag only as typed in full, so `--password 3` is
-not read as `--password-fd 3`.
+not read as `--password-fd 3`. `security sign` does the same, so `--password X`
+is not read as `--password-env X`, and its error does not repeat the variable name.
 
 The host supplies a private inherited pipe/socket and closes its writer after
 the raw password bytes. The descriptor number, not the password, goes on argv.
 Input is read through EOF and is not trimmed. The PDF algorithm's existing
 password normalization still applies: AES-256 applies SASLprep and uses the first
 127 bytes of the result; a prohibited control character such as a newline is
-rejected, not silently removed.
+rejected, not silently removed, and the error names no character of the password.
 Files, terminals, stdout/stderr and invalid descriptors are refused. Transport and
-save-option credential buffers are zeroized after use. Neither environment variables nor returned or
+save-option credential buffers, and every copy the security handler makes while
+preparing and hashing a password, are zeroized after use. Neither environment variables nor returned or
 ledgered objects carry the credential. Certificate-signing transport is separate
 and unchanged by this contract.
 

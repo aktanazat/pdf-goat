@@ -2,7 +2,9 @@
 //! algorithms 2.A, 2.B, 8, 9, 10; revision 5 is the Adobe extension level 3
 //! draft that hashes with plain SHA-256).
 
-use sha2::{Digest, Sha256, Sha384, Sha512};
+use sha2::digest::generic_array::GenericArray;
+use sha2::{Digest, Sha384, Sha512};
+use zeroize::Zeroizing;
 
 use crate::CryptError;
 use crate::aescbc::{self, Key};
@@ -37,41 +39,71 @@ pub(crate) struct NewEntries {
 }
 
 /// Algorithm 2.B (revision 6) or plain SHA-256 (revision 5) of
-/// `password || salt || udata`.
+/// `password || salt || udata`. Every buffer that holds the password, or a
+/// round's input built from it, is zeroized before it is freed.
 pub(crate) fn hash(revision: u8, password: &[u8], salt: &[u8], udata: &[u8]) -> [u8; 32] {
-    let mut k: Vec<u8> = Sha256::new()
-        .chain_update(password)
-        .chain_update(salt)
-        .chain_update(udata)
-        .finalize()
-        .to_vec();
+    let mut k = Zeroizing::new(sha256(&[password, salt, udata]).to_vec());
     if revision == 5 {
         return first32(&k);
     }
+    // K is 32, 48 or 64 bytes; one buffer sized for the longest serves every round.
+    let mut k1 = Zeroizing::new(Vec::with_capacity((password.len() + 64 + udata.len()) * 64));
     let mut round = 0usize;
     loop {
         round += 1;
-        let unit = password.len() + k.len() + udata.len();
-        let mut k1 = Vec::with_capacity(unit * 64);
+        k1.clear();
         for _ in 0..64 {
             k1.extend_from_slice(password);
             k1.extend_from_slice(&k);
             k1.extend_from_slice(udata);
         }
-        let e = aescbc::cbc_encrypt(&Key::Aes128(first16(&k)), &second16(&k), &k1);
+        let e = Zeroizing::new(aescbc::cbc_encrypt(
+            &Key::Aes128(first16(&k)),
+            &second16(&k),
+            &k1,
+        ));
         // The first 16 bytes as a big-endian integer mod 3; 256 = 1 mod 3, so
         // the byte sum has the same remainder.
         let remainder = e[..16].iter().map(|&b| u32::from(b)).sum::<u32>() % 3;
-        k = match remainder {
-            0 => Sha256::digest(&e).to_vec(),
-            1 => Sha384::digest(&e).to_vec(),
-            _ => Sha512::digest(&e).to_vec(),
-        };
+        k = Zeroizing::new(match remainder {
+            0 => sha256(&[&e]).to_vec(),
+            1 => Sha384::digest(&*e).to_vec(),
+            _ => Sha512::digest(&*e).to_vec(),
+        });
         let last = usize::from(e.last().copied().unwrap_or(0));
         if round >= 64 && last <= round - 32 {
             return first32(&k);
         }
     }
+}
+
+/// SHA-256 of `parts` joined. The message is padded in a buffer that is
+/// zeroized after, so no hasher's block buffer is left holding the password.
+fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    let length: usize = parts.iter().map(|part| part.len()).sum();
+    let padded = (length + 9).div_ceil(64) * 64;
+    let mut message = Zeroizing::new(Vec::with_capacity(padded));
+    for part in parts {
+        message.extend_from_slice(part);
+    }
+    message.push(0x80);
+    message.resize(padded - 8, 0);
+    message.extend_from_slice(&(length as u64 * 8).to_be_bytes());
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    for block in message.as_chunks::<64>().0 {
+        sha2::compress256(
+            &mut state,
+            std::slice::from_ref(GenericArray::from_slice(block)),
+        );
+    }
+    let mut out = [0u8; 32];
+    for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *bytes = word.to_be_bytes();
+    }
+    out
 }
 
 fn first16(bytes: &[u8]) -> [u8; 16] {

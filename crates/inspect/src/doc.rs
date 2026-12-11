@@ -149,18 +149,34 @@ pub(crate) fn result(verb: &str, inputs: Vec<String>, outputs: Vec<String>) -> M
     map
 }
 
+/// `a.output or default_out(src, suffix)`.
+fn requested(matches: &ArgMatches, source: &str, suffix: &str) -> Result<String, GoatError> {
+    match optional::<String>(matches, "output")?.filter(|path| !path.is_empty()) {
+        Some(path) => Ok(path.clone()),
+        None => paths::default_out(source, suffix, "pdf"),
+    }
+}
+
 /// `ensure_parent(a.output or default_out(src, suffix))`.
 pub(crate) fn output_path(
     matches: &ArgMatches,
     source: &str,
     suffix: &str,
 ) -> Result<String, GoatError> {
-    let requested = optional::<String>(matches, "output")?.filter(|path| !path.is_empty());
-    let path = match requested {
-        Some(path) => path.clone(),
-        None => paths::default_out(source, suffix, "pdf")?,
-    };
-    Ok(paths::ensure_parent(&path)?.to_string_lossy().into_owned())
+    Ok(paths::ensure_parent(&requested(matches, source, suffix)?)?
+        .to_string_lossy()
+        .into_owned())
+}
+
+/// The output a verb publishes with `paths::write_new`: its last component is not resolved.
+pub(crate) fn new_output_path(
+    matches: &ArgMatches,
+    source: &str,
+    suffix: &str,
+) -> Result<String, GoatError> {
+    Ok(paths::new_output(&requested(matches, source, suffix)?)?
+        .to_string_lossy()
+        .into_owned())
 }
 
 /// `_save_pdf`: MuPDF's save with `garbage=2`, `deflate=True`, and object streams. The

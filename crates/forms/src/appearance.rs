@@ -304,11 +304,8 @@ pub fn set_field_value(doc: &mut Document, widget: ObjRef, value: &str) -> Resul
 pub fn update_widget_appearance(doc: &mut Document, widget: ObjRef) -> Result<(), GoatError> {
     let mut field = dict(doc, &Object::Reference(widget))?;
     let kind = widget_type(doc, &field)?;
-    let rect = field
-        .get_array(b"Rect")
-        .and_then(Rect::from_array)
-        .ok_or_else(|| GoatError::message("widget has no rectangle"))?
-        .normalized();
+    let rect =
+        crate::rect(doc, &field)?.ok_or_else(|| GoatError::message("widget has no rectangle"))?;
     let (w, h) = (rect.width(), rect.height());
     let bbox = Rect::new(0.0, 0.0, w, h);
     let bs = child_dict(doc, &field, b"BS")?;
@@ -545,11 +542,8 @@ pub(crate) fn pypdf_text(
     acro_id: ObjRef,
 ) -> Result<(), GoatError> {
     let mut field = dict(doc, &Object::Reference(widget))?;
-    let rect = field
-        .get_array(b"Rect")
-        .and_then(Rect::from_array)
-        .ok_or_else(|| GoatError::exception("KeyError", "'/Rect'"))?
-        .normalized();
+    let rect =
+        crate::rect(doc, &field)?.ok_or_else(|| GoatError::exception("KeyError", "'/Rect'"))?;
     let (w, h) = (rect.width(), rect.height());
     let mut acro = dict(doc, &Object::Reference(acro_id))?;
     let da = inherited(doc, &field, b"DA")?;

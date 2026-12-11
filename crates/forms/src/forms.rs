@@ -10,18 +10,27 @@ use serde_json::{Map, Value, json};
 use crate::appearance::{child_dict, dict, numbers, pypdf_text, store_child};
 use crate::{error, field_full_name, open, result, text, update_widget_appearance};
 
+/// `-o`, or the default name beside the source.
+pub(crate) fn requested(
+    matches: &ArgMatches,
+    source: &str,
+    suffix: &str,
+    extension: &str,
+) -> Result<String, GoatError> {
+    optional::<String>(matches, "output")?
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .map(Ok)
+        .unwrap_or_else(|| paths::default_out(source, suffix, extension))
+}
+
 pub(crate) fn output(
     matches: &ArgMatches,
     source: &str,
     suffix: &str,
     extension: &str,
 ) -> Result<PathBuf, GoatError> {
-    let path = optional::<String>(matches, "output")?
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .map(Ok)
-        .unwrap_or_else(|| paths::default_out(source, suffix, extension))?;
-    paths::ensure_parent(&path)
+    paths::ensure_parent(&requested(matches, source, suffix, extension)?)
 }
 
 pub(crate) fn save(doc: &Document, path: &PathBuf, compressed: bool) -> Result<(), GoatError> {

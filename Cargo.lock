@@ -894,6 +894,7 @@ version = "0.1.0"
 dependencies = [
  "blake2",
  "clap",
+ "libc",
  "rusqlite",
  "serde_json",
  "sha2",
@@ -1643,6 +1644,7 @@ dependencies = [
  "md-5",
  "sha2",
  "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]
