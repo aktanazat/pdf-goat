@@ -573,8 +573,22 @@ def make_identity(directory):
     return {"P12": f"{directory}/signer.p12", "CA": f"{directory}/ca.pem", "P12_PW": P12_PASSWORD}
 
 
-# The synthetic password the keychain item for the password recipes holds.
-KEYCHAIN_PASSWORD = "skill-check-only"
+# The synthetic password the keychain item for the password recipes holds: not plain
+# printable ASCII, so `security` prints it as hex and the recipe must turn it back into bytes.
+KEYCHAIN_PASSWORD = 'skill-check-only "pässwörd"'
+
+
+def opens_with_raw_password(binary, locked, out, env):
+    """Whether `locked` opens with KEYCHAIN_PASSWORD's own UTF-8 bytes, so the recipe that
+    encrypted it passed the item's bytes and not a hex or escaped rendering of them."""
+    if not os.path.exists(locked):
+        return False, f"{locked} was not written"
+    proc = subprocess.run([binary, "--agent", "security", "decrypt", locked, "--password-fd", "0",
+                           "-o", out],
+                          input=KEYCHAIN_PASSWORD.encode("utf-8"), capture_output=True, env=env)
+    if proc.returncode != 0:
+        return False, proc.stdout.decode("utf-8", "replace")[-300:]
+    return True, ""
 
 
 def add_keychain_item(work):
@@ -981,6 +995,13 @@ def main():
                     tally["checks"]["PASS" if ok else "FAIL"] += 1
                     if not ok:
                         failures.append(f"{name}: {line}\n        check {detail}")
+            if name == "document-properties" and pw_item:
+                ok, detail = opens_with_raw_password(binary, f"{recipe}/locked.pdf",
+                                                     f"{recipe}/raw-password-check.pdf", denv)
+                tally["checks"]["PASS" if ok else "FAIL"] += 1
+                if not ok:
+                    failures.append(f"{name}: the keychain recipe did not pass the item's own "
+                                    f"bytes\n        {detail}")
     finally:
         if client is not None:
             client.close()

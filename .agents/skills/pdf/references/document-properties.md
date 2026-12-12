@@ -48,14 +48,14 @@ pdf-goat --agent accessibility check "$W/a11y.pdf"
 
 ## 5. Passwords and permissions
 
-Each credential command reads the password from its stdin pipe; `0` is a descriptor, not a password. Agent shells give commands no stdin, so pipe it from the keychain item `$PW_ITEM` (macOS `security`): it then never reaches argv, env, a file or the transcript. MCP `run` has no pipe. `-w` ends the password with a newline, which `tr` deletes (a newline that reaches `pdf-goat` is rejected, not trimmed); it prints a password that is not printable ASCII as hex, so for such an item use `xxd -r -p` in place of `tr -d '\n'`. Outputs must be new paths.
+Each credential command reads the password from its stdin pipe; `0` is a descriptor, not a password. Agent shells give commands no stdin, so pipe it from the keychain item `$PW_ITEM` (macOS `security`): it then never reaches argv, env, a file or the transcript. MCP `run` has no pipe. `-g` prints the password on stderr as `password: "…"`, or as `password: 0x…` hex when it holds anything but plain printable ASCII; the `perl` step turns either back into the password's own bytes, with no newline (a newline that reaches `pdf-goat` is rejected, not trimmed). Outputs must be new paths.
 
 ```bash
-security find-generic-password -s "$PW_ITEM" -w | tr -d '\n' | pdf-goat --agent security encrypt "$W/meta.pdf" --password-fd 0 -o "$W/locked.pdf"
+security find-generic-password -s "$PW_ITEM" -g 2>&1 >/dev/null | perl -ne 'print pack("H*", $1) if /^password: 0x(\S+)/; print $1 if /^password: "(.*)"$/' | pdf-goat --agent security encrypt "$W/meta.pdf" --password-fd 0 -o "$W/locked.pdf"
 pdf-goat --agent preflight "$W/locked.pdf"
-security find-generic-password -s "$PW_ITEM" -w | tr -d '\n' | pdf-goat --agent security decrypt "$W/locked.pdf" --password-fd 0 -o "$W/unlocked.pdf"
+security find-generic-password -s "$PW_ITEM" -g 2>&1 >/dev/null | perl -ne 'print pack("H*", $1) if /^password: 0x(\S+)/; print $1 if /^password: "(.*)"$/' | pdf-goat --agent security decrypt "$W/locked.pdf" --password-fd 0 -o "$W/unlocked.pdf"
 pdf-goat --agent info "$W/unlocked.pdf"
-security find-generic-password -s "$PW_ITEM" -w | tr -d '\n' | pdf-goat --agent security permissions "$W/meta.pdf" --owner-fd 0 --no-print --no-copy -o "$W/restricted.pdf"
+security find-generic-password -s "$PW_ITEM" -g 2>&1 >/dev/null | perl -ne 'print pack("H*", $1) if /^password: 0x(\S+)/; print $1 if /^password: "(.*)"$/' | pdf-goat --agent security permissions "$W/meta.pdf" --owner-fd 0 --no-print --no-copy -o "$W/restricted.pdf"
 pdf-goat --agent info "$W/restricted.pdf"
 ```
 
