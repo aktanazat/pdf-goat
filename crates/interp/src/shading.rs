@@ -258,7 +258,11 @@ impl Shading {
             .or_else(|| object.as_stream().map(|s| &s.dict))?;
         let shading_type = d.get_i64(b"ShadingType")? as u8;
         let space = ColorSpace::load(doc, d.get(b"ColorSpace")?, Some(resources), cache)?;
-        let bbox = d.get_array(b"BBox").and_then(Rect::from_array);
+        let bbox = doc
+            .resolve_numbers(d, b"BBox")
+            .ok()?
+            .as_deref()
+            .and_then(Rect::from_array);
         let background = d.get_array(b"Background").map(|a| {
             to_rgb(
                 &space,
@@ -289,8 +293,10 @@ impl Shading {
         let field = match shading_type {
             1 => {
                 let domain = numbers(d, b"Domain", [0.0, 1.0, 0.0, 1.0]);
-                let matrix = d
-                    .get_array(b"Matrix")
+                let matrix = doc
+                    .resolve_numbers(d, b"Matrix")
+                    .ok()?
+                    .as_deref()
                     .and_then(Matrix::from_array)
                     .unwrap_or(Matrix::IDENTITY);
                 let inverse = matrix.invert()?;

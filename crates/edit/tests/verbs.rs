@@ -767,6 +767,16 @@ fn exact_region_redaction_is_pinned_and_removes_only_the_selected_page_occurrenc
     let existing = fs::read(&out).expect("accepted candidate");
     run(dir.path(), &args).expect_err("must not overwrite an existing candidate");
     assert_eq!(fs::read(&out).expect("candidate retained"), existing);
+    // A preview refuses the output its run would refuse, and creates nothing on the way.
+    let refused = run(dir.path(), &[args.as_slice(), &["--dry-run"]].concat())
+        .expect_err("the run it previews would be refused");
+    assert!(refused.to_string().contains("File exists"), "{refused}");
+    let unmade = dir.path().join("unmade");
+    let nested = unmade.join("candidate.pdf");
+    let mut fresh = args;
+    fresh[7] = nested.to_str().expect("path");
+    run(dir.path(), &[fresh.as_slice(), &["--dry-run"]].concat()).expect("a new output");
+    assert!(!unmade.exists(), "a preview creates no directory");
 }
 
 #[test]
@@ -1660,5 +1670,754 @@ fn paints_a_region_edge_cannot_cut_fail_closed_without_writing() {
             1,
             "{what}: nothing written"
         );
+    }
+}
+
+/// A region in the `search` frame (y down from the top of a 792 pt page) as
+/// PDF user space.
+fn user_space(x0: f64, top: f64, x1: f64, bottom: f64) -> (f64, f64, f64, f64) {
+    (x0, 792.0 - bottom, x1, 792.0 - top)
+}
+
+/// Every point the path operators of `ops` name, with `re` corners, in the
+/// space they are written in.
+fn path_points(ops: &[pdf_core::Operation]) -> Vec<(f64, f64)> {
+    let mut points = Vec::new();
+    for op in ops {
+        let n: Vec<f64> = op.operands.iter().filter_map(Object::as_f64).collect();
+        match op.operator.as_slice() {
+            b"m" | b"l" | b"c" | b"v" | b"y" => {
+                points.extend(n.chunks(2).map(|pair| (pair[0], pair[1])));
+            }
+            b"re" => {
+                let [x, y, w, h] = n[..] else {
+                    panic!("re takes four numbers")
+                };
+                points.extend([(x, y), (x + w, y), (x + w, y + h), (x, y + h)]);
+            }
+            _ => {}
+        }
+    }
+    points
+}
+
+fn strictly_inside(point: (f64, f64), region: (f64, f64, f64, f64)) -> bool {
+    point.0 > region.0 && point.0 < region.2 && point.1 > region.1 && point.1 < region.3
+}
+
+#[test]
+fn paths_in_a_region_are_cut_at_its_edges_whatever_the_order_of_the_regions() {
+    // A stroked polyline and a fill crossing the first region's left and right edges, a
+    // signature stroked wholly inside the second (its box plus 10 pt is the region), and a
+    // mark inside the fourth region that the third one also overlaps.
+    let content = b"q 0 0 0 RG 3 w 1 J 1 j 100 520 m 130 580 l 160 505 l 190 590 l 220 510 l \
+        250 585 l 280 515 l 300 560 l S Q \
+        q 0 0 0.6 rg 110 450 m 290 450 l 290 470 l 110 470 l h f Q \
+        q 0 0 0 RG 2 w 150 640 m 170 680 l 190 620 l 210 675 l 230 625 l 250 660 l S Q \
+        q 0.6 0 0 rg 180 300 m 290 300 l 290 360 l 180 360 l h f Q ";
+    let regions = [
+        "1:120,192,280,352",
+        "1:140,102,260,182",
+        "1:100,422,200,502",
+        "1:150,422,300,502",
+    ];
+    let boxes = [
+        user_space(120.0, 192.0, 280.0, 352.0),
+        user_space(140.0, 102.0, 260.0, 182.0),
+        user_space(100.0, 422.0, 200.0, 502.0),
+        user_space(150.0, 422.0, 300.0, 502.0),
+    ];
+    let mut written = Vec::new();
+    for order in [[0, 1, 2, 3], [3, 2, 1, 0]] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut pdf = one_page();
+        let mut data = content.to_vec();
+        data.extend_from_slice(UNRELATED);
+        let stream = pdf.stream("", &data);
+        let (src, digest) = pdf.finish(
+            &dir.path().join("paths.pdf"),
+            &format!("/Contents {stream} 0 R /Resources << /Font << /F1 4 0 R >> >>"),
+            "",
+        );
+        let selected: Vec<&str> = order.iter().map(|&index| regions[index]).collect();
+        let result = redact_regions(dir.path(), &src, &digest, &selected).expect("redact");
+        assert_eq!(result["removed"]["paths"], 4, "{order:?}");
+        let candidate = Document::open(output(&result)).expect("candidate");
+        let ops = first_content(&candidate);
+        let points = path_points(&ops);
+        for region in boxes {
+            assert!(
+                points.iter().all(|point| !strictly_inside(*point, region)),
+                "{order:?}: a path point inside {region:?}"
+            );
+        }
+        // What lies outside stays: the polyline's ends and the fill's sides.
+        for kept in [
+            (100.0, 520.0),
+            (300.0, 560.0),
+            (110.0, 450.0),
+            (290.0, 470.0),
+        ] {
+            assert!(points.contains(&kept), "{order:?}: {kept:?} lost");
+        }
+        let page = candidate.page(0).expect("page");
+        let pixels =
+            pdf_render::render_page(&candidate, &page, &pdf_render::RenderOptions::default())
+                .expect("render");
+        // On the polyline's kept start (x 105, y 530) and the fill's kept side (x 112, y 460).
+        assert_eq!(pixels.pixel(105, 262), Some([0, 0, 0, 255]), "{order:?}");
+        assert_eq!(pixels.pixel(112, 332), Some([0, 0, 153, 255]), "{order:?}");
+        written.push(ops);
+    }
+    assert_eq!(
+        written[0], written[1],
+        "the cut does not depend on region order"
+    );
+}
+
+#[test]
+fn a_cut_dashed_line_keeps_its_dashes_where_they_were() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = one_page();
+    let mut data = b"q 0 0 0 RG 2 w [6 4] 1 d 50 400 m 400 400 l S Q ".to_vec();
+    data.extend_from_slice(UNRELATED);
+    let stream = pdf.stream("", &data);
+    let (src, digest) = pdf.finish(
+        &dir.path().join("dashed.pdf"),
+        &format!("/Contents {stream} 0 R /Resources << /Font << /F1 4 0 R >> >>"),
+        "",
+    );
+    let result = redact_regions(dir.path(), &src, &digest, &["1:150,382,250,402"]).expect("redact");
+    assert_eq!(result["removed"]["paths"], 1);
+    let candidate = Document::open(output(&result)).expect("candidate");
+    let region = user_space(150.0, 382.0, 250.0, 402.0);
+    // No kept piece of the line runs through the region, not just no vertex in it.
+    let mut start = None;
+    for op in first_content(&candidate) {
+        let numbers: Vec<f64> = op.operands.iter().filter_map(Object::as_f64).collect();
+        match (op.operator.as_slice(), numbers.as_slice()) {
+            (b"m", &[x, y]) => start = Some((x, y)),
+            (b"l", &[x, y]) => {
+                let (x0, y0) = start.expect("a segment start");
+                for step in 0..=100 {
+                    let t = f64::from(step) / 100.0;
+                    let point = (x0 + (x - x0) * t, y0 + (y - y0) * t);
+                    assert!(!strictly_inside(point, region), "{point:?} is drawn");
+                }
+                start = Some((x, y));
+            }
+            _ => {}
+        }
+    }
+    let render = |doc: &Document| {
+        let page = doc.page(0).expect("page");
+        pdf_render::render_page(doc, &page, &pdf_render::RenderOptions::default()).expect("render")
+    };
+    let (before, after) = (
+        render(&Document::open(&src).expect("source")),
+        render(&candidate),
+    );
+    // Row 392 is the line; outside the region and the box's edge the dashes match.
+    for x in (40..148).chain(253..410) {
+        assert_eq!(before.pixel(x, 392), after.pixel(x, 392), "x {x}");
+    }
+}
+
+#[test]
+fn a_type3_glyph_goes_when_its_procedure_paints_inside_a_region() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = one_page();
+    // The glyph's box is x 100..110; its procedure paints a bar at x 120..140, y 516..524.
+    let proc = pdf.stream(
+        "",
+        b"1000 0 0 0 1000 1000 d1 0 0 0 rg 2000 -400 m 4000 -400 l 4000 400 l 2000 400 l h f",
+    );
+    let font = pdf.add(&format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] \
+         /CharProcs << /bar {proc} 0 R >> /Encoding << /Type /Encoding /Differences [65 /bar] >> \
+         /FirstChar 65 /LastChar 65 /Widths [1000] /Resources << >> >>"
+    ));
+    let mut data = b"BT /T3 10 Tf 100 520 Td (A) Tj ET ".to_vec();
+    data.extend_from_slice(UNRELATED);
+    let stream = pdf.stream("", &data);
+    let (src, digest) = pdf.finish(
+        &dir.path().join("type3.pdf"),
+        &format!("/Contents {stream} 0 R /Resources << /Font << /F1 4 0 R /T3 {font} 0 R >> >>"),
+        "",
+    );
+    let result = redact_regions(dir.path(), &src, &digest, &["1:115,262,145,280"]).expect("redact");
+    assert_eq!(result["removed"]["glyphs"], 1);
+    let candidate = Document::open(output(&result)).expect("candidate");
+    // The glyph's name has no Unicode, so look for its code in what the page shows.
+    let shown: Vec<Vec<u8>> = first_content(&candidate)
+        .iter()
+        .filter(|op| matches!(op.operator.as_slice(), b"Tj" | b"TJ"))
+        .flat_map(|op| match &op.operands[0] {
+            Object::Array(items) => items.clone(),
+            other => vec![other.clone()],
+        })
+        .filter_map(|item| item.as_string().map(|s| s.as_bytes().to_vec()))
+        .collect();
+    assert_eq!(shown, [b"unrelated-visible-line".to_vec()]);
+}
+
+#[test]
+fn a_removed_span_leaves_one_displacement_across_font_changes_scaling_and_kerns() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = one_page();
+    let bold = pdf.add(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>",
+    );
+    let lines = [
+        // JOHN in Helvetica, WILLIAMS in Helvetica-Bold.
+        "BT /F1 14 Tf 72 700 Td (Patient: JOHN ) Tj /F2 14 Tf (WILLIAMS) Tj /F1 14 Tf ( born 1970.) Tj ET",
+        // A typesetter's pair kern between the kept A and the removed V.
+        "BT /F1 14 Tf 72 650 Td [(Signed by A) -80 (VERY) 40 ( on 3 May.)] TJ ET",
+        // A size change and horizontal scaling inside the removed span.
+        "BT /F1 14 Tf 72 600 Td (Size ) Tj 150 Tz (WI) Tj /F1 10 Tf (DE) Tj 100 Tz /F1 14 Tf ( text) Tj ET",
+    ];
+    let data = format!("{} {}", lines.join(" "), String::from_utf8_lossy(UNRELATED));
+    let stream = pdf.stream("", data.as_bytes());
+    let (src, digest) = pdf.finish(
+        &dir.path().join("spans.pdf"),
+        &format!("/Contents {stream} 0 R /Resources << /Font << /F1 4 0 R /F2 {bold} 0 R >> >>"),
+        "",
+    );
+    let source = Document::open(&src).expect("source");
+    let before = pdf_text::extract_page(&source, 0, TextFlags::WORDS)
+        .expect("words")
+        .words();
+    let rect = |text: &str| {
+        before
+            .iter()
+            .find(|word| word.text == text)
+            .unwrap_or_else(|| panic!("{text}"))
+            .rect
+    };
+    let (john, williams, wide) = (rect("JOHN"), rect("WILLIAMS"), rect("WIDE"));
+    // VERY runs from x 148.6 (the A before it ends at 147.5) to 186.7.
+    let very = rect("AVERY");
+    let regions = [
+        format!("1:{},{},{},{}", john.x0, john.y0, williams.x1, williams.y1),
+        format!("1:149,{},186,{}", very.y0, very.y1),
+        format!("1:{},{},{},{}", wide.x0, wide.y0, wide.x1, wide.y1),
+    ];
+    let selected: Vec<&str> = regions.iter().map(String::as_str).collect();
+    let result = redact_regions(dir.path(), &src, &digest, &selected).expect("redact");
+    let candidate = Document::open(output(&result)).expect("candidate");
+    let after = pdf_text::extract_page(&candidate, 0, TextFlags::WORDS)
+        .expect("words")
+        .words();
+    let texts: Vec<&str> = after.iter().map(|word| word.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "Patient:",
+            "born",
+            "1970.",
+            "Signed",
+            "by",
+            "A",
+            "on",
+            "3",
+            "May.",
+            "Size",
+            "text",
+            "unrelated-visible-line"
+        ]
+    );
+    // Every kept word stays where it was.
+    for word in &after {
+        let old = before
+            .iter()
+            .find(|old| old.text == word.text || old.text == "AVERY" && word.text == "A")
+            .expect("a kept word");
+        assert!(
+            (word.rect.x0 - old.rect.x0).abs() < 1e-3 && (word.rect.y0 - old.rect.y0).abs() < 1e-3,
+            "{} moved",
+            word.text
+        );
+    }
+    let ops = first_content(&candidate);
+    let numbers: Vec<f64> = ops
+        .iter()
+        .filter(|op| op.operator == b"TJ")
+        .flat_map(|op| {
+            op.operands[0]
+                .as_array()
+                .expect("TJ array")
+                .iter()
+                .filter_map(Object::as_f64)
+        })
+        .collect();
+    // One number per removed span; the kern before VERY is part of its gap.
+    assert_eq!(numbers.len(), 3, "{numbers:?}");
+    assert!(numbers.contains(&-2763.0), "{numbers:?}");
+    // The bold font showed only removed glyphs, so nothing selects it any more.
+    assert!(
+        !ops.iter()
+            .any(|op| op.operator == b"Tf" && op.operands[0].as_name() == Some(b"F2".as_slice())),
+        "{ops:?}"
+    );
+}
+
+#[test]
+fn redaction_keeps_optional_content_bound_to_its_layer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = one_page();
+    let layer = pdf.add("<< /Type /OCG /Name (Draft layer) >>");
+    let mut data = b"/OC /L1 BDC BT /F1 24 Tf 100 520 Td (secret-in-region) Tj ET \
+        BT /F1 24 Tf 100 300 Td (DRAFT-LAYER-OFF) Tj ET EMC \
+        /Span /P1 BDC BT /F1 12 Tf 100 600 Td (secret-span) Tj ET EMC \
+        /Span /P1 BDC BT /F1 12 Tf 400 600 Td (kept-span) Tj ET EMC "
+        .to_vec();
+    data.extend_from_slice(UNRELATED);
+    let stream = pdf.stream("", &data);
+    let (src, digest) = pdf.finish(
+        &dir.path().join("layer.pdf"),
+        &format!(
+            "/Contents {stream} 0 R /Resources << /Font << /F1 4 0 R >> \
+             /Properties << /L1 {layer} 0 R /P1 << /ActualText (the span's words) >> >> >>"
+        ),
+        &format!("/OCProperties << /OCGs [{layer} 0 R] /D << /OFF [{layer} 0 R] >> >>"),
+    );
+    let result = redact_regions(
+        dir.path(),
+        &src,
+        &digest,
+        &["1:90,240,320,290", "1:90,180,200,200"],
+    )
+    .expect("redact");
+    let candidate = Document::open(output(&result)).expect("candidate");
+    let ops = first_content(&candidate);
+    let tags: Vec<&Object> = ops
+        .iter()
+        .filter(|op| op.operator == b"BDC")
+        .map(|op| &op.operands[1])
+        .collect();
+    assert_eq!(tags[0].as_name(), Some(b"L1".as_slice()), "{tags:?}");
+    let page = candidate.page(0).expect("page");
+    let properties = candidate
+        .resolve_key(&page.resources, b"Properties")
+        .expect("properties");
+    let properties = properties.as_dict().expect("a dictionary");
+    let ocgs = candidate
+        .resolve_key(&candidate.catalog().expect("catalog"), b"OCProperties")
+        .expect("OCProperties");
+    let bound = candidate
+        .resolve_key(ocgs.as_dict().expect("OCProperties"), b"OCGs")
+        .expect("OCGs");
+    assert_eq!(
+        properties.get(b"L1").and_then(Object::as_reference),
+        bound.as_array().expect("OCGs")[0].as_reference()
+    );
+    // The span that lost its text names a copy without the replacement text; the one
+    // that kept its text keeps the shared list.
+    let removed = tags[1].as_name().expect("a name");
+    assert_ne!(removed, b"P1");
+    let copy = candidate
+        .resolve(properties.get(removed).expect("the copy"))
+        .expect("resolve");
+    assert!(!copy.as_dict().expect("dict").contains_key(b"ActualText"));
+    assert_eq!(tags[2].as_name(), Some(b"P1".as_slice()));
+    // The layer stays off: nothing shows where its line outside the region is.
+    let pixels = pdf_render::render_page(&candidate, &page, &pdf_render::RenderOptions::default())
+        .expect("render");
+    for x in (100..300).step_by(4) {
+        for y in (470..500).step_by(2) {
+            assert_eq!(pixels.pixel(x, y), Some([255, 255, 255, 255]), "({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn indirect_form_matrices_and_mask_boxes_are_read_and_unreadable_masks_fail_closed() {
+    // A form whose /Matrix moves its text 300 pt right through an indirect number.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = one_page();
+    let shift = pdf.add("300");
+    let form = pdf.stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [-1000 -1000 2000 2000] /Matrix [1 0 0 1 {shift} 0 R 0] \
+             /Resources << /Font << /F1 4 0 R >> >>"
+        ),
+        b"BT /F1 24 Tf 100 520 Td (SECRET-IN-FORM) Tj ET",
+    );
+    let mut data = b"q /Fm1 Do Q ".to_vec();
+    data.extend_from_slice(UNRELATED);
+    let stream = pdf.stream("", &data);
+    let (src, digest) = pdf.finish(
+        &dir.path().join("matrix.pdf"),
+        &format!(
+            "/Contents {stream} 0 R /Resources << /Font << /F1 4 0 R >> /XObject << /Fm1 {form} 0 R >> >>"
+        ),
+        "",
+    );
+    let result = redact_regions(dir.path(), &src, &digest, &["1:395,247,600,280"]).expect("redact");
+    assert_eq!(result["removed"]["glyphs"], "SECRET-IN-FORM".len());
+    assert_streams_omit(
+        &Document::open(output(&result)).expect("candidate"),
+        b"SECRET-IN-FORM",
+    );
+
+    // A mask group with an indirect /BBox, and one without a /BBox at all.
+    for (bbox, readable) in [("/BBox {box} 0 R", true), ("", false)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut pdf = one_page();
+        let area = pdf.add("[0 0 612 792]");
+        let group = pdf.stream(
+            &format!(
+                "/Type /XObject /Subtype /Form {} /Group << /S /Transparency /CS /DeviceGray >>",
+                bbox.replace("{box}", &area.to_string())
+            ),
+            b"0 g 0 0 612 792 re f",
+        );
+        let mut data = b"q /GS1 gs BT /F1 24 Tf 100 300 Td (MASKED-AWAY-TEXT) Tj ET Q ".to_vec();
+        data.extend_from_slice(UNRELATED);
+        let stream = pdf.stream("", &data);
+        let (src, digest) = pdf.finish(
+            &dir.path().join("mask.pdf"),
+            &format!(
+                "/Contents {stream} 0 R /Resources << /Font << /F1 4 0 R >> \
+                 /ExtGState << /GS1 << /SMask << /S /Luminosity /G {group} 0 R >> >> >> >>"
+            ),
+            "",
+        );
+        // The region is over the unrelated line, away from what the mask hides.
+        let outcome = redact_regions(dir.path(), &src, &digest, &["1:90,40,400,60"]);
+        if readable {
+            let result = outcome.expect("a mask that can be read is kept");
+            let candidate = Document::open(output(&result)).expect("candidate");
+            let page = candidate.page(0).expect("page");
+            let states = candidate
+                .resolve_key(&page.resources, b"ExtGState")
+                .expect("ExtGState");
+            let masks: Vec<Object> = states
+                .as_dict()
+                .expect("dict")
+                .iter()
+                .map(|(_, state)| {
+                    let state = candidate
+                        .resolve_dict(state)
+                        .expect("resolve")
+                        .expect("dict");
+                    candidate.resolve_key(&state, b"SMask").expect("SMask")
+                })
+                .collect();
+            assert!(
+                masks
+                    .iter()
+                    .all(|mask| mask.as_dict().is_some_and(|mask| mask.get(b"G").is_some())),
+                "{masks:?}"
+            );
+        } else {
+            let error = outcome.expect_err("text paints through a mask that cannot be read");
+            assert!(
+                error.to_string().contains("cannot read the soft mask"),
+                "{error}"
+            );
+            assert_eq!(fs::read_dir(dir.path()).expect("list").count(), 1);
+        }
+    }
+}
+
+/// The font the first page's resources name `name`.
+fn page_font(doc: &Document, name: &[u8]) -> Dict {
+    let page = doc.page(0).expect("page");
+    let resources = doc
+        .resolve_key(&page.dict, b"Resources")
+        .expect("resources");
+    let fonts = doc
+        .resolve_key(resources.as_dict().expect("resource dictionary"), b"Font")
+        .expect("fonts");
+    doc.resolve_dict(
+        fonts
+            .as_dict()
+            .expect("font dictionary")
+            .get(name)
+            .expect("font"),
+    )
+    .expect("resolve font")
+    .expect("font dictionary")
+}
+
+fn decoded(doc: &Document, object: &Object) -> Vec<u8> {
+    let stream = doc
+        .resolve_stream(object)
+        .expect("resolve stream")
+        .expect("stream");
+    doc.decode_stream(&stream).expect("decode").data
+}
+
+/// The CIDs a `/W` array gives widths.
+fn listed_cids(doc: &Document, widths: &[Object]) -> Vec<u32> {
+    let number = |object: &Object| {
+        doc.resolve(object)
+            .expect("resolve")
+            .as_i64()
+            .map(|value| value as u32)
+    };
+    let mut cids = Vec::new();
+    let mut i = 0;
+    while i < widths.len() {
+        let first = number(&widths[i]).expect("first CID");
+        match doc.resolve(&widths[i + 1]).expect("resolve") {
+            Object::Array(values) => {
+                cids.extend(first..first + values.len() as u32);
+                i += 2;
+            }
+            last => {
+                cids.extend(first..=last.as_i64().expect("last CID") as u32);
+                i += 3;
+            }
+        }
+    }
+    cids
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_redacted_words_letters_leave_the_subset_fonts_that_drew_them() {
+    const KEPT: &str = "Patient name";
+    const GONE: &str = "XQZvw";
+    for path in [
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/Supplemental/STIXGeneral.otf",
+    ] {
+        let source = pdf_font::Font::parse(fs::read(path).expect("macOS font")).expect("font");
+        let mut letters: Vec<char> = Vec::new();
+        for letter in KEPT.chars().chain(GONE.chars()) {
+            if !letters.contains(&letter) {
+                letters.push(letter);
+            }
+        }
+        let texts: Vec<String> = letters.iter().map(char::to_string).collect();
+        let glyphs: Vec<pdf_font::EmbedGlyph<'_>> = letters
+            .iter()
+            .zip(&texts)
+            .map(|(&letter, text)| pdf_font::EmbedGlyph {
+                glyph_id: source.glyph_for_char(letter).expect("glyph"),
+                unicode: text,
+            })
+            .collect();
+        let mut builder = PdfBuilder::new();
+        builder.page(612.0, 792.0);
+        let mut doc = builder.build();
+        let embedded = pdf_font::embed_font(&mut doc, &source, &glyphs).expect("embed");
+        let code = |letter: char| {
+            let index = letters.iter().position(|&l| l == letter).expect("letter");
+            embedded.codes[index]
+                .iter()
+                .fold(0u32, |code, &byte| code << 8 | u32::from(byte))
+        };
+        let hex = |text: &str| -> String {
+            text.chars()
+                .map(|letter| format!("{:04X}", code(letter)))
+                .collect()
+        };
+        let content = format!(
+            "BT /G1 24 Tf 72 700 Td <{}> Tj 0 -60 Td <{}> Tj ET",
+            hex(KEPT),
+            hex(GONE)
+        );
+        let page = doc.page(0).expect("page");
+        let stream = doc.add(Stream::new(Dict::new(), content.into_bytes()));
+        let mut dict = page.dict.clone();
+        dict.insert("Contents", stream);
+        let mut fonts = Dict::new();
+        fonts.insert("G1", embedded.font);
+        let mut resources = Dict::new();
+        resources.insert("Font", fonts);
+        dict.insert("Resources", resources);
+        doc.set(page.id, dict);
+        let bytes = doc
+            .save_to_bytes(&pdf_core::SaveOptions::default())
+            .expect("save");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("subset.pdf");
+        fs::write(&src, &bytes).expect("write");
+        let source_doc = Document::open(&src).expect("source");
+        // The second line, baseline at 640: 128 to 162 from the top.
+        let result = redact_regions(
+            dir.path(),
+            &src.to_string_lossy(),
+            &goat_common::selection::sha256(&bytes),
+            &["1:66,128,250,162"],
+        )
+        .expect("redact");
+        assert_eq!(result["removed"]["glyphs"], 5, "{path}");
+        let candidate = Document::open(output(&result)).expect("candidate");
+        let font = page_font(&candidate, b"G1");
+        let unicode = pdf_font::ToUnicodeMap::parse(&decoded(
+            &candidate,
+            font.get(b"ToUnicode").expect("ToUnicode"),
+        ))
+        .expect("ToUnicode map");
+        let descendant = candidate
+            .resolve_dict(&font.get_array(b"DescendantFonts").expect("descendants")[0])
+            .expect("resolve descendant")
+            .expect("descendant");
+        let widths = candidate.resolve_key(&descendant, b"W").expect("widths");
+        let cids = listed_cids(&candidate, widths.as_array().expect("W array"));
+        let descriptor = candidate
+            .resolve_dict(descendant.get(b"FontDescriptor").expect("descriptor"))
+            .expect("resolve descriptor")
+            .expect("descriptor");
+        let file = descriptor
+            .get(b"FontFile2")
+            .or_else(|| descriptor.get(b"FontFile3"))
+            .expect("font program");
+        let program = pdf_font::Font::parse(decoded(&candidate, file)).expect("program");
+        let map = descendant
+            .get(b"CIDToGIDMap")
+            .filter(|map| map.as_name().is_none())
+            .map(|map| decoded(&candidate, map));
+        let cid_to_gid = match &map {
+            Some(map) => pdf_font::CidToGid::Map(map),
+            None => pdf_font::CidToGid::Identity,
+        };
+        for letter in GONE.chars() {
+            let cid = code(letter);
+            assert_eq!(
+                unicode.lookup(cid),
+                None,
+                "{path}: {letter} kept in ToUnicode"
+            );
+            assert!(!cids.contains(&cid), "{path}: {letter} kept in /W");
+            let gid = program.glyph_for_cid(cid, cid_to_gid).expect("glyph id");
+            assert_eq!(
+                program.glyph_bounds(gid).expect("outline"),
+                None,
+                "{path}: {letter} kept its outline"
+            );
+            assert!(
+                program
+                    .glyph_for_char(letter)
+                    .is_none_or(|gid| program.glyph_bounds(gid).expect("outline").is_none()),
+                "{path}: the program still maps {letter}"
+            );
+        }
+        for letter in KEPT.chars().filter(|letter| *letter != ' ') {
+            let cid = code(letter);
+            assert_eq!(
+                unicode.lookup(cid),
+                Some(letter.to_string()),
+                "{path}: {letter}"
+            );
+            assert!(cids.contains(&cid), "{path}: {letter} lost its width");
+            let gid = program.glyph_for_cid(cid, cid_to_gid).expect("glyph id");
+            assert!(
+                program.glyph_bounds(gid).expect("outline").is_some(),
+                "{path}: {letter} lost its outline"
+            );
+        }
+        // The kept line draws as it did.
+        let render = |doc: &Document| {
+            let page = doc.page(0).expect("page");
+            pdf_render::render_page(doc, &page, &pdf_render::RenderOptions::default())
+                .expect("render")
+        };
+        let (before, after) = (render(&source_doc), render(&candidate));
+        for y in 66..104 {
+            for x in 60..320 {
+                assert_eq!(before.pixel(x, y), after.pixel(x, y), "{path}: ({x}, {y})");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_full_width_table_keeps_the_widths_of_redacted_letters() {
+    // `/Widths` gives every printable code a width, not only the ones the page shows: a
+    // zero where the redacted word's letters were would single them out.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let widths = vec!["500"; 95].join(" ");
+    let mut pdf = Raw::default();
+    for _ in 0..3 {
+        pdf.reserve();
+    }
+    pdf.add(&format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding \
+         /FirstChar 32 /LastChar 126 /Widths [{widths}] >>"
+    ));
+    let stream = pdf.stream(
+        "",
+        b"BT /F1 12 Tf 72 700 Td (kept) Tj 0 -60 Td (XQZvw) Tj ET",
+    );
+    let (src, digest) = pdf.finish(
+        &dir.path().join("widths.pdf"),
+        &format!("/Contents {stream} 0 R /Resources << /Font << /F1 4 0 R >> >>"),
+        "",
+    );
+    let result = redact_regions(dir.path(), &src, &digest, &["1:66,140,200,160"]).expect("redact");
+    assert_eq!(result["removed"]["glyphs"], 5);
+    let candidate = Document::open(output(&result)).expect("candidate");
+    let font = page_font(&candidate, b"F1");
+    let kept = candidate.resolve_key(&font, b"Widths").expect("widths");
+    let kept: Vec<i64> = kept
+        .as_array()
+        .expect("widths array")
+        .iter()
+        .map(|width| width.as_i64().expect("width"))
+        .collect();
+    assert_eq!(kept, vec![500; 95]);
+}
+
+#[test]
+fn an_encoding_two_fonts_share_keeps_the_names_the_other_font_still_shows() {
+    // Codes 65 and 66 swap their glyphs through one /Differences both fonts name. The
+    // redaction removes the first font's "AB"; the second font still shows code 66.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = Raw::default();
+    for _ in 0..3 {
+        pdf.reserve();
+    }
+    let encoding =
+        pdf.add("<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [65 /B /A] >>");
+    let regular = pdf.add(&format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding {encoding} 0 R >>"
+    ));
+    let bold = pdf.add(&format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding {encoding} 0 R >>"
+    ));
+    let stream = pdf.stream(
+        "",
+        b"BT /F1 24 Tf 72 500 Td (AB) Tj ET BT /F2 24 Tf 72 700 Td (B) Tj ET",
+    );
+    let (src, digest) = pdf.finish(
+        &dir.path().join("shared.pdf"),
+        &format!(
+            "/Contents {stream} 0 R /Resources << /Font << /F1 {regular} 0 R /F2 {bold} 0 R >> >>"
+        ),
+        "",
+    );
+    let result = redact_regions(dir.path(), &src, &digest, &["1:66,262,140,302"]).expect("redact");
+    assert_eq!(result["removed"]["glyphs"], 2);
+    let candidate = Document::open(output(&result)).expect("candidate");
+    let font = page_font(&candidate, b"F2");
+    let encoding = candidate.resolve_key(&font, b"Encoding").expect("encoding");
+    let differences = candidate
+        .resolve_key(
+            encoding.as_dict().expect("encoding dictionary"),
+            b"Differences",
+        )
+        .expect("differences");
+    assert_eq!(
+        differences.as_array().expect("differences array"),
+        &[Object::Integer(66), Object::name("A")],
+        "code 65 went with the removed text, code 66 stays for the bold line"
+    );
+    let render = |doc: &Document| {
+        let page = doc.page(0).expect("page");
+        pdf_render::render_page(doc, &page, &pdf_render::RenderOptions::default()).expect("render")
+    };
+    let (before, after) = (
+        render(&Document::open(&src).expect("source")),
+        render(&candidate),
+    );
+    for y in 64..104 {
+        for x in 60..130 {
+            assert_eq!(before.pixel(x, y), after.pixel(x, y), "({x}, {y})");
+        }
     }
 }

@@ -594,8 +594,10 @@ pub(crate) fn pypdf_text(
     let ascent = descriptor
         .get_f64(b"Ascent")
         .unwrap_or(f64::from(standard.metrics().ascent.unwrap_or(0.0)));
-    let bbox = descriptor
-        .get_array(b"FontBBox")
+    let bbox = doc
+        .resolve_numbers(&descriptor, b"FontBBox")
+        .map_err(error)?
+        .as_deref()
         .and_then(Rect::from_array)
         .unwrap_or_else(|| {
             let b = standard.metrics().bbox;

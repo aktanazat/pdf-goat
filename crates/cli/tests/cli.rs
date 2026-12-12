@@ -416,6 +416,21 @@ fn a_redaction_cut_short_leaves_nothing_at_the_output_and_can_run_again() {
         std::fs::symlink_metadata(&out).is_err(),
         "a write cut short leaves nothing at -o"
     );
+    let leftovers: Vec<String> = std::fs::read_dir(home.path())
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.ends_with(".part"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "the signal that ended the write removed its temporary file: {leftovers:?}"
+    );
     let (code, body) = run(
         home.path(),
         &[
@@ -431,4 +446,98 @@ fn a_redaction_cut_short_leaves_nothing_at_the_output_and_can_run_again() {
     let (code, opened) = run(home.path(), &["preflight", out.to_str().expect("path")]);
     assert_eq!(code, 0, "{opened}");
     assert_eq!(opened["ok"], true);
+}
+
+/// A volume that can neither rename without replacing nor link (exFAT) still takes the
+/// output, written at its name, and the receipt says a write cut short there could leave a
+/// partial file; an existing output is still refused.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_volume_without_exclusive_rename_or_links_takes_the_output_in_place() {
+    struct Mounted<'a>(&'a Path);
+    impl Drop for Mounted<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new("hdiutil")
+                .args(["detach", "-force"])
+                .arg(self.0)
+                .output();
+        }
+    }
+    let home = home();
+    let image = home.path().join("volume.dmg");
+    let created = Command::new("hdiutil")
+        .args([
+            "create", "-size", "20m", "-fs", "ExFAT", "-volname", "PGOAT",
+        ])
+        .args(["-layout", "NONE"])
+        .arg(&image)
+        .output()
+        .expect("hdiutil create");
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let mount = home.path().join("volume");
+    std::fs::create_dir(&mount).expect("mount point");
+    let attached = Command::new("hdiutil")
+        .args(["attach", "-nobrowse", "-mountpoint"])
+        .arg(&mount)
+        .arg(&image)
+        .output()
+        .expect("hdiutil attach");
+    assert!(
+        attached.status.success(),
+        "{}",
+        String::from_utf8_lossy(&attached.stderr)
+    );
+    let _mounted = Mounted(&mount);
+    let mut builder = goat_fixtures::PdfBuilder::new();
+    builder
+        .page(612.0, 792.0)
+        .text(72.0, 72.0, "secret-value unrelated");
+    let source = builder.save(home.path().join("source.pdf"));
+    let out = mount.join("redacted.pdf");
+    let args = [
+        "redact",
+        source.to_str().expect("path"),
+        "--find",
+        "secret-value",
+        "-o",
+        out.to_str().expect("path"),
+    ];
+    let (code, body) = run(home.path(), &args);
+    assert_eq!(code, 0, "{body}");
+    assert!(
+        body["warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .is_some_and(|warning| warning.contains("written at its name directly"))),
+        "{body}"
+    );
+    let (code, opened) = run(home.path(), &["preflight", out.to_str().expect("path")]);
+    assert_eq!((code, &opened["ok"]), (0, &json!(true)), "{opened}");
+    let (code, refused) = run(home.path(), &args);
+    assert_ne!(code, 0, "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("File exists")),
+        "{refused}"
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(&mount)
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.ends_with(".part"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }

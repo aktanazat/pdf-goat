@@ -264,8 +264,8 @@ fn page_links(doc: &Document, index: usize, names: &Names) -> Result<Vec<Link>, 
             continue;
         }
         count += 1;
-        let rect = doc.resolve_key(&dict, b"Rect").map_err(pdf_error)?;
-        let Some(rect) = rect.as_array().and_then(Rect::from_array) else {
+        let rect = doc.resolve_numbers(&dict, b"Rect").map_err(pdf_error)?;
+        let Some(rect) = rect.as_deref().and_then(Rect::from_array) else {
             continue;
         };
         let destination = if let Some(value) = dict.get(b"Dest").filter(|value| !value.is_null()) {

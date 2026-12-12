@@ -30,8 +30,8 @@ use pdf_core::{Document, Matrix, ObjRef, Page, Rect};
 
 pub use annot::annotation_area;
 pub use device::{
-    AnnotationEvent, BlendMode, Brush, ClipEvent, ContentSource, Device, FillEvent, FormCall,
-    FormEvent, Glyph, GlyphPos, GlyphText, GroupEvent, ImageEvent, ImageMaskEvent,
+    AnnotationEvent, BlendMode, Brush, ClipEvent, ClipOrigin, ContentSource, Device, FillEvent,
+    FormCall, FormEvent, Glyph, GlyphPos, GlyphText, GroupEvent, ImageEvent, ImageMaskEvent,
     MarkedContentEvent, Paint, Provenance, Quad, Rgb, ShadingEvent, StrokeEvent, TextRun,
     Type3GlyphEvent,
 };

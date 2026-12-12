@@ -10,6 +10,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use goat_common::args::{flag, optional, required};
+use goat_common::paths::Published;
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use pdf_core::{Dict, Document, Encryption, NewEncryption, NewMethod, Object, Stream};
 use serde_json::{Map, Value};
@@ -188,7 +189,7 @@ fn encrypt(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatE
         encryption: aes256(&password, owner, DEFAULT_PERMISSIONS),
         ..doc::pikepdf_save_options()
     };
-    save_checked(
+    let published = save_checked(
         &opened.doc,
         &out,
         &mut options,
@@ -196,6 +197,7 @@ fn encrypt(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatE
     )?;
     let mut result = doc::result("sec-encrypt", opened.inputs(), vec![out]);
     result.insert("algorithm".to_owned(), Value::String("AES-256".to_owned()));
+    warn_if_in_place(&mut result, published);
     Ok(result)
 }
 
@@ -210,8 +212,10 @@ fn decrypt(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatE
         return Err(doc::invalid_password(&opened.path));
     }
     let out = doc::new_output_path(matches, &opened.display(), "decrypted")?;
-    save_checked(&opened.doc, &out, &mut doc::pikepdf_save_options(), None)?;
-    Ok(doc::result("sec-decrypt", opened.inputs(), vec![out]))
+    let published = save_checked(&opened.doc, &out, &mut doc::pikepdf_save_options(), None)?;
+    let mut result = doc::result("sec-decrypt", opened.inputs(), vec![out]);
+    warn_if_in_place(&mut result, published);
+    Ok(result)
 }
 
 fn permissions(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
@@ -247,12 +251,20 @@ fn permissions(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, G
         encryption: aes256(user, &owner, bits),
         ..doc::pikepdf_save_options()
     };
-    save_checked(&opened.doc, &out, &mut options, Some((user, &owner, bits)))?;
+    let published = save_checked(&opened.doc, &out, &mut options, Some((user, &owner, bits)))?;
     let mut result = doc::result("sec-permissions", opened.inputs(), vec![out]);
     result.insert("no_print".to_owned(), Value::Bool(no_print));
     result.insert("no_copy".to_owned(), Value::Bool(no_copy));
     result.insert("no_modify".to_owned(), Value::Bool(no_modify));
+    warn_if_in_place(&mut result, published);
     Ok(result)
+}
+
+/// A receipt names an output written in place, where a cut-short write leaves a partial file.
+fn warn_if_in_place(result: &mut Map<String, Value>, published: Published) {
+    if let Some(warning) = published.warning() {
+        result.insert("warnings".to_owned(), serde_json::json!([warning]));
+    }
 }
 
 fn save_checked(
@@ -260,7 +272,7 @@ fn save_checked(
     out: &str,
     options: &mut pdf_core::SaveOptions,
     passwords: Option<(&[u8], &[u8], i32)>,
-) -> Result<(), GoatError> {
+) -> Result<Published, GoatError> {
     let bytes = source.save_to_bytes(options);
     if let Encryption::New(encryption) = &mut options.encryption {
         encryption.user_password.zeroize();

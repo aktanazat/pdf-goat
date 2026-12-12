@@ -238,6 +238,14 @@ impl Font {
         }
     }
 
+    /// The sfnt face of a TrueType or OpenType font.
+    pub(crate) fn sfnt_face(&self) -> Option<&SfntFace> {
+        match &self.inner {
+            Inner::TrueType(f) | Inner::OpenTypeCff(f, _, _) => Some(f),
+            _ => None,
+        }
+    }
+
     pub(crate) fn cff_bytes(&self) -> &[u8] {
         match &self.inner {
             Inner::OpenTypeCff(_, _, (off, len)) => &self.data[*off..*off + *len],

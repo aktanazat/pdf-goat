@@ -19,6 +19,7 @@
 
 mod commands;
 mod edit_text;
+mod font_redact;
 mod image_redact;
 mod kern;
 mod ooxml;

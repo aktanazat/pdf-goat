@@ -442,7 +442,7 @@ impl Replay for ContentReplay<'_, '_> {
                     rule: FillRule::NonZero,
                     source: &engine.source,
                     path_start: 0,
-                    text: false,
+                    origin: ClipOrigin::Bounds,
                 },
             );
             engine.state.clips += 1;
@@ -627,8 +627,11 @@ impl<'r, 'd> Engine<'r, 'd> {
         let d = value
             .as_dict()
             .or_else(|| value.as_stream().map(|s| &s.dict))?;
-        let matrix = d
-            .get_array(b"Matrix")
+        let doc = self.run.doc;
+        let matrix = doc
+            .resolve_numbers(d, b"Matrix")
+            .ok()?
+            .as_deref()
             .and_then(Matrix::from_array)
             .unwrap_or(Matrix::IDENTITY)
             .concat(&self.base_ctm);
@@ -639,9 +642,13 @@ impl<'r, 'd> Engine<'r, 'd> {
             })));
         }
         let stream = value.as_stream()?.clone();
-        let bbox = d.get_array(b"BBox").and_then(Rect::from_array)?;
-        let x_step = d.get_f64(b"XStep")?;
-        let y_step = d.get_f64(b"YStep")?;
+        let bbox = doc
+            .resolve_numbers(d, b"BBox")
+            .ok()?
+            .as_deref()
+            .and_then(Rect::from_array)?;
+        let x_step = doc.resolve_key(d, b"XStep").ok()?.as_f64()?;
+        let y_step = doc.resolve_key(d, b"YStep").ok()?.as_f64()?;
         if !x_step.is_finite() || !y_step.is_finite() || x_step == 0.0 || y_step == 0.0 {
             return None;
         }
@@ -873,7 +880,7 @@ impl<'r, 'd> Engine<'r, 'd> {
                             rule: FillRule::NonZero,
                             source: &self.source,
                             path_start: self.source.op,
-                            text: true,
+                            origin: ClipOrigin::Text,
                         },
                     );
                     self.state.clips += 1;
@@ -1178,7 +1185,7 @@ impl<'r, 'd> Engine<'r, 'd> {
                     rule,
                     source: &self.source,
                     path_start: self.path_start,
-                    text: false,
+                    origin: ClipOrigin::Path,
                 },
             );
             self.state.clips += 1;
@@ -1499,15 +1506,15 @@ impl<'r, 'd> Engine<'r, 'd> {
         let form_matrix = self
             .run
             .doc
-            .resolve_key(d, b"Matrix")?
-            .as_array()
+            .resolve_numbers(d, b"Matrix")?
+            .as_deref()
             .and_then(Matrix::from_array)
             .unwrap_or(Matrix::IDENTITY);
         let bbox = self
             .run
             .doc
-            .resolve_key(d, b"BBox")?
-            .as_array()
+            .resolve_numbers(d, b"BBox")?
+            .as_deref()
             .and_then(Rect::from_array)
             .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
         let matrix = form_matrix.concat(&self.state.ctm);
@@ -1570,7 +1577,7 @@ impl<'r, 'd> Engine<'r, 'd> {
                 rule: FillRule::NonZero,
                 source: &self.source,
                 path_start: self.source.op,
-                text: false,
+                origin: ClipOrigin::Bounds,
             },
         );
         self.state.clips += 1;
@@ -1699,15 +1706,18 @@ impl<'r, 'd> Engine<'r, 'd> {
         let d = value.as_dict()?;
         let object = d.get(b"G")?;
         let stream = self.run.doc.resolve_stream(object).ok()??;
-        let matrix = stream
-            .dict
-            .get_array(b"Matrix")
+        let doc = self.run.doc;
+        let matrix = doc
+            .resolve_numbers(&stream.dict, b"Matrix")
+            .ok()?
+            .as_deref()
             .and_then(Matrix::from_array)
             .unwrap_or(Matrix::IDENTITY)
             .concat(&self.state.ctm);
-        let bbox = stream
-            .dict
-            .get_array(b"BBox")
+        let bbox = doc
+            .resolve_numbers(&stream.dict, b"BBox")
+            .ok()?
+            .as_deref()
             .and_then(Rect::from_array)?
             .transform(&matrix);
         let group = self.run.doc.resolve_key(&stream.dict, b"Group").ok()?;

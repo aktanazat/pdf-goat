@@ -766,6 +766,7 @@ fn markup(matches: &ArgMatches, kind: &str) -> ResultMap {
     } else {
         output(matches, &source, kind, "pdf")?
     };
+    let mut published = None;
     if digest.is_some() {
         let bytes = doc
             .save_to_bytes(&pdf_core::SaveOptions {
@@ -782,7 +783,7 @@ fn markup(matches: &ArgMatches, kind: &str) -> ResultMap {
                 "annotated candidate lost pages when reopened",
             ));
         }
-        goat_common::paths::write_new(&path, reopened.source_bytes())?;
+        published = goat_common::paths::write_new(&path, reopened.source_bytes())?.warning();
     } else {
         save(&doc, &path, true)?;
     }
@@ -796,6 +797,9 @@ fn markup(matches: &ArgMatches, kind: &str) -> ResultMap {
     }
     if let Some(digest) = digest {
         result.insert("source_sha256".into(), json!(digest));
+    }
+    if let Some(warning) = published {
+        result.insert("warnings".into(), json!([warning]));
     }
     result.insert("marks".into(), json!(selected.len()));
     result.insert("quads".into(), selected.iter().map(|(index, points)| {

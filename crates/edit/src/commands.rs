@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,7 +6,9 @@ use clap::ArgMatches;
 use clap::parser::ValueSource;
 use goat_common::args::{optional, required};
 use goat_common::parse::{parse_color, parse_pages, parse_point, parse_rect, selected_page};
-use goat_common::paths::{default_out, ensure_parent, new_output, out_dir, resolve};
+use goat_common::paths::{
+    check_new_output, default_out, ensure_parent, new_output, out_dir, resolve,
+};
 use goat_common::py::parse_float;
 use goat_common::{Ctx, GoatError};
 use pdf_core::{Document, ObjRef, Point, Rect, SaveOptions};
@@ -14,7 +16,7 @@ use pdf_forms::WidgetType;
 use pdf_text::{Block, TextFlags};
 use serde_json::{Map, Value};
 
-use crate::{EditError, edit_text, ooxml, place, plumber, pyfmt, redact};
+use crate::{EditError, edit_text, font_redact, ooxml, place, plumber, pyfmt, redact};
 
 fn source(matches: &ArgMatches) -> Result<PathBuf, GoatError> {
     resolve(required::<String>(matches, "file")?)
@@ -186,6 +188,14 @@ pub(crate) fn redact(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Val
             reports.push((index, redact::apply(&mut doc, index, rects, &policy)?));
         }
     }
+    // No font keeps a record of glyphs only the removed text used.
+    let mut fonts: HashMap<ObjRef, font_redact::Glyphs> = HashMap::new();
+    for (_, report) in &reports {
+        for (font, glyphs) in &report.fonts {
+            fonts.entry(*font).or_default().add(glyphs);
+        }
+    }
+    font_redact::forget(&mut doc, &fonts)?;
     let bytes = doc
         .save_to_bytes(&SaveOptions {
             compress_streams: true,
@@ -294,12 +304,17 @@ pub(crate) fn redact(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Val
         );
     }
     warnings.push("This is region removal, not document sanitization. Unselected content, metadata, bookmarks and attachments need separate review.".to_owned());
-    result.insert("warnings".into(), serde_json::json!(warnings));
+    let requested = requested(matches, &src, "redacted", "pdf")?;
     if matches.get_flag("dry_run") {
+        // The run it previews would refuse an existing output; so does the preview.
+        check_new_output(&requested)?;
+        result.insert("warnings".into(), serde_json::json!(warnings));
         return Ok(result);
     }
-    let out = new_output(&requested(matches, &src, "redacted", "pdf")?)?;
-    goat_common::paths::write_new(&out, reopened.source_bytes())?;
+    let out = new_output(&requested)?;
+    let published = goat_common::paths::write_new(&out, reopened.source_bytes())?;
+    warnings.extend(published.warning().map(str::to_owned));
+    result.insert("warnings".into(), serde_json::json!(warnings));
     result.insert("outputs".into(), serde_json::json!([out.to_string_lossy()]));
     Ok(result)
 }

@@ -281,14 +281,16 @@ fn pdfminer_descent(doc: &Document, font: &PdfFont) -> f64 {
         return 0.0;
     };
     if font.subtype() == FontSubtype::Type3 {
-        let bbox = dict
-            .get(b"FontBBox")
-            .and_then(|o| doc.resolve_array(o).ok().flatten())
+        let bbox = doc
+            .resolve_numbers(&dict, b"FontBBox")
+            .ok()
+            .flatten()
             .and_then(|items| items.get(1).and_then(Object::as_f64))
             .unwrap_or(0.0);
-        let matrix = dict
-            .get(b"FontMatrix")
-            .and_then(|o| doc.resolve_array(o).ok().flatten())
+        let matrix = doc
+            .resolve_numbers(&dict, b"FontMatrix")
+            .ok()
+            .flatten()
             .and_then(|items| Matrix::from_array(&items))
             .unwrap_or(Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0));
         return bbox * (matrix.b + matrix.d);

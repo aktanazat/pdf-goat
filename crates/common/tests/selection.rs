@@ -88,3 +88,55 @@ fn a_new_candidate_never_replaces_an_existing_file_or_source_alias() {
         0o600
     );
 }
+
+#[test]
+fn any_name_the_volume_allows_can_be_published() {
+    let dir = tempfile::tempdir().expect("private fixture directory");
+    // 250 bytes: within the 255-byte name limit, but not with a long temporary suffix added.
+    let output = dir.path().join(format!("{}.pdf", "n".repeat(246)));
+    write_new(&output, b"complete synthetic candidate").expect("a long name");
+    assert_eq!(
+        fs::read(&output).expect("published"),
+        b"complete synthetic candidate"
+    );
+}
+
+#[test]
+fn temporaries_that_killed_runs_left_are_removed_by_the_next_publish() {
+    let dir = tempfile::tempdir().expect("private fixture directory");
+    let mut child = std::process::Command::new("/usr/bin/true")
+        .spawn()
+        .expect("a process that ends");
+    let dead = child.id();
+    child.wait().expect("ended");
+    let live = std::os::unix::process::parent_id();
+    let stale = [
+        format!(".pdf-goat.{dead}.0.part"),
+        // The name earlier versions gave their temporary files.
+        format!(".secret.pdf.{dead}-1700000000000000000-0.part"),
+    ];
+    let kept = [
+        format!(".pdf-goat.{live}.0.part"),
+        format!(".pdf-goat.{dead}.0.part.bak"),
+        "notes.part".to_owned(),
+    ];
+    for name in stale.iter().chain(&kept) {
+        fs::write(dir.path().join(name), b"plaintext a killed run left").expect("leftover");
+    }
+    write_new(&dir.path().join("candidate.pdf"), b"complete").expect("publish");
+    let mut names: Vec<String> = fs::read_dir(dir.path())
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .into_string()
+                .expect("name")
+        })
+        .collect();
+    names.sort();
+    let mut expected: Vec<String> = kept.to_vec();
+    expected.push("candidate.pdf".to_owned());
+    expected.sort();
+    assert_eq!(names, expected);
+}

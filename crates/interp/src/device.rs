@@ -221,17 +221,28 @@ pub struct StrokeEvent<'a> {
     pub path_start: usize,
 }
 
+/// What set a clip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipOrigin {
+    /// A path the content clipped with `W` or `W*`.
+    Path,
+    /// The glyphs of render modes 4–7, at `ET`.
+    Text,
+    /// The interpreter's own bounds: a form's `/BBox` or a pattern cell's.
+    Bounds,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ClipEvent<'a> {
     /// Maps the path to device space: the CTM for `W`, identity for text
     /// clips.
     pub ctm: Matrix,
     pub rule: FillRule,
-    /// Where the clip was set: the painting operator after `W`/`W*`, or `ET`.
+    /// Where the clip was set: the painting operator after `W`/`W*`, `ET`, or
+    /// the operation that drew the form or pattern.
     pub source: &'a Provenance,
     pub path_start: usize,
-    /// True for a text clip (render modes 4–7).
-    pub text: bool,
+    pub origin: ClipOrigin,
 }
 
 /// The characters a glyph stands for: ToUnicode first, then the encoding's

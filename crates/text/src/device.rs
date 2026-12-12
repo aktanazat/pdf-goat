@@ -593,7 +593,7 @@ impl Device for StextDevice<'_> {
     }
 
     fn clip_path(&mut self, path: &pdf_interp::Path, event: &pdf_interp::ClipEvent<'_>) {
-        let rect = if event.text {
+        let rect = if event.origin == pdf_interp::ClipOrigin::Text {
             std::mem::replace(&mut self.text_clip, R::EMPTY)
         } else {
             path.bounds(&event.ctm)

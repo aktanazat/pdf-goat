@@ -303,7 +303,7 @@ fn embed_cff(
             .glyph_name(code)
             .and_then(|name| font.glyph_by_name(name))
     };
-    let program = subset_cff(font.cff_bytes(), &keep, &seac_glyph)?;
+    let program = subset_cff(font.cff_bytes(), &keep, &seac_glyph, false)?;
     let mut file_dict = Dict::new();
     file_dict.insert("Subtype", Object::name("CIDFontType0C"));
     let file = doc.add(Stream::new(file_dict, program));

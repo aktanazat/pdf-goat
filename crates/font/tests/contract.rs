@@ -339,6 +339,37 @@ fn type1_builtin_standard_encoding_selects_glyphs_by_code() {
 }
 
 #[test]
+fn a_forgotten_type1_glyph_leaves_its_charstrings_and_its_encoding_code() {
+    let clear = T1_CLEAR.replace(
+        "/Encoding StandardEncoding def",
+        "/Encoding 256 array 0 1 255 {1 index exch /.notdef put} for \
+         dup 65 /A put dup 66 /acute put readonly def",
+    );
+    let program = [clear.into_bytes(), t1_encrypted(), t1_trailer()].concat();
+    let font = Font::parse(program.clone()).expect("custom encoding parses");
+    assert_eq!(
+        font.builtin_encoding().expect("encoding").glyph_name(66),
+        Some("acute")
+    );
+    let a = font.glyph_by_name("A").expect("A");
+    let forgotten = pdf_font::forget_glyphs(program, &std::collections::BTreeSet::from([0, a]))
+        .expect("forget");
+    let [clear, binary, trailer] = forgotten.lengths.expect("Type 1 lengths");
+    assert_eq!(clear + binary + trailer, forgotten.data.len());
+    let font = Font::parse(forgotten.data).expect("the program still parses");
+    assert!(
+        font.glyph_bounds(font.glyph_by_name("A").expect("A"))
+            .expect("A")
+            .is_some()
+    );
+    assert_eq!(font.glyph_by_name("acute"), None);
+    assert_eq!(font.glyph_by_name("Aacute"), None);
+    let encoding = font.builtin_encoding().expect("encoding");
+    assert_eq!(encoding.glyph_name(65), Some("A"));
+    assert_ne!(encoding.glyph_name(66), Some("acute"));
+}
+
+#[test]
 fn truncated_type1_never_yields_a_different_glyph() {
     let full = t1_binary();
     let reference = Font::parse(full.clone()).expect("fixture parses");

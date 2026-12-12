@@ -1,6 +1,6 @@
 //! CMaps: code-to-CID mappings (embedded and predefined), ToUnicode maps, and CID-to-Unicode tables.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 
 use crate::error::{FontError, Result};
@@ -588,6 +588,9 @@ impl UniDest {
 #[derive(Debug, Clone, Default)]
 pub struct ToUnicodeMap {
     map: RangeMap<UniDest>,
+    /// The byte lengths of the codes it was written with.
+    lengths: BTreeSet<u8>,
+    codespaces: Vec<CodespaceRange>,
 }
 
 fn dest_text(tok: &Token<'_>) -> Option<String> {
@@ -605,12 +608,30 @@ impl ToUnicodeMap {
         let mut lx = Lexer::new(data);
         while let Some(tok) = lx.next_token() {
             match tok {
+                Token::Word(b"begincodespacerange") => {
+                    for [lo, hi] in read_block(&mut lx, b"endcodespacerange").as_chunks::<2>().0 {
+                        if let (Token::Hex(lo), Token::Hex(hi)) = (lo, hi)
+                            && lo.len() == hi.len()
+                            && (1..=4).contains(&lo.len())
+                        {
+                            let mut range = CodespaceRange {
+                                len: lo.len() as u8,
+                                low: [0; 4],
+                                high: [0; 4],
+                            };
+                            range.low[..lo.len()].copy_from_slice(lo);
+                            range.high[..hi.len()].copy_from_slice(hi);
+                            out.codespaces.push(range);
+                        }
+                    }
+                }
                 Token::Word(b"beginbfchar") => {
                     for [src, dest] in read_block(&mut lx, b"endbfchar").as_chunks::<2>().0 {
                         if let Token::Hex(src) = src
-                            && let Some((_, code)) = code_value(src)
+                            && let Some((len, code)) = code_value(src)
                             && let Some(text) = dest_text(dest)
                         {
+                            out.lengths.insert(len);
                             out.insert(code, code, UniDest::Text(text));
                         }
                     }
@@ -622,9 +643,10 @@ impl ToUnicodeMap {
                 Token::Word(b"begincidchar") => {
                     for [src, v] in read_block(&mut lx, b"endcidchar").as_chunks::<2>().0 {
                         if let (Token::Hex(src), Token::Int(v)) = (src, v)
-                            && let Some((_, code)) = code_value(src)
+                            && let Some((len, code)) = code_value(src)
                             && let Ok(v) = u32::try_from(*v)
                         {
+                            out.lengths.insert(len);
                             out.insert(code, code, UniDest::Scalar(v));
                         }
                     }
@@ -638,6 +660,7 @@ impl ToUnicodeMap {
                             && lo <= hi
                             && let Ok(v) = u32::try_from(*v)
                         {
+                            out.lengths.insert(l1);
                             out.insert(lo, hi, UniDest::Scalar(v));
                         }
                     }
@@ -656,7 +679,10 @@ impl ToUnicodeMap {
                 continue;
             };
             let range = match (code_value(lo), code_value(hi)) {
-                (Some((l1, lo)), Some((l2, hi))) if l1 == l2 && lo <= hi => Some((lo, hi)),
+                (Some((l1, lo)), Some((l2, hi))) if l1 == l2 && lo <= hi => {
+                    self.lengths.insert(l1);
+                    Some((lo, hi))
+                }
                 _ => None,
             };
             i += 2;
@@ -760,6 +786,126 @@ impl ToUnicodeMap {
 
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
+    }
+
+    /// The inclusive ranges of the codes it maps, ascending.
+    pub fn ranges(&self) -> Vec<(u32, u32)> {
+        self.map
+            .iter()
+            .map(|(&(_, lo), &(hi, _))| (lo, hi))
+            .collect()
+    }
+
+    /// A ToUnicode CMap stream that maps what this one does except the codes in `drop`,
+    /// with its codespace ranges. A counting range stays a `bfrange`, split where a reader
+    /// that counts only a code's last byte would go wrong; other codes are `bfchar` entries.
+    pub fn write_without(&self, drop: &BTreeSet<u32>) -> Vec<u8> {
+        // A code's byte length: the shortest the CMap used that holds it.
+        let length = |code: u32| -> usize {
+            let minimal = ((32 - code.leading_zeros()) as usize).div_ceil(8).max(1);
+            self.lengths
+                .iter()
+                .map(|&len| usize::from(len))
+                .find(|&len| len >= minimal)
+                .unwrap_or(minimal)
+        };
+        let mut chars: Vec<(u32, String)> = Vec::new();
+        let mut ranges: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+        for (&(_, lo), (hi, dest)) in &self.map {
+            let mut runs = Vec::new();
+            let mut start = u64::from(lo);
+            for &code in drop.range(lo..=*hi) {
+                if u64::from(code) > start {
+                    runs.push((start as u32, code - 1));
+                }
+                start = u64::from(code) + 1;
+            }
+            if start <= u64::from(*hi) {
+                runs.push((start as u32, *hi));
+            }
+            for (a, b) in runs {
+                match dest {
+                    UniDest::Counter {
+                        prefix,
+                        base,
+                        width,
+                    } => {
+                        let mut code = a;
+                        loop {
+                            let var = base.wrapping_add(code - lo);
+                            let room = (0xFF - (code & 0xFF)).min(0xFF - (var & 0xFF));
+                            let end = b.min(code.saturating_add(room));
+                            let mut bytes = prefix.to_vec();
+                            bytes.extend_from_slice(&var.to_be_bytes()[4 - usize::from(*width)..]);
+                            ranges.push((code, end, bytes));
+                            if end == b {
+                                break;
+                            }
+                            code = end + 1;
+                        }
+                    }
+                    _ => {
+                        chars.extend((a..=b).filter_map(|code| Some((code, dest.text(code - lo)?))))
+                    }
+                }
+            }
+        }
+        let hex = |code: u32| format!("<{:0w$X}>", code, w = 2 * length(code));
+        let mut out = String::from(
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+             /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n",
+        );
+        let codespaces: Vec<CodespaceRange> = if self.codespaces.is_empty() {
+            let mut lengths: BTreeSet<u8> = self.lengths.clone();
+            if lengths.is_empty() {
+                lengths.insert(1);
+            }
+            lengths.into_iter().map(CodespaceRange::full).collect()
+        } else {
+            self.codespaces.clone()
+        };
+        out.push_str(&format!("{} begincodespacerange\n", codespaces.len()));
+        for range in &codespaces {
+            let len = usize::from(range.len);
+            let bytes = |b: &[u8; 4]| {
+                b[..len]
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<String>()
+            };
+            out.push_str(&format!(
+                "<{}> <{}>\n",
+                bytes(&range.low),
+                bytes(&range.high)
+            ));
+        }
+        out.push_str("endcodespacerange\n");
+        for block in chars.chunks(BFCHAR_BLOCK) {
+            out.push_str(&format!("{} beginbfchar\n", block.len()));
+            for (code, text) in block {
+                out.push_str(&hex(*code));
+                out.push_str(" <");
+                for unit in text.encode_utf16() {
+                    out.push_str(&format!("{unit:04X}"));
+                }
+                out.push_str(">\n");
+            }
+            out.push_str("endbfchar\n");
+        }
+        for block in ranges.chunks(BFCHAR_BLOCK) {
+            out.push_str(&format!("{} beginbfrange\n", block.len()));
+            for (lo, hi, dest) in block {
+                out.push_str(&format!("{} {} <", hex(*lo), hex(*hi)));
+                for byte in dest {
+                    out.push_str(&format!("{byte:02X}"));
+                }
+                out.push_str(">\n");
+            }
+            out.push_str("endbfrange\n");
+        }
+        out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+        out.into_bytes()
     }
 }
 

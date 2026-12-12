@@ -875,8 +875,8 @@ fn load_type3(
     font: &mut PdfFont,
 ) -> Result<(), InterpError> {
     let matrix = doc
-        .resolve_key(dict, b"FontMatrix")?
-        .as_array()
+        .resolve_numbers(dict, b"FontMatrix")?
+        .as_deref()
         .and_then(Matrix::from_array)
         .unwrap_or(Matrix::IDENTITY);
     font.type3_matrix = Some(matrix);
@@ -885,8 +885,8 @@ fn load_type3(
         .map(|n| truncate(&String::from_utf8_lossy(n), 31))
         .unwrap_or_else(|| format!("Type3 ({} 0 R)", font.object.map_or(0, |r| r.num)));
     font.bbox = doc
-        .resolve_key(dict, b"FontBBox")?
-        .as_array()
+        .resolve_numbers(dict, b"FontBBox")?
+        .as_deref()
         .and_then(Rect::from_array)
         .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0))
         .transform(&matrix);

@@ -4,6 +4,7 @@
 //! charstring calls become a bare `return`, and every offset structure is rebuilt around
 //! the smaller INDEXes.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use crate::cff::{Index, parse_fd_select};
@@ -222,6 +223,143 @@ fn encoding_len(cff: &[u8], offset: usize) -> Result<usize> {
     Ok(len)
 }
 
+/// The SID (name-keyed) or CID (CID-keyed) a custom charset gives each glyph from glyph 1 on.
+fn charset_entries(cff: &[u8], offset: usize, glyphs: usize) -> Result<Vec<u16>> {
+    let truncated = || FontError::Truncated("CFF charset");
+    let format = *cff.get(offset).ok_or_else(truncated)?;
+    let wanted = glyphs.saturating_sub(1);
+    let mut out = Vec::with_capacity(wanted);
+    if format == 0 {
+        for i in 0..wanted {
+            out.push(read_u16(cff, offset + 1 + 2 * i).ok_or_else(truncated)?);
+        }
+        return Ok(out);
+    }
+    if !matches!(format, 1 | 2) {
+        return Err(FontError::Malformed("CFF charset format"));
+    }
+    let mut pos = offset + 1;
+    while out.len() < wanted {
+        let first = read_u16(cff, pos).ok_or_else(truncated)?;
+        let left = if format == 1 {
+            u16::from(*cff.get(pos + 2).ok_or_else(truncated)?)
+        } else {
+            read_u16(cff, pos + 2).ok_or_else(truncated)?
+        };
+        for k in 0..=left {
+            if out.len() == wanted {
+                break;
+            }
+            out.push(first.wrapping_add(k));
+        }
+        pos += if format == 1 { 3 } else { 4 };
+    }
+    Ok(out)
+}
+
+/// A format 0 charset that gives the glyphs outside `kept` nothing of theirs: `.notdef` in a
+/// name-keyed font; in a CID-keyed one, CIDs no kept glyph has, from the top down.
+fn forget_charset(entries: &[u16], kept: &BTreeSet<u16>, cid: bool) -> Vec<u8> {
+    let is_kept = |index: usize| u16::try_from(index + 1).is_ok_and(|gid| kept.contains(&gid));
+    let taken: BTreeSet<u16> = entries
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| is_kept(*index))
+        .map(|(_, &value)| value)
+        .collect();
+    let mut spare = (1..=u16::MAX).rev().filter(|value| !taken.contains(value));
+    let mut out = Vec::with_capacity(1 + 2 * entries.len());
+    out.push(0);
+    for (index, &value) in entries.iter().enumerate() {
+        let value = match (is_kept(index), cid) {
+            (true, _) => value,
+            (false, true) => spare.next().unwrap_or(0),
+            (false, false) => 0,
+        };
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+    out
+}
+
+/// A custom encoding in which no code selects a glyph outside `kept`: their codes become one
+/// code no kept glyph has, and supplements naming them go. `names` are the glyphs' SIDs from
+/// glyph 1 on.
+fn forget_encoding(
+    cff: &[u8],
+    offset: usize,
+    kept: &BTreeSet<u16>,
+    names: &[u16],
+) -> Result<Vec<u8>> {
+    let truncated = || FontError::Truncated("CFF Encoding");
+    let byte = |p: usize| cff.get(p).copied().ok_or_else(truncated);
+    let format = byte(offset)?;
+    let count = usize::from(byte(offset + 1)?);
+    // The code of each glyph from glyph 1 on.
+    let mut codes = Vec::new();
+    let mut pos = offset + 2;
+    match format & 0x7F {
+        0 => {
+            for i in 0..count {
+                codes.push(byte(pos + i)?);
+            }
+            pos += count;
+        }
+        1 => {
+            for range in 0..count {
+                let first = byte(pos + 2 * range)?;
+                let left = byte(pos + 2 * range + 1)?;
+                for k in 0..=left {
+                    codes.push(first.wrapping_add(k));
+                }
+            }
+            pos += 2 * count;
+        }
+        _ => return Err(FontError::Unsupported("CFF encoding format")),
+    }
+    let is_kept = |index: usize| u16::try_from(index + 1).is_ok_and(|gid| kept.contains(&gid));
+    let mut supplements = Vec::new();
+    if format & 0x80 != 0 {
+        for s in 0..usize::from(byte(pos)?) {
+            let at = pos + 1 + 3 * s;
+            let code = byte(at)?;
+            let sid = read_u16(cff, at + 1).ok_or_else(truncated)?;
+            // A supplement names its glyph by SID, and goes with it.
+            if names
+                .iter()
+                .position(|&name| name == sid)
+                .is_none_or(is_kept)
+            {
+                supplements.push((code, sid));
+            }
+        }
+    }
+    let used: BTreeSet<u8> = codes
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| is_kept(*index))
+        .map(|(_, &code)| code)
+        .chain(supplements.iter().map(|&(code, _)| code))
+        .collect();
+    let spare = (0..=u8::MAX).find(|code| !used.contains(code)).unwrap_or(0);
+    let length =
+        u8::try_from(codes.len()).map_err(|_| FontError::Malformed("CFF encoding size"))?;
+    let mut out = vec![if supplements.is_empty() { 0 } else { 0x80 }, length];
+    out.extend(
+        codes
+            .iter()
+            .enumerate()
+            .map(|(index, &code)| if is_kept(index) { code } else { spare }),
+    );
+    if !supplements.is_empty() {
+        out.push(supplements.len() as u8);
+        for (code, sid) in supplements {
+            out.push(code);
+            out.extend_from_slice(&sid.to_be_bytes());
+        }
+    }
+    Ok(out)
+}
+
 fn fd_select_len(cff: &[u8], offset: usize, glyphs: usize) -> Result<usize> {
     match cff.get(offset) {
         Some(0) => Ok(1 + glyphs),
@@ -380,11 +518,14 @@ struct Layout {
 
 /// A subset of the first font of the CFF data `cff` that keeps the outlines of `keep`, of
 /// glyph 0, and of the glyphs they compose with `endchar` accents; `seac_glyph` maps a
-/// StandardEncoding code to a glyph.
+/// StandardEncoding code to a glyph. With `forget`, a custom charset and encoding also stop
+/// naming the other glyphs: their names become `.notdef`, their CIDs ones no kept glyph has,
+/// and their codes one code no kept glyph has.
 pub(crate) fn subset_cff(
     cff: &[u8],
     keep: &BTreeSet<u16>,
     seac_glyph: &dyn Fn(u8) -> Option<u16>,
+    forget: bool,
 ) -> Result<Vec<u8>> {
     let header_size = usize::from(*cff.get(2).ok_or(FontError::Truncated("CFF header"))?);
     let names = Index::parse(cff, header_size)?;
@@ -491,12 +632,25 @@ pub(crate) fn subset_cff(
     let string_index = &cff[top_index.end()..strings.end()];
     let global_index = write_index(&subrs(&global, &used_global))?;
     let custom = |op: u16, predefined: usize| operand(&top, op, 0).filter(|&at| at > predefined);
-    let charset = match custom(OP_CHARSET, 2) {
-        Some(at) => Some(&cff[at..at + charset_len(cff, at, glyphs)?]),
+    let charset_at = custom(OP_CHARSET, 2);
+    let charset: Option<Cow<'_, [u8]>> = match charset_at {
+        Some(at) if forget => Some(Cow::Owned(forget_charset(
+            &charset_entries(cff, at, glyphs)?,
+            &kept,
+            cid,
+        ))),
+        Some(at) => Some(Cow::Borrowed(&cff[at..at + charset_len(cff, at, glyphs)?])),
         None => None,
     };
-    let encoding = match custom(OP_ENCODING, 1).filter(|_| !cid) {
-        Some(at) => Some(&cff[at..at + encoding_len(cff, at)?]),
+    let encoding: Option<Cow<'_, [u8]>> = match custom(OP_ENCODING, 1).filter(|_| !cid) {
+        Some(at) if forget => {
+            let names = match charset_at {
+                Some(at) => charset_entries(cff, at, glyphs)?,
+                None => Vec::new(),
+            };
+            Some(Cow::Owned(forget_encoding(cff, at, &kept, &names)?))
+        }
+        Some(at) => Some(Cow::Borrowed(&cff[at..at + encoding_len(cff, at)?])),
         None => None,
     };
     let fd_select = match select_at {
@@ -561,8 +715,8 @@ pub(crate) fn subset_cff(
     };
     // Five-byte operands fix the DICTs' lengths, so a placeholder layout sizes them.
     let placeholder = Layout {
-        charset: charset.map(|_| 0),
-        encoding: encoding.map(|_| 0),
+        charset: charset.as_ref().map(|_| 0),
+        encoding: encoding.as_ref().map(|_| 0),
         fd_select: fd_select.map(|_| 0),
         charstrings: 0,
         fd_array: cid.then_some(0),
@@ -584,8 +738,8 @@ pub(crate) fn subset_cff(
         at
     };
     let layout = Layout {
-        charset: charset.map(|c| place(c.len())),
-        encoding: encoding.map(|e| place(e.len())),
+        charset: charset.as_ref().map(|c| place(c.len())),
+        encoding: encoding.as_ref().map(|e| place(e.len())),
         fd_select: fd_select.map(|f| place(f.len())),
         charstrings: place(charstrings_index.len()),
         fd_array: cid.then(|| place(fd_array_len)),
@@ -604,7 +758,10 @@ pub(crate) fn subset_cff(
     )?])?);
     out.extend_from_slice(string_index);
     out.extend(global_index);
-    for section in [charset, encoding, fd_select].into_iter().flatten() {
+    for section in [charset.as_deref(), encoding.as_deref(), fd_select]
+        .into_iter()
+        .flatten()
+    {
         out.extend_from_slice(section);
     }
     out.extend(charstrings_index);

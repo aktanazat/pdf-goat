@@ -9,13 +9,14 @@ use pdf_core::{
     write_content,
 };
 use pdf_interp::{
-    AnnotationEvent, Brush, ClipEvent, ContentSource, Device, FillEvent, FormCall, FormEvent,
-    Glyph, GlyphPos, GroupEvent, ImageEvent, ImageMaskEvent, InterpError, Paint, Path, PdfImage,
-    Provenance, RunOptions, Shading, ShadingEvent, SoftMask, StrokeEvent, TextRun, TilingPaint,
-    unrotated_transform,
+    AnnotationEvent, Brush, ClipEvent, ClipOrigin, ContentSource, Device, FillEvent, FillRule,
+    FormCall, FormEvent, Glyph, GlyphPos, GroupEvent, ImageEvent, ImageMaskEvent, InterpError,
+    LineCap, LineJoin, Paint, Path, PdfImage, Provenance, RunOptions, Shading, ShadingEvent,
+    SoftMask, StrokeEvent, StrokeStyle, TextRun, TilingPaint, Type3GlyphEvent, unrotated_transform,
 };
 
-use crate::{EditError, image_redact, path_redact};
+use crate::path_redact::Pen;
+use crate::{EditError, font_redact, image_redact, path_redact};
 
 /// What one redaction took out: glyphs, image draws deleted or blanked, path
 /// segments and shading fills, annotations (with their popups and replies),
@@ -69,6 +70,8 @@ pub(crate) struct Report {
     /// rectangles counts in both.
     pub regions: Vec<Removed>,
     pub annotations: Vec<Deleted>,
+    /// The codes, CIDs and glyphs of removed glyphs, by font object.
+    pub fonts: HashMap<ObjRef, font_redact::Glyphs>,
 }
 
 /// How [`apply`] treats what a rectangle touches besides page content.
@@ -86,9 +89,15 @@ pub(crate) struct Policy<'a> {
 #[derive(Clone)]
 struct GlyphEdit {
     pos: GlyphPos,
-    /// The rectangles the glyph touches; removed when not empty.
+    /// The rectangles the glyph touches, or that its Type 3 procedure paints in;
+    /// removed when not empty.
     regions: Vec<usize>,
-    adjustment: f64,
+    /// How far the glyph moves the pen in text space: along the line, or down it
+    /// for vertical writing.
+    advance: f64,
+    code: u32,
+    cid: u32,
+    gid: u32,
 }
 
 impl GlyphEdit {
@@ -100,6 +109,11 @@ impl GlyphEdit {
 struct Show {
     glyphs: Vec<GlyphEdit>,
     clips: bool,
+    /// The text-space length of a `TJ` number of 1000: the `Tf` size, times
+    /// `Tz` / 100 for horizontal writing.
+    unit: f64,
+    vertical: bool,
+    font: Option<ObjRef>,
 }
 
 /// Whether two rectangles meet, edges included.
@@ -184,6 +198,17 @@ fn stroke_area(path: &Path, event: &StrokeEvent<'_>) -> Option<Rect> {
     area.x1 += grow;
     area.y1 += grow;
     Some(area)
+}
+
+fn pen(style: &StrokeStyle) -> Pen {
+    Pen {
+        width: style.width,
+        cap: style.cap,
+        join: style.join,
+        miter_limit: style.miter_limit,
+        dash: style.dash.clone(),
+        dash_phase: style.dash_phase,
+    }
 }
 
 /// The area a `sh` paints: the shading's own bound, if it has one, within the
@@ -310,22 +335,40 @@ struct Collector<'a> {
     strict: bool,
     shows: HashMap<Provenance, Show>,
     images: HashMap<Provenance, (Option<Stream>, Vec<usize>)>,
-    /// `sh` operations a rectangle covers, with that rectangle.
-    shadings: HashMap<Provenance, usize>,
+    /// `sh` operations the rectangles cover together, with the rectangles that
+    /// meet them.
+    shadings: HashMap<Provenance, Vec<usize>>,
     /// `gs` operations whose soft mask something painted through.
     masks: HashSet<Provenance>,
     replayed: HashSet<u64>,
     replaying: bool,
     clips: Clips,
+    /// The glyphs whose Type 3 procedures are running, outermost first. What a
+    /// procedure paints inside a rectangle removes the outermost glyph: the one
+    /// in content the rewrite cuts.
+    type3: Vec<(Provenance, GlyphPos)>,
     error: Option<EditError>,
 }
 
 impl Device for Collector<'_> {
     fn fill_path(&mut self, path: &Path, event: &FillEvent<'_>) {
+        if !self.type3.is_empty() {
+            self.mask(event.brush.soft_mask);
+            self.glyph_paints(|rect| {
+                path_redact::fill_meets(path, &event.ctm, event.rule, rect, 0.0)
+            });
+            return;
+        }
         self.paint(path.bounds(&event.ctm), &event.brush);
     }
 
     fn stroke_path(&mut self, path: &Path, event: &StrokeEvent<'_>) {
+        if !self.type3.is_empty() {
+            self.mask(event.brush.soft_mask);
+            let pen = pen(event.style);
+            self.glyph_paints(|rect| path_redact::stroke_meets(path, &event.ctm, &pen, rect, 0.0));
+            return;
+        }
         self.paint(stroke_area(path, event), &event.brush);
     }
 
@@ -341,6 +384,15 @@ impl Device for Collector<'_> {
         for brush in [run.fill, run.stroke].into_iter().flatten() {
             self.mask(brush.soft_mask);
         }
+        if !self.type3.is_empty() {
+            self.glyph_paints(|rect| {
+                run.glyphs
+                    .iter()
+                    .any(|glyph| meets(glyph_area(run, glyph), rect))
+            });
+            return;
+        }
+        let vertical = run.wmode == 1;
         let glyphs = run
             .glyphs
             .iter()
@@ -351,15 +403,18 @@ impl Device for Collector<'_> {
                     } else {
                         0.0
                     };
+                let along = thousandths(glyph.width) / 1000.0 * run.size + spacing;
                 GlyphEdit {
                     pos: glyph.pos,
                     regions: regions_meeting(glyph_area(run, glyph), self.rects),
-                    adjustment: -(thousandths(glyph.width)
-                        + if run.size == 0.0 {
-                            0.0
-                        } else {
-                            1000.0 * spacing / run.size
-                        }),
+                    advance: if vertical {
+                        along
+                    } else {
+                        along * run.horizontal_scale
+                    },
+                    code: glyph.code,
+                    cid: glyph.cid,
+                    gid: glyph.gid,
                 }
             })
             .collect();
@@ -368,6 +423,13 @@ impl Device for Collector<'_> {
             Show {
                 glyphs,
                 clips: run.clip,
+                unit: if vertical {
+                    run.size
+                } else {
+                    run.size * run.horizontal_scale
+                },
+                vertical,
+                font: run.font.object(),
             },
         );
     }
@@ -375,11 +437,15 @@ impl Device for Collector<'_> {
     fn fill_shading(&mut self, event: &ShadingEvent<'_>) {
         self.mask(event.soft_mask);
         let area = shading_area(event, self.clips.current());
+        if !self.type3.is_empty() {
+            self.glyph_paints(|rect| meets(area, rect));
+            return;
+        }
         if !self.rects.iter().any(|rect| meets(area, *rect)) {
             return;
         }
-        if let Some(region) = covered(area, self.rects) {
-            self.shadings.insert(event.source.clone(), region);
+        if let Some(regions) = covered(area, self.rects) {
+            self.shadings.insert(event.source.clone(), regions);
         } else if self.strict && image_like(event.shading) {
             self.fail("a function-based or mesh shading");
         }
@@ -387,11 +453,19 @@ impl Device for Collector<'_> {
 
     fn fill_image(&mut self, event: &ImageEvent<'_>) {
         self.mask(event.soft_mask);
+        if !self.type3.is_empty() {
+            self.glyph_paints(|rect| image_redact::intersects(event.ctm, rect));
+            return;
+        }
         self.image(event.image, event.ctm, event.source);
     }
 
     fn fill_image_mask(&mut self, event: &ImageMaskEvent<'_>) {
         self.mask(event.brush.soft_mask);
+        if !self.type3.is_empty() {
+            self.glyph_paints(|rect| image_redact::intersects(event.ctm, rect));
+            return;
+        }
         self.image(event.image, event.ctm, event.source);
     }
 
@@ -404,9 +478,44 @@ impl Device for Collector<'_> {
             self.masks.insert(event.source.clone());
         }
     }
+
+    fn wants_type3_procs(&self) -> bool {
+        true
+    }
+
+    fn begin_type3_glyph(&mut self, event: &Type3GlyphEvent<'_>) {
+        self.type3.push((event.source.clone(), event.glyph.pos));
+    }
+
+    fn end_type3_glyph(&mut self) {
+        self.type3.pop();
+    }
 }
 
 impl Collector<'_> {
+    /// Removes the glyph whose Type 3 procedure is running when what the
+    /// procedure paints meets a rectangle.
+    fn glyph_paints(&mut self, meets: impl Fn(Rect) -> bool) {
+        let regions: Vec<usize> = (0..self.rects.len())
+            .filter(|&index| meets(self.rects[index]))
+            .collect();
+        let Some((show, pos)) = self.type3.first() else {
+            return;
+        };
+        let Some(glyph) = self
+            .shows
+            .get_mut(show)
+            .and_then(|show| show.glyphs.iter_mut().find(|glyph| glyph.pos == *pos))
+        else {
+            return;
+        };
+        for region in regions {
+            if !glyph.regions.contains(&region) {
+                glyph.regions.push(region);
+            }
+        }
+    }
+
     fn image(&mut self, image: &PdfImage, ctm: Matrix, source: &Provenance) {
         if self.error.is_some() {
             return;
@@ -491,6 +600,7 @@ pub(crate) fn apply(
         replayed: HashSet::new(),
         replaying: false,
         clips: Clips::new(page.crop_box()),
+        type3: Vec::new(),
         error: None,
     };
     let transform = pdf_interp::page_transform(&page)
@@ -519,7 +629,7 @@ pub(crate) fn apply(
         Object::Null => Vec::new(),
         value => vec![value],
     };
-    let mut filter = Filter::new(&page.resources, Matrix::IDENTITY, 0.0);
+    let mut filter = Filter::new(&page.resources, State::initial());
     let mut context = Context {
         doc,
         rects: &rects,
@@ -547,7 +657,7 @@ pub(crate) fn apply(
             &[],
         )?;
     }
-    filter.finish();
+    filter.finish(&mut context)?;
     let resource = filter.resources;
     let content = context
         .doc
@@ -577,7 +687,19 @@ pub(crate) fn apply(
     dict.remove(b"Thumb");
     context.remove_annotations(&page, &mut dict, policy.widgets)?;
     context.doc.set(page.id, dict);
-    Ok(context.report)
+    let mut report = context.report;
+    for show in collector.shows.values() {
+        let Some(font) = show.font else {
+            continue;
+        };
+        for glyph in show.glyphs.iter().filter(|glyph| glyph.removed()) {
+            let glyphs = report.fonts.entry(font).or_default();
+            glyphs.codes.insert(glyph.code);
+            glyphs.cids.insert(glyph.cid);
+            glyphs.gids.insert(glyph.gid);
+        }
+    }
+    Ok(report)
 }
 
 /// The widgets on page `index` that show inside one of `rects` (in the
@@ -619,7 +741,7 @@ struct Context<'a> {
     rects: &'a [Rect],
     shows: &'a HashMap<Provenance, Show>,
     images: HashMap<Provenance, (Option<Stream>, Vec<usize>)>,
-    shadings: &'a HashMap<Provenance, usize>,
+    shadings: &'a HashMap<Provenance, Vec<usize>>,
     masks: &'a HashSet<Provenance>,
     report: Report,
     page_struct_parent: Option<i64>,
@@ -647,8 +769,10 @@ impl Context<'_> {
         }
     }
 
+    /// One cut path or removed shading, in the total once and in each region
+    /// it met.
     fn count_paths(&mut self, regions: &[usize]) {
-        self.report.total.paths += regions.len();
+        self.report.total.paths += 1;
         for &region in regions {
             self.report.regions[region].paths += 1;
         }
@@ -863,23 +987,50 @@ impl Context<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct State {
     ctm: Matrix,
-    width: f64,
-    join: i64,
-    miter: f64,
+    pen: Pen,
     /// `TL`, the move `T*`, `'` and `"` make.
     leading: f64,
+    /// The `Tf` size and `Tz` / 100: the units a `TJ` number counts in.
+    font_size: f64,
+    scale: f64,
     /// The `scn` record whose pattern fills, if any.
     fill: Option<usize>,
     /// The `SCN` record whose pattern strokes, if any.
     stroke: Option<usize>,
+    /// A `gs` set a soft mask nothing was seen painting through, written as
+    /// `/None`: right only while nothing paints.
+    unread_mask: bool,
+}
+
+impl State {
+    fn initial() -> State {
+        State {
+            ctm: Matrix::IDENTITY,
+            pen: Pen {
+                width: 1.0,
+                cap: LineCap::Butt,
+                join: LineJoin::Miter,
+                miter_limit: 10.0,
+                dash: Vec::new(),
+                dash_phase: 0.0,
+            },
+            leading: 0.0,
+            font_size: 0.0,
+            scale: 1.0,
+            fill: None,
+            stroke: None,
+            unread_mask: false,
+        }
+    }
 }
 
 /// One `scn`/`SCN` that selects a pattern. Unless a kept paint uses it, the
 /// operation and the pattern are dropped.
 struct PatternUse {
+    /// The operation's index in the output; `usize::MAX` once a gap dropped it.
     op: usize,
     name: Name,
     value: Option<Object>,
@@ -894,15 +1045,48 @@ enum Move {
     To(Matrix),
 }
 
+/// A state operation met inside a gap, with the `scn`/`SCN` record it selects
+/// a pattern with.
+struct Held {
+    operation: Operation,
+    pattern: Option<usize>,
+}
+
 /// The space removed glyphs leave in a text object, carried until the next
-/// kept glyph so that no number in the output describes one removed glyph:
-/// the positioning inside it becomes one move, and the advance after that
-/// move one `TJ` displacement, in the font's units.
+/// kept glyph so that no number in the output describes one removed glyph,
+/// whatever font, size or scale each was shown in: the positioning inside it
+/// becomes one move, the pen's travel after that move one `TJ` displacement
+/// in the units of what follows, and the state operations inside it the last
+/// of each kind.
 #[derive(Default)]
 struct Gap {
     open: bool,
     moved: Option<Move>,
-    advance: f64,
+    /// The pen's travel since the move, in text space.
+    shift: (f64, f64),
+    /// Whether the last removed glyph was written vertically.
+    vertical: bool,
+    held: Vec<Held>,
+}
+
+/// The numbers that end the last `TJ` written, and the units they count in: a
+/// removed glyph right after them takes them into its gap.
+struct Trailing {
+    op: usize,
+    unit: f64,
+    vertical: bool,
+}
+
+/// An open marked-content sequence.
+struct Tag {
+    /// Its `BMC` or `BDC` in the output.
+    op: usize,
+    source: ContentSource,
+    /// Something inside it was removed.
+    removed: bool,
+    /// The named property list it refers to, kept in `/Properties` once the
+    /// sequence ends: unchanged, or without the text of what was removed.
+    name: Option<Name>,
 }
 
 struct Filter<'a> {
@@ -911,32 +1095,31 @@ struct Filter<'a> {
     state: State,
     stack: Vec<State>,
     path: Vec<Operation>,
+    /// The `W` or `W*` that came with the path.
+    clip: Option<FillRule>,
     out: Vec<Operation>,
-    clipping: bool,
     text_removed: bool,
     text_kept: bool,
     text_clip: bool,
-    tags: Vec<(usize, bool)>,
+    tags: Vec<Tag>,
     patterns: Vec<PatternUse>,
     gap: Gap,
+    trailing: Option<Trailing>,
     removed: bool,
 }
 
-/// Operations inside a text object that neither move the text position nor
-/// change the units a `TJ` displacement is counted in.
-fn keeps_gap(operator: &[u8]) -> bool {
+/// State operations: inside a gap they are held, and the last of each kind is
+/// written when it closes.
+fn holds(operator: &[u8]) -> bool {
     matches!(
         operator,
         b"Tc"
             | b"Tw"
+            | b"Tz"
             | b"TL"
-            | b"Ts"
+            | b"Tf"
             | b"Tr"
-            | b"BMC"
-            | b"BDC"
-            | b"EMC"
-            | b"MP"
-            | b"DP"
+            | b"Ts"
             | b"g"
             | b"G"
             | b"rg"
@@ -956,21 +1139,82 @@ fn keeps_gap(operator: &[u8]) -> bool {
             | b"J"
             | b"j"
             | b"M"
-            | b"Td"
-            | b"TD"
-            | b"Tm"
-            | b"T*"
-            | b"Tj"
-            | b"TJ"
-            | b"'"
-            | b"\""
-            | b"BT"
-            | b"ET"
+            | b"gs"
     )
 }
 
+fn marks(operator: &[u8]) -> bool {
+    matches!(operator, b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP")
+}
+
+fn shows(operator: &[u8]) -> bool {
+    matches!(operator, b"Tj" | b"TJ" | b"'" | b"\"")
+}
+
+/// Operations inside a text object that leave a gap open: state, marked
+/// content, positioning, showing, and the ends of the text object.
+fn keeps_gap(operator: &[u8]) -> bool {
+    holds(operator)
+        || marks(operator)
+        || shows(operator)
+        || matches!(operator, b"Td" | b"TD" | b"Tm" | b"T*" | b"BT" | b"ET")
+}
+
+/// The `TJ` number that moves the pen by `shift` (text space), in text whose
+/// numbers count `unit` per thousand.
+fn displacement(shift: (f64, f64), unit: f64, vertical: bool) -> Result<f64, EditError> {
+    let (along, across) = if vertical { (shift.1, shift.0) } else { shift };
+    if settle(across, 1e6) != 0.0 {
+        return Err(EditError::Message(
+            "cannot rewrite text whose writing direction changes inside a removed span".into(),
+        ));
+    }
+    // Text shown at size 0 takes no space, and no number can move its pen.
+    if unit == 0.0 {
+        return Ok(0.0);
+    }
+    Ok(settle(-along * 1000.0 / unit, 1e3))
+}
+
+fn line_cap(value: &Object) -> LineCap {
+    match integer(value).clamp(0, 2) {
+        1 => LineCap::Round,
+        2 => LineCap::Square,
+        _ => LineCap::Butt,
+    }
+}
+
+fn line_join(value: &Object) -> LineJoin {
+    match integer(value).clamp(0, 2) {
+        1 => LineJoin::Round,
+        2 => LineJoin::Bevel,
+        _ => LineJoin::Miter,
+    }
+}
+
+/// An integer operand as the interpreter reads it: reals round half up.
+fn integer(value: &Object) -> i64 {
+    match value {
+        Object::Integer(value) => *value,
+        Object::Real(value) => (value + 0.5).floor() as i64,
+        _ => 0,
+    }
+}
+
+fn dash_array(value: Option<&Object>) -> Vec<f64> {
+    value
+        .and_then(Object::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| item.as_f64().unwrap_or(0.0).max(0.0))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 impl<'a> Filter<'a> {
-    fn new(resources: &'a Dict, transform: Matrix, leading: f64) -> Self {
+    fn new(resources: &'a Dict, state: State) -> Self {
         let mut kept = resources.clone();
         for kind in [
             b"XObject".as_slice(),
@@ -984,25 +1228,18 @@ impl<'a> Filter<'a> {
         Self {
             old_resources: resources,
             resources: kept,
-            state: State {
-                ctm: transform,
-                width: 1.0,
-                join: 0,
-                miter: 10.0,
-                leading,
-                fill: None,
-                stroke: None,
-            },
+            state,
             stack: Vec::new(),
             path: Vec::new(),
+            clip: None,
             out: vec![op("q", vec![])],
-            clipping: false,
             text_removed: false,
             text_kept: false,
             text_clip: false,
             tags: Vec::new(),
             patterns: Vec::new(),
             gap: Gap::default(),
+            trailing: None,
             removed: false,
         }
     }
@@ -1011,8 +1248,8 @@ impl<'a> Filter<'a> {
     /// replacement and alternate text no longer describe what is left.
     fn mark_removed(&mut self) {
         self.removed = true;
-        for (_, removed) in &mut self.tags {
-            *removed = true;
+        for tag in &mut self.tags {
+            tag.removed = true;
         }
     }
 
@@ -1022,6 +1259,17 @@ impl<'a> Filter<'a> {
                 self.patterns[record].used = true;
             }
         }
+    }
+
+    /// Fails when content paints through a soft mask written as `/None`.
+    fn paints(&self) -> Result<(), EditError> {
+        if self.state.unread_mask {
+            return Err(EditError::Message(
+                "cannot read the soft mask that content is painted through; nothing was written"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// A resource kept under its own name because a kept operation uses it.
@@ -1041,19 +1289,85 @@ impl<'a> Filter<'a> {
             .unwrap_or_default()
     }
 
-    /// Emits the move a gap collected and its displacement as a `TJ` of its
-    /// own, before an operation that ends the gap's units; then closes the gap.
-    fn flush_gap(&mut self) {
-        if !self.gap.open {
+    /// The units a `TJ` number counts in for horizontal text set now.
+    fn unit(&self) -> f64 {
+        self.state.font_size * self.state.scale
+    }
+
+    /// Writes an operation, or holds it while a gap is open.
+    fn emit(&mut self, operation: Operation, pattern: Option<usize>) {
+        if self.gap.open && holds(&operation.operator) {
+            self.gap.held.push(Held { operation, pattern });
             return;
         }
-        self.emit_move();
-        let advance = settle(self.gap.advance, 1e3);
-        if advance != 0.0 {
-            self.out
-                .push(op("TJ", vec![Object::Array(vec![num(advance)])]));
+        if let Some(record) = pattern {
+            self.patterns[record].op = self.out.len();
         }
+        self.out.push(operation);
+    }
+
+    /// Writes the last held operation of each kind, in order: the last colour
+    /// space and the colour set in it after that, per fill and stroke; every
+    /// `gs`, whose entries differ.
+    fn release(&mut self) {
+        let held = std::mem::take(&mut self.gap.held);
+        let mut keep = vec![false; held.len()];
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        let (mut fill_space, mut fill_colour) = (false, false);
+        let (mut stroke_space, mut stroke_colour) = (false, false);
+        for (index, entry) in held.iter().enumerate().rev() {
+            keep[index] = match entry.operation.operator.as_slice() {
+                b"gs" => true,
+                b"g" | b"rg" | b"k" | b"cs" => !std::mem::replace(&mut fill_space, true),
+                b"sc" | b"scn" => !fill_space && !std::mem::replace(&mut fill_colour, true),
+                b"G" | b"RG" | b"K" | b"CS" => !std::mem::replace(&mut stroke_space, true),
+                b"SC" | b"SCN" => !stroke_space && !std::mem::replace(&mut stroke_colour, true),
+                other => seen.insert(other.to_vec()),
+            };
+        }
+        for (entry, keep) in held.into_iter().zip(keep) {
+            match (keep, entry.pattern) {
+                (true, pattern) => {
+                    if let Some(record) = pattern {
+                        self.patterns[record].op = self.out.len();
+                    }
+                    self.out.push(entry.operation);
+                }
+                (false, Some(record)) => self.patterns[record].op = usize::MAX,
+                (false, None) => {}
+            }
+        }
+    }
+
+    /// Ends the gap ahead of what follows it: the held state, then the move.
+    /// Returns the pen's travel since the move.
+    fn close_gap(&mut self) -> (f64, f64) {
+        self.release();
+        self.emit_move();
+        let shift = self.gap.shift;
         self.gap = Gap::default();
+        shift
+    }
+
+    /// Ends the gap before an operation that is not text: its travel becomes a
+    /// `TJ` of its own, in the units in force.
+    fn flush_gap(&mut self) -> Result<(), EditError> {
+        if !self.gap.open {
+            return Ok(());
+        }
+        let vertical = self.gap.vertical;
+        let shift = self.close_gap();
+        let unit = if vertical {
+            self.state.font_size
+        } else {
+            self.unit()
+        };
+        let number = displacement(shift, unit, vertical)?;
+        if number != 0.0 {
+            self.out
+                .push(op("TJ", vec![Object::Array(vec![num(number)])]));
+        }
+        Ok(())
     }
 
     fn emit_move(&mut self) {
@@ -1070,7 +1384,7 @@ impl<'a> Filter<'a> {
     }
 
     /// Positioning inside an open gap joins the gap's one move. The
-    /// displacement before it no longer matters: a move starts from the line,
+    /// travel before it no longer matters: a move starts from the line,
     /// not from where the last glyph left the pen.
     fn position(&mut self, to: Move) {
         self.gap.moved = Some(match (self.gap.moved, to) {
@@ -1079,7 +1393,16 @@ impl<'a> Filter<'a> {
             (Some(Move::To(m)), Move::By(x, y)) => Move::To(Matrix::translate(x, y).concat(&m)),
             (None, by) => by,
         });
-        self.gap.advance = 0.0;
+        self.gap.shift = (0.0, 0.0);
+    }
+
+    /// Moves the gap's pen along the line, or down it for vertical writing.
+    fn travel(&mut self, distance: f64, vertical: bool) {
+        if vertical {
+            self.gap.shift.1 += distance;
+        } else {
+            self.gap.shift.0 += distance;
+        }
     }
 
     /// The `T*` that `'` and `"` begin with.
@@ -1089,6 +1412,27 @@ impl<'a> Filter<'a> {
         } else {
             self.out.push(op("T*", vec![]));
         }
+    }
+
+    /// Moves the numbers that end the last `TJ` into the gap a removed glyph
+    /// right after them opens: they kern it against the kept text before.
+    fn take_trailing(&mut self) {
+        let Some(trailing) = self.trailing.take() else {
+            return;
+        };
+        let Some(Object::Array(items)) = self
+            .out
+            .get_mut(trailing.op)
+            .and_then(|operation| operation.operands.first_mut())
+        else {
+            return;
+        };
+        let mut travel = 0.0;
+        while let Some(value) = items.last().and_then(Object::as_f64) {
+            items.pop();
+            travel -= value / 1000.0 * trailing.unit;
+        }
+        self.travel(travel, trailing.vertical);
     }
 
     fn process(
@@ -1110,8 +1454,15 @@ impl<'a> Filter<'a> {
                 forms: Arc::clone(&chain),
             };
             if self.gap.open && !keeps_gap(&operation.operator) {
-                self.flush_gap();
+                self.flush_gap()?;
             }
+            if !(holds(&operation.operator)
+                || marks(&operation.operator)
+                || shows(&operation.operator))
+            {
+                self.trailing = None;
+            }
+            let mut pattern = None;
             match operation.operator.as_slice() {
                 b"q" => {
                     if self.stack.len() >= 1024 {
@@ -1119,7 +1470,7 @@ impl<'a> Filter<'a> {
                             "graphics state nesting limit exceeded".into(),
                         ));
                     }
-                    self.stack.push(self.state);
+                    self.stack.push(self.state.clone());
                 }
                 b"Q" => {
                     if let Some(state) = self.stack.pop() {
@@ -1133,10 +1484,23 @@ impl<'a> Filter<'a> {
                         self.state.ctm = matrix.concat(&self.state.ctm);
                     }
                 }
-                b"w" => self.state.width = number(&operation, 0),
-                b"j" => self.state.join = number(&operation, 0) as i64,
-                b"M" => self.state.miter = number(&operation, 0),
+                b"w" => self.state.pen.width = number(&operation, 0).abs(),
+                b"J" => {
+                    self.state.pen.cap =
+                        line_cap(operation.operands.first().unwrap_or(&Object::Null));
+                }
+                b"j" => {
+                    self.state.pen.join =
+                        line_join(operation.operands.first().unwrap_or(&Object::Null));
+                }
+                b"M" => self.state.pen.miter_limit = number(&operation, 0),
+                b"d" => {
+                    self.state.pen.dash = dash_array(operation.operands.first());
+                    self.state.pen.dash_phase = number(&operation, 1);
+                }
                 b"TL" => self.state.leading = number(&operation, 0),
+                b"Tf" => self.state.font_size = number(&operation, 1),
+                b"Tz" => self.state.scale = number(&operation, 0) / 100.0,
                 b"cs" | b"g" | b"rg" | b"k" | b"sc" => self.state.fill = None,
                 b"CS" | b"G" | b"RG" | b"K" | b"SC" => self.state.stroke = None,
                 b"scn" | b"SCN" => {
@@ -1146,7 +1510,7 @@ impl<'a> Filter<'a> {
                             let patterns =
                                 context.doc.resolve_key(self.old_resources, b"Pattern")?;
                             self.patterns.push(PatternUse {
-                                op: self.out.len(),
+                                op: usize::MAX,
                                 name: Name::new(name.to_vec()),
                                 value: patterns.as_dict().and_then(|d| d.get(name)).cloned(),
                                 used: false,
@@ -1160,75 +1524,31 @@ impl<'a> Filter<'a> {
                     } else {
                         self.state.fill = record;
                     }
+                    pattern = record;
                 }
-                b"gs" => {
-                    if let Some(name) = operation.operands.first().and_then(Object::as_name) {
-                        let states = context.doc.resolve_key(self.old_resources, b"ExtGState")?;
-                        if let Some(value) = states.as_dict().and_then(|d| d.get(name)).cloned() {
-                            let state = context.doc.resolve_dict(&value)?.unwrap_or_default();
-                            if let Some(width) = state.get_f64(b"LW") {
-                                self.state.width = width;
-                            }
-                            if let Some(join) = state.get_i64(b"LJ") {
-                                self.state.join = join;
-                            }
-                            if let Some(miter) = state.get_f64(b"ML") {
-                                self.state.miter = miter;
-                            }
-                            let mask = context.doc.resolve_key(&state, b"SMask")?;
-                            match mask.as_dict().filter(|mask| mask.get(b"G").is_some()) {
-                                Some(mask) => {
-                                    let mask = self.soft_mask(context, mask, &provenance)?;
-                                    let mut state = state.clone();
-                                    state.insert("SMask", mask);
-                                    let built = self.resources.get(b"ExtGState").cloned();
-                                    let fresh = fresh_name(&states, built.as_ref(), "RGS");
-                                    self.keep("ExtGState", fresh.as_bytes(), Object::Dict(state));
-                                    operation.operands = vec![Object::name(fresh.as_str())];
-                                }
-                                None => self.keep("ExtGState", name, value),
-                            }
-                        }
-                    }
-                }
+                b"gs" => self.graphics_state(context, &mut operation, &provenance)?,
                 b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" => {
                     self.path.push(operation);
                     continue;
                 }
                 b"W" | b"W*" => {
-                    self.clipping = true;
-                    self.path.push(operation);
+                    self.clip = Some(if operation.operator == b"W*" {
+                        FillRule::EvenOdd
+                    } else {
+                        FillRule::NonZero
+                    });
                     continue;
                 }
                 b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"n" => {
-                    let stroke = matches!(
-                        operation.operator.as_slice(),
-                        b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*"
-                    ) && !self.clipping;
-                    let style =
-                        stroke.then_some((self.state.width, self.state.join, self.state.miter));
-                    let drop = operation.operator != b"n";
-                    let path = std::mem::take(&mut self.path);
-                    let (kept, removed) = path_redact::filter(
-                        path,
-                        self.state.ctm,
-                        style,
-                        if drop { context.rects } else { &[] },
-                    );
-                    self.clipping = false;
-                    if !removed.is_empty() {
-                        self.mark_removed();
-                        context.count_paths(&removed);
-                    }
-                    if kept.is_empty() {
-                        continue;
-                    }
-                    self.out.extend(kept);
-                    let fill = !matches!(operation.operator.as_slice(), b"S" | b"s" | b"n");
-                    self.use_patterns(fill, stroke);
+                    self.paint_path(context, operation)?;
+                    continue;
                 }
                 b"BT" | b"ET" => {
-                    // A text object's position starts and ends with it.
+                    // A text object's position starts and ends with it; the
+                    // state set inside a gap outlives it.
+                    if self.gap.open {
+                        self.release();
+                    }
                     self.gap = Gap::default();
                     if operation.operator == b"BT" {
                         self.text_removed = false;
@@ -1247,7 +1567,7 @@ impl<'a> Filter<'a> {
                     if operation.operator == b"TD" {
                         self.state.leading = -y;
                         if self.gap.open {
-                            self.out.push(op("TL", vec![num(-y)]));
+                            self.emit(op("TL", vec![num(-y)]), None);
                         }
                     }
                     if self.gap.open {
@@ -1266,74 +1586,7 @@ impl<'a> Filter<'a> {
                     }
                 }
                 b"Tj" | b"TJ" | b"'" | b"\"" => {
-                    let strings = operation
-                        .operands
-                        .last()
-                        .map(|value| {
-                            value.as_array().map_or_else(
-                                || value.as_string().is_some_and(|s| !s.as_bytes().is_empty()),
-                                |array| {
-                                    array.iter().any(|v| {
-                                        v.as_string().is_some_and(|s| !s.as_bytes().is_empty())
-                                    })
-                                },
-                            )
-                        })
-                        .unwrap_or(false);
-                    let next_line = matches!(operation.operator.as_slice(), b"'" | b"\"");
-                    let show = if strings {
-                        Some(context.shows.get(&provenance).ok_or_else(|| {
-                            EditError::Message(
-                                "cannot safely redact text without glyph provenance".into(),
-                            )
-                        })?)
-                    } else {
-                        None
-                    };
-                    let removed =
-                        show.is_some_and(|show| show.glyphs.iter().any(GlyphEdit::removed));
-                    let kept = show.is_some_and(|show| show.glyphs.iter().any(|g| !g.removed()));
-                    if let Some(show) = show {
-                        self.text_removed |= removed;
-                        self.text_kept |= kept;
-                        self.text_clip |= show.clips;
-                    }
-                    if kept {
-                        self.use_patterns(true, true);
-                    }
-                    if !removed && !self.gap.open {
-                        self.out.push(operation);
-                        continue;
-                    }
-                    if removed {
-                        self.mark_removed();
-                    }
-                    if let Some(show) = show {
-                        context.count_glyphs(show);
-                    }
-                    if operation.operator == b"\"" {
-                        self.out.push(op("Tw", vec![num(number(&operation, 0))]));
-                        self.out.push(op("Tc", vec![num(number(&operation, 1))]));
-                    }
-                    if next_line {
-                        self.next_line();
-                    }
-                    let input = if operation.operator == b"TJ" {
-                        operation
-                            .operands
-                            .first()
-                            .and_then(Object::as_array)
-                            .map(<[Object]>::to_vec)
-                            .unwrap_or_default()
-                    } else {
-                        operation.operands.last().cloned().into_iter().collect()
-                    };
-                    let empty = Show {
-                        glyphs: Vec::new(),
-                        clips: false,
-                    };
-                    // An operation that draws nothing only moves by its numbers.
-                    self.rewrite_show(input, show.unwrap_or(&empty))?;
+                    self.show(context, operation, &provenance)?;
                     continue;
                 }
                 b"Do" => {
@@ -1350,6 +1603,7 @@ impl<'a> Filter<'a> {
                     };
                     let form = stream.dict.get_name(b"Subtype") == Some(b"Form");
                     let replacement = if form {
+                        self.paints()?;
                         let id = value.as_reference().unwrap_or(ObjRef {
                             num: 0,
                             generation: 0,
@@ -1370,6 +1624,7 @@ impl<'a> Filter<'a> {
                         let Some(image) = image else {
                             continue;
                         };
+                        self.paints()?;
                         self.use_patterns(true, false);
                         Object::Reference(add_image(context.doc, image))
                     } else {
@@ -1383,6 +1638,7 @@ impl<'a> Filter<'a> {
                                 "cannot safely redact image without decoded samples".into(),
                             ));
                         }
+                        self.paints()?;
                         self.use_patterns(true, false);
                         value.clone()
                     };
@@ -1408,14 +1664,16 @@ impl<'a> Filter<'a> {
                             "cannot safely redact inline image without decoded samples".into(),
                         ));
                     }
+                    self.paints()?;
                     self.use_patterns(true, false);
                 }
                 b"sh" => {
-                    if let Some(&region) = context.shadings.get(&provenance) {
+                    if let Some(regions) = context.shadings.get(&provenance) {
                         self.mark_removed();
-                        context.count_paths(&[region]);
+                        context.count_paths(regions);
                         continue;
                     }
+                    self.paints()?;
                     if let Some(name) = operation.operands.first().and_then(Object::as_name) {
                         let shadings = context.doc.resolve_key(self.old_resources, b"Shading")?;
                         if let Some(value) = shadings.as_dict().and_then(|d| d.get(name)) {
@@ -1424,72 +1682,272 @@ impl<'a> Filter<'a> {
                     }
                 }
                 b"BDC" | b"DP" => {
+                    let optional =
+                        operation.operands.first().and_then(Object::as_name) == Some(b"OC");
+                    let mut deferred = None;
                     if let Some(name) = operation.operands.get(1).and_then(Object::as_name) {
-                        let old = context.doc.resolve_key(self.old_resources, b"Properties")?;
-                        if let Some(value) = old.as_dict().and_then(|d| d.get(name)) {
-                            let value = context.doc.resolve(value)?;
-                            if value
-                                .as_dict()
-                                .is_some_and(|d| TEXT_KEYS.iter().any(|key| d.contains_key(key)))
-                            {
-                                operation.operands[1] = value;
-                            } else if let Some(original) = old.as_dict().and_then(|d| d.get(name)) {
-                                self.keep("Properties", name, original.clone());
-                            }
+                        let name = Name::new(name.to_vec());
+                        // An optional-content group is bound by reference, and a
+                        // point has no content to remove: both keep their names.
+                        if optional || operation.operator == b"DP" {
+                            self.keep_property(context, &name)?;
+                        } else {
+                            deferred = Some(name);
                         }
                     }
                     if operation.operator == b"BDC" {
-                        self.tags.push((self.out.len(), false));
+                        self.tags.push(Tag {
+                            op: self.out.len(),
+                            source,
+                            removed: false,
+                            name: deferred,
+                        });
                     }
                 }
-                b"BMC" => self.tags.push((self.out.len(), false)),
+                b"BMC" => self.tags.push(Tag {
+                    op: self.out.len(),
+                    source,
+                    removed: false,
+                    name: None,
+                }),
                 b"EMC" => {
-                    if let Some((start, true)) = self.tags.pop() {
-                        // Replacement strings in marked content must not retain the
-                        // removed text. Clone a named property before changing it.
-                        if let Some(tag) = self.out.get_mut(start)
-                            && let Some(properties) = tag.operands.get_mut(1)
-                        {
-                            let value = if let Some(name) = properties.as_name() {
-                                let resources =
-                                    context.doc.resolve_key(self.old_resources, b"Properties")?;
-                                resources
-                                    .as_dict()
-                                    .and_then(|d| d.get(name))
-                                    .cloned()
-                                    .unwrap_or(Object::Null)
-                            } else {
-                                properties.clone()
-                            };
-                            let value = context.doc.resolve(&value)?;
-                            if let Some(dict) = value.as_dict() {
-                                context.clear_marked(source, dict)?;
-                                let mut dict = dict.clone();
-                                for key in TEXT_KEYS {
-                                    dict.remove(key);
-                                }
-                                *properties = Object::Dict(dict);
-                            }
-                        }
+                    if let Some(tag) = self.tags.pop() {
+                        self.end_tag(context, tag)?;
                     }
                 }
                 _ => {}
             }
-            self.out.push(operation);
+            self.emit(operation, pattern);
         }
         Ok(self.removed)
     }
 
-    /// Writes the kept part of one show operation as a `TJ`. Removed glyphs and
-    /// the numbers between them join the open gap; the first kept glyph after a
-    /// gap gets its move and one displacement.
+    /// `gs`: tracks the line style and font size it sets, and writes the soft
+    /// mask it sets rewritten, or `/None` when nothing painted through it.
+    fn graphics_state(
+        &mut self,
+        context: &mut Context<'_>,
+        operation: &mut Operation,
+        provenance: &Provenance,
+    ) -> Result<(), EditError> {
+        let Some(name) = operation
+            .operands
+            .first()
+            .and_then(Object::as_name)
+            .map(<[u8]>::to_vec)
+        else {
+            return Ok(());
+        };
+        let states = context.doc.resolve_key(self.old_resources, b"ExtGState")?;
+        let Some(value) = states.as_dict().and_then(|d| d.get(&name)).cloned() else {
+            return Ok(());
+        };
+        let state = context.doc.resolve_dict(&value)?.unwrap_or_default();
+        let entry = |key: &[u8]| context.doc.resolve_key(&state, key);
+        if let Some(width) = entry(b"LW")?.as_f64() {
+            self.state.pen.width = width.abs();
+        }
+        let cap = entry(b"LC")?;
+        if !cap.is_null() {
+            self.state.pen.cap = line_cap(&cap);
+        }
+        let join = entry(b"LJ")?;
+        if !join.is_null() {
+            self.state.pen.join = line_join(&join);
+        }
+        if let Some(miter) = entry(b"ML")?.as_f64() {
+            self.state.pen.miter_limit = miter;
+        }
+        if let Some(dash) = entry(b"D")?.as_array() {
+            self.state.pen.dash = dash_array(dash.first());
+            self.state.pen.dash_phase = dash.get(1).and_then(Object::as_f64).unwrap_or(0.0);
+        }
+        if let Some(size) = entry(b"Font")?
+            .as_array()
+            .and_then(|font| font.get(1))
+            .and_then(Object::as_f64)
+        {
+            self.state.font_size = size;
+        }
+        let mask = entry(b"SMask")?;
+        if state.get(b"SMask").is_some() {
+            self.state.unread_mask = false;
+        }
+        match mask.as_dict().filter(|mask| mask.get(b"G").is_some()) {
+            Some(mask) => {
+                let written = match self.soft_mask(context, mask, provenance)? {
+                    Some(mask) => mask,
+                    None => {
+                        self.state.unread_mask = true;
+                        Object::name("None")
+                    }
+                };
+                let mut state = state.clone();
+                state.insert("SMask", written);
+                let built = self.resources.get(b"ExtGState").cloned();
+                let fresh = fresh_name(&states, built.as_ref(), "RGS");
+                self.keep("ExtGState", fresh.as_bytes(), Object::Dict(state));
+                operation.operands = vec![Object::name(fresh.as_str())];
+            }
+            None => self.keep("ExtGState", &name, value),
+        }
+        Ok(())
+    }
+
+    /// A path's painting operator: the path written as it was, or cut where it
+    /// meets a region.
+    fn paint_path(
+        &mut self,
+        context: &mut Context<'_>,
+        operation: Operation,
+    ) -> Result<(), EditError> {
+        let path = std::mem::take(&mut self.path);
+        let clip = self.clip.take();
+        let operator = operation.operator.as_slice();
+        let fills = matches!(operator, b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*");
+        let strokes = matches!(operator, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*");
+        match path_redact::cut(
+            &path,
+            operator,
+            clip,
+            self.state.ctm,
+            &self.state.pen,
+            context.rects,
+        ) {
+            Some(cut) => {
+                self.mark_removed();
+                context.count_paths(&cut.regions);
+                if cut.fills || cut.strokes {
+                    self.paints()?;
+                }
+                self.use_patterns(cut.fills, cut.strokes);
+                self.out.extend(cut.ops);
+            }
+            None => {
+                if fills || strokes {
+                    self.paints()?;
+                }
+                self.use_patterns(fills, strokes);
+                self.out.extend(path);
+                if let Some(rule) = clip {
+                    let clip = if rule == FillRule::EvenOdd { "W*" } else { "W" };
+                    self.out.push(op(clip, vec![]));
+                }
+                self.out.push(operation);
+            }
+        }
+        Ok(())
+    }
+
+    /// A show operation: written as it was, or as the `TJ` of its kept glyphs.
+    fn show(
+        &mut self,
+        context: &mut Context<'_>,
+        operation: Operation,
+        provenance: &Provenance,
+    ) -> Result<(), EditError> {
+        let strings = operation
+            .operands
+            .last()
+            .map(|value| {
+                value.as_array().map_or_else(
+                    || value.as_string().is_some_and(|s| !s.as_bytes().is_empty()),
+                    |array| {
+                        array
+                            .iter()
+                            .any(|v| v.as_string().is_some_and(|s| !s.as_bytes().is_empty()))
+                    },
+                )
+            })
+            .unwrap_or(false);
+        let next_line = matches!(operation.operator.as_slice(), b"'" | b"\"");
+        let shows = context.shows;
+        let show = if strings {
+            Some(shows.get(provenance).ok_or_else(|| {
+                EditError::Message("cannot safely redact text without glyph provenance".into())
+            })?)
+        } else {
+            None
+        };
+        let removed = show.is_some_and(|show| show.glyphs.iter().any(GlyphEdit::removed));
+        let kept = show.is_some_and(|show| show.glyphs.iter().any(|g| !g.removed()));
+        if let Some(show) = show {
+            self.text_removed |= removed;
+            self.text_kept |= kept;
+            self.text_clip |= show.clips;
+        }
+        if kept {
+            self.paints()?;
+            self.use_patterns(true, true);
+        }
+        if !removed && !self.gap.open {
+            let ends_with_number = operation.operator == b"TJ"
+                && operation
+                    .operands
+                    .first()
+                    .and_then(Object::as_array)
+                    .and_then(<[Object]>::last)
+                    .is_some_and(|last| last.as_f64().is_some());
+            self.trailing = ends_with_number.then(|| Trailing {
+                op: self.out.len(),
+                unit: show.map_or_else(|| self.unit(), |show| show.unit),
+                vertical: show.is_some_and(|show| show.vertical),
+            });
+            self.out.push(operation);
+            return Ok(());
+        }
+        if removed {
+            self.mark_removed();
+        }
+        if let Some(show) = show {
+            context.count_glyphs(show);
+        }
+        if operation.operator == b"\"" {
+            self.emit(op("Tw", vec![num(number(&operation, 0))]), None);
+            self.emit(op("Tc", vec![num(number(&operation, 1))]), None);
+        }
+        if next_line {
+            self.next_line();
+        }
+        let input = if operation.operator == b"TJ" {
+            operation
+                .operands
+                .first()
+                .and_then(Object::as_array)
+                .map(<[Object]>::to_vec)
+                .unwrap_or_default()
+        } else {
+            operation.operands.last().cloned().into_iter().collect()
+        };
+        // An operation that draws nothing only moves by its numbers.
+        let empty = Show {
+            glyphs: Vec::new(),
+            clips: false,
+            unit: self.unit(),
+            vertical: false,
+            font: None,
+        };
+        self.rewrite_show(input, show.unwrap_or(&empty))
+    }
+
+    /// Writes the kept part of one show operation as a `TJ`. Removed glyphs,
+    /// the numbers between them and the kern before the first of them join the
+    /// open gap; the first kept glyph after a gap gets its move and one
+    /// displacement.
     fn rewrite_show(&mut self, input: Vec<Object>, show: &Show) -> Result<(), EditError> {
         let mut array = Vec::new();
+        // Numbers since the last kept glyph: a kern before a removed glyph
+        // belongs to its gap.
+        let mut pending: Vec<Object> = Vec::new();
+        let mut kept_any = false;
         for (element, item) in input.into_iter().enumerate() {
             let Some(string) = item.as_string() else {
                 match item.as_f64() {
-                    Some(value) if self.gap.open => self.gap.advance += value,
-                    _ => array.push(item),
+                    Some(value) if self.gap.open => {
+                        self.travel(-value / 1000.0 * show.unit, show.vertical);
+                    }
+                    Some(_) => pending.push(item),
+                    None => array.push(item),
                 }
                 continue;
             };
@@ -1508,36 +1966,139 @@ impl<'a> Filter<'a> {
                     ));
                 }
                 if offset > start {
-                    self.kept_text(&mut array, &bytes[start..offset]);
+                    self.kept_text(&mut array, &mut pending, &bytes[start..offset], show)?;
+                    kept_any = true;
                 }
-                self.gap.open = true;
-                self.gap.advance += glyph.adjustment;
+                if !self.gap.open {
+                    if !kept_any {
+                        self.take_trailing();
+                    }
+                    for number in pending.drain(..) {
+                        let value = number.as_f64().unwrap_or(0.0);
+                        self.travel(-value / 1000.0 * show.unit, show.vertical);
+                    }
+                    self.gap.open = true;
+                }
+                self.gap.vertical = show.vertical;
+                self.travel(glyph.advance, show.vertical);
                 start = end;
             }
             if start < bytes.len() {
-                self.kept_text(&mut array, &bytes[start..]);
+                self.kept_text(&mut array, &mut pending, &bytes[start..], show)?;
+                kept_any = true;
             }
         }
+        array.append(&mut pending);
+        self.trailing = None;
         if !array.is_empty() {
+            if array.last().is_some_and(|last| last.as_f64().is_some()) {
+                self.trailing = Some(Trailing {
+                    op: self.out.len(),
+                    unit: show.unit,
+                    vertical: show.vertical,
+                });
+            }
             self.out.push(op("TJ", vec![Object::Array(array)]));
         }
         Ok(())
     }
 
-    fn kept_text(&mut self, array: &mut Vec<Object>, bytes: &[u8]) {
+    fn kept_text(
+        &mut self,
+        array: &mut Vec<Object>,
+        pending: &mut Vec<Object>,
+        bytes: &[u8],
+        show: &Show,
+    ) -> Result<(), EditError> {
         if self.gap.open {
-            // The move goes out ahead of the `TJ` this array becomes.
-            self.emit_move();
-            let advance = settle(self.gap.advance, 1e3);
-            if advance != 0.0 {
-                array.push(num(advance));
+            // The held state and the move go out ahead of the `TJ` this array
+            // becomes.
+            let shift = self.close_gap();
+            let number = displacement(shift, show.unit, show.vertical)?;
+            if number != 0.0 {
+                array.push(num(number));
             }
-            self.gap = Gap::default();
         }
+        array.append(pending);
         array.push(Object::string(bytes.to_vec()));
+        Ok(())
     }
 
-    /// Rewrites a form, or a soft mask's group, the way the page is rewritten.
+    /// Keeps a named property list unchanged.
+    fn keep_property(&mut self, context: &mut Context<'_>, name: &Name) -> Result<(), EditError> {
+        let old = context.doc.resolve_key(self.old_resources, b"Properties")?;
+        if let Some(value) = old.as_dict().and_then(|d| d.get(name.as_bytes())) {
+            self.keep("Properties", name.as_bytes(), value.clone());
+        }
+        Ok(())
+    }
+
+    /// The end of a marked-content sequence. When something inside it was
+    /// removed, its replacement and alternate text go: from the structure it
+    /// marks, and from its property list, which a named list gets as a copy
+    /// under a fresh name so other users of the name keep theirs.
+    fn end_tag(&mut self, context: &mut Context<'_>, tag: Tag) -> Result<(), EditError> {
+        match (tag.name, tag.removed) {
+            (Some(name), false) => self.keep_property(context, &name)?,
+            (Some(name), true) => {
+                let old = context.doc.resolve_key(self.old_resources, b"Properties")?;
+                let Some(original) = old.as_dict().and_then(|d| d.get(name.as_bytes())).cloned()
+                else {
+                    return Ok(());
+                };
+                let value = context.doc.resolve(&original)?;
+                let Some(dict) = value.as_dict() else {
+                    self.keep("Properties", name.as_bytes(), original);
+                    return Ok(());
+                };
+                context.clear_marked(tag.source, dict)?;
+                if TEXT_KEYS.iter().any(|key| dict.contains_key(key)) {
+                    let mut dict = dict.clone();
+                    for key in TEXT_KEYS {
+                        dict.remove(key);
+                    }
+                    let built = self.resources.get(b"Properties").cloned();
+                    let fresh = fresh_name(&old, built.as_ref(), "RP");
+                    self.keep("Properties", fresh.as_bytes(), Object::Dict(dict));
+                    if let Some(operand) = self
+                        .out
+                        .get_mut(tag.op)
+                        .and_then(|operation| operation.operands.get_mut(1))
+                    {
+                        *operand = Object::name(fresh.as_str());
+                    }
+                } else {
+                    self.keep("Properties", name.as_bytes(), original);
+                }
+            }
+            (None, true) => {
+                let inline = self
+                    .out
+                    .get(tag.op)
+                    .and_then(|operation| operation.operands.get(1))
+                    .and_then(Object::as_dict)
+                    .cloned();
+                if let Some(mut dict) = inline {
+                    context.clear_marked(tag.source, &dict)?;
+                    for key in TEXT_KEYS {
+                        dict.remove(key);
+                    }
+                    if let Some(operand) = self
+                        .out
+                        .get_mut(tag.op)
+                        .and_then(|operation| operation.operands.get_mut(1))
+                    {
+                        *operand = Object::Dict(dict);
+                    }
+                }
+            }
+            (None, false) => {}
+        }
+        Ok(())
+    }
+
+    /// Rewrites a form, or a soft mask's group, the way the page is rewritten,
+    /// starting from the state in force where it is drawn.
     fn nested(
         &mut self,
         context: &mut Context<'_>,
@@ -1562,8 +2123,13 @@ impl<'a> Filter<'a> {
             .unwrap_or(Matrix::IDENTITY);
         let mut nested = Filter::new(
             resources,
-            matrix.concat(&self.state.ctm),
-            self.state.leading,
+            State {
+                ctm: matrix.concat(&self.state.ctm),
+                fill: None,
+                stroke: None,
+                unread_mask: false,
+                ..self.state.clone()
+            },
         );
         let mut calls = forms.to_vec();
         calls.push(FormCall {
@@ -1578,7 +2144,7 @@ impl<'a> Filter<'a> {
             ContentSource::Form(id),
             &calls,
         )?;
-        nested.finish();
+        nested.finish(context)?;
         let mut dict = stream.dict.clone();
         dict.remove(b"Filter");
         dict.remove(b"DecodeParms");
@@ -1589,20 +2155,21 @@ impl<'a> Filter<'a> {
         Ok((reference, removed))
     }
 
-    /// The `/SMask` to write for the soft mask a `gs` sets: its group rewritten
-    /// when something painted through it, else `/None`, which nothing showed.
+    /// The `/SMask` to write for the soft mask a `gs` sets: its group
+    /// rewritten when something painted through it; `None` when nothing was
+    /// seen painting through it, or its group cannot be read.
     fn soft_mask(
         &mut self,
         context: &mut Context<'_>,
         mask: &Dict,
         gs: &Provenance,
-    ) -> Result<Object, EditError> {
+    ) -> Result<Option<Object>, EditError> {
         if !context.masks.contains(gs) {
-            return Ok(Object::name("None"));
+            return Ok(None);
         }
         let group = mask.get(b"G").cloned().unwrap_or(Object::Null);
         let Some(stream) = context.doc.resolve_stream(&group)? else {
-            return Ok(Object::name("None"));
+            return Ok(None);
         };
         let id = group.as_reference().unwrap_or(ObjRef {
             num: 0,
@@ -1617,7 +2184,7 @@ impl<'a> Filter<'a> {
         self.use_patterns(true, true);
         let mut mask = mask.clone();
         mask.insert("G", Object::Reference(reference));
-        Ok(Object::Dict(mask))
+        Ok(Some(Object::Dict(mask)))
     }
 
     fn add_xobject(&mut self, value: Object, form: bool) -> String {
@@ -1628,7 +2195,14 @@ impl<'a> Filter<'a> {
         name
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, context: &mut Context<'_>) -> Result<(), EditError> {
+        if self.gap.open {
+            self.release();
+            self.gap = Gap::default();
+        }
+        while let Some(tag) = self.tags.pop() {
+            self.end_tag(context, tag)?;
+        }
         for _ in self.stack.drain(..) {
             self.out.push(op("Q", vec![]));
         }
@@ -1656,6 +2230,7 @@ impl<'a> Filter<'a> {
         for (name, value) in used {
             self.keep("Pattern", name.as_bytes(), value);
         }
+        Ok(())
     }
 }
 
@@ -1698,22 +2273,31 @@ fn settle(value: f64, scale: f64) -> f64 {
     (value * scale).round() / scale
 }
 
-/// MuPDF's covered rule: the first rectangle that touches `area` decides, even
-/// when a later one would completely contain it. The index of that rectangle
-/// when it covers `area`.
-pub(crate) fn covered(area: Rect, rects: &[Rect]) -> Option<usize> {
-    let index = rects
-        .iter()
-        .position(|rect| !area.intersect(rect).is_empty())?;
-    let rect = rects[index];
-    (rect.x0 <= area.x0 && rect.y0 <= area.y0 && rect.x1 >= area.x1 && rect.y1 >= area.y1)
-        .then_some(index)
+/// The rectangles that meet `area`, when together they cover it; `None` when
+/// part of it lies outside all of them. Their order does not matter.
+pub(crate) fn covered(area: Rect, rects: &[Rect]) -> Option<Vec<usize>> {
+    let meeting: Vec<usize> = (0..rects.len())
+        .filter(|&index| !area.intersect(&rects[index]).is_empty())
+        .collect();
+    if meeting.is_empty() {
+        return None;
+    }
+    let parts: Vec<Rect> = meeting.iter().map(|&index| rects[index]).collect();
+    path_redact::cells(area, &parts)
+        .is_empty()
+        .then_some(meeting)
 }
+
+/// How far inside a region the check starts looking at paths: the content
+/// writer keeps coordinates to float32 precision, so a cut lands within this
+/// of the region's edge.
+const CUT_MARGIN: f64 = 0.01;
 
 /// Reads a reopened candidate's page the way a reader shows it, annotations
 /// and hidden content included, and fails when anything but the redaction
 /// fill still shows inside one of `rects` (in the `search` frame): a glyph,
-/// image samples that were not blanked, an annotation (a widget too when
+/// a filled, stroked or clipping path, a Type 3 glyph's procedure, image
+/// samples that were not blanked, an annotation (a widget too when
 /// `widgets`), or pattern or shading content that cannot be cut.
 pub(crate) fn verify(
     doc: &Document,
@@ -1746,6 +2330,10 @@ pub(crate) fn verify(
         widgets,
         clips: Clips::new(page.crop_box()),
         replayed: HashSet::new(),
+        // `apply` writes the boxes over the regions as the page's last stream.
+        overlay: page.content_refs().len().checked_sub(1),
+        annotations: 0,
+        glyphs: 0,
         problem: None,
     };
     let transform = pdf_interp::page_transform(&page)
@@ -1776,6 +2364,13 @@ struct Checker<'a> {
     widgets: bool,
     clips: Clips,
     replayed: HashSet<u64>,
+    /// The `/Contents` part holding the boxes painted over the regions.
+    overlay: Option<usize>,
+    /// How deep in annotation appearances: an annotation that meets a region
+    /// is reported whole, and a kept widget's look is not cut.
+    annotations: usize,
+    /// How deep in Type 3 glyph procedures, whose clips the rewrite cannot cut.
+    glyphs: usize,
     problem: Option<EditError>,
 }
 
@@ -1786,6 +2381,12 @@ impl Checker<'_> {
 
     fn hit(&self, area: Rect) -> bool {
         self.rects.iter().any(|rect| meets(area, *rect))
+    }
+
+    /// The boxes `apply` painted over the regions.
+    fn overlay(&self, source: &Provenance) -> bool {
+        source.forms.is_empty()
+            && matches!(source.source, ContentSource::Page { part } if Some(part) == self.overlay)
     }
 
     fn mask(&mut self, mask: Option<&SoftMask<'_>>) {
@@ -1827,14 +2428,41 @@ impl Checker<'_> {
 impl Device for Checker<'_> {
     fn fill_path(&mut self, path: &Path, event: &FillEvent<'_>) {
         self.paint(path.bounds(&event.ctm), &event.brush);
+        if self.annotations == 0
+            && !self.overlay(event.source)
+            && self.rects.iter().any(|rect| {
+                path_redact::fill_meets(path, &event.ctm, event.rule, *rect, CUT_MARGIN)
+            })
+        {
+            self.report(left("a filled path"));
+        }
     }
 
     fn stroke_path(&mut self, path: &Path, event: &StrokeEvent<'_>) {
         self.paint(stroke_area(path, event), &event.brush);
+        let pen = pen(event.style);
+        if self.annotations == 0
+            && !self.overlay(event.source)
+            && self
+                .rects
+                .iter()
+                .any(|rect| path_redact::stroke_meets(path, &event.ctm, &pen, *rect, CUT_MARGIN))
+        {
+            self.report(left("a stroked path"));
+        }
     }
 
     fn clip_path(&mut self, path: &Path, event: &ClipEvent<'_>) {
         self.clips.push(path, event);
+        if event.origin == ClipOrigin::Path
+            && self.annotations == 0
+            && self.glyphs == 0
+            && self.rects.iter().any(|rect| {
+                path_redact::fill_meets(path, &event.ctm, event.rule, *rect, CUT_MARGIN)
+            })
+        {
+            self.report(left("a clipping path"));
+        }
     }
 
     fn pop_clip(&mut self) {
@@ -1877,9 +2505,26 @@ impl Device for Checker<'_> {
     }
 
     fn begin_annotation(&mut self, event: &AnnotationEvent<'_>) {
+        self.annotations += 1;
         if (self.widgets || event.subtype.as_bytes() != b"Widget") && self.hit(event.rect) {
             self.report(left("an annotation"));
         }
+    }
+
+    fn end_annotation(&mut self) {
+        self.annotations -= 1;
+    }
+
+    fn wants_type3_procs(&self) -> bool {
+        true
+    }
+
+    fn begin_type3_glyph(&mut self, _event: &Type3GlyphEvent<'_>) {
+        self.glyphs += 1;
+    }
+
+    fn end_type3_glyph(&mut self) {
+        self.glyphs -= 1;
     }
 }
 

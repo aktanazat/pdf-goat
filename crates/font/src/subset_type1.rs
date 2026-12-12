@@ -173,6 +173,54 @@ pub(crate) fn subset_type1(program: &[u8], names: &[&str]) -> Result<Type1Progra
     Ok(Type1Program { data, lengths })
 }
 
+/// `program` without the `dup <code> /<name> put` entries of its cleartext encoding that
+/// name one of `names`.
+pub(crate) fn forget_type1_encoding(
+    program: Type1Program,
+    names: &BTreeSet<String>,
+) -> Type1Program {
+    let [clear_len, binary, trailer] = program.lengths;
+    let clear = &program.data[..clear_len];
+    let mut kept = Vec::with_capacity(clear.len());
+    let mut copied = 0;
+    let mut cursor = Cursor {
+        data: clear,
+        pos: 0,
+    };
+    loop {
+        cursor.skip_space();
+        let start = cursor.pos;
+        let word = cursor.word();
+        if word.is_empty() {
+            break;
+        }
+        if word != b"dup" {
+            continue;
+        }
+        let after = cursor.pos;
+        let code = cursor.number();
+        let name = cursor.word().strip_prefix(b"/");
+        let named = cursor.word() == b"put"
+            && code.is_some()
+            && name
+                .and_then(|name| std::str::from_utf8(name).ok())
+                .is_some_and(|name| names.contains(name));
+        if named {
+            kept.extend_from_slice(&clear[copied..start]);
+            copied = cursor.pos;
+        } else {
+            cursor.pos = after;
+        }
+    }
+    kept.extend_from_slice(&clear[copied..]);
+    let lengths = [kept.len(), binary, trailer];
+    kept.extend_from_slice(&program.data[clear_len..]);
+    Type1Program {
+        data: kept,
+        lengths,
+    }
+}
+
 fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len())
         .rposition(|window| window == needle)

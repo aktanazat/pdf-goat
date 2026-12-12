@@ -2,11 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::data::mac_glyphs::MAC_GLYPH_NAMES;
+use crate::encoding::BaseEncoding;
 use crate::error::{FontError, Result};
-use crate::font::Font;
+use crate::font::{Font, FontKind};
 use crate::glyf::composite_refs;
-use crate::reader::{read_i16, read_u16};
+use crate::reader::{read_i16, read_u16, read_u32};
 use crate::sfnt;
+use crate::subset_cff::subset_cff;
+use crate::subset_type1::{forget_type1_encoding, subset_type1};
 
 /// Tables copied unchanged when present.
 const COPIED: [&[u8; 4]; 5] = [b"OS/2", b"cvt ", b"fpgm", b"prep", b"gasp"];
@@ -292,7 +296,7 @@ fn build_subset(
     }
     Ok((
         TrueTypeSubset {
-            data: assemble(tables),
+            data: assemble(tables, 0x0001_0000),
             glyph_map,
             advances,
             units_per_em: face.metrics.units_per_em,
@@ -309,15 +313,15 @@ fn checksum(bytes: &[u8]) -> u32 {
     })
 }
 
-/// Writes the table directory and tables (sorted by tag, 4-byte aligned) and sets
-/// head.checkSumAdjustment.
-fn assemble(mut tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
+/// Writes the table directory with the sfnt `version` and the tables (sorted by tag, 4-byte
+/// aligned) and sets head.checkSumAdjustment.
+fn assemble(mut tables: Vec<([u8; 4], Vec<u8>)>, version: u32) -> Vec<u8> {
     tables.sort_by_key(|(tag, _)| *tag);
     let num = tables.len() as u16;
     let entry_selector = 15 - num.max(1).leading_zeros() as u16;
     let search_range = (1u16 << entry_selector) * 16;
     let mut out = Vec::new();
-    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&version.to_be_bytes());
     out.extend_from_slice(&num.to_be_bytes());
     out.extend_from_slice(&search_range.to_be_bytes());
     out.extend_from_slice(&entry_selector.to_be_bytes());
@@ -509,4 +513,257 @@ fn build_name(original: Option<&[u8]>) -> Vec<u8> {
         out.extend_from_slice(&bytes[..bytes.len().min(0xFFFF)]);
     }
     out
+}
+
+/// A font program whose glyphs outside a kept set are emptied for good.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forgotten {
+    pub data: Vec<u8>,
+    /// `Length1` to `Length3` of a Type 1 program.
+    pub lengths: Option<[usize; 3]>,
+}
+
+/// The font program `data` with every glyph outside `keep` (glyph ids) emptied for good and
+/// every glyph id unchanged. The others lose their outlines and metrics, and so do their cmap
+/// mappings, post names, charset names or CIDs, built-in encoding codes, the subroutines only
+/// they call, and the tables that describe glyphs one by one (kerning, layout, device and
+/// vertical metrics). What selects a kept glyph still selects it; glyph 0 and the glyphs kept
+/// glyphs are built from stay. A Type 1 program keeps its subroutines.
+pub fn forget_glyphs(data: Vec<u8>, keep: &BTreeSet<u16>) -> Result<Forgotten> {
+    let font = Font::parse(data)?;
+    let seac_glyph = |code: u8| {
+        BaseEncoding::Standard
+            .glyph_name(code)
+            .and_then(|name| font.glyph_by_name(name))
+    };
+    let (data, lengths) = match font.kind() {
+        FontKind::TrueType => (empty_sfnt(&font, keep, None)?, None),
+        FontKind::OpenTypeCff => {
+            let cff = subset_cff(font.cff_bytes(), keep, &seac_glyph, true)?;
+            (empty_sfnt(&font, keep, Some(cff))?, None)
+        }
+        FontKind::Cff => (subset_cff(font.data(), keep, &seac_glyph, true)?, None),
+        FontKind::Type1 => {
+            let kept: BTreeSet<String> = keep
+                .iter()
+                .filter_map(|&gid| font.glyph_name(gid))
+                .collect();
+            let gone: BTreeSet<String> = (1..font.num_glyphs())
+                .filter(|gid| !keep.contains(gid))
+                .filter_map(|gid| font.glyph_name(gid))
+                .filter(|name| !kept.contains(name))
+                .collect();
+            let names: Vec<&str> = kept.iter().map(String::as_str).collect();
+            let program = forget_type1_encoding(subset_type1(font.data(), &names)?, &gone);
+            (program.data, Some(program.lengths))
+        }
+    };
+    Ok(Forgotten { data, lengths })
+}
+
+/// An sfnt program with the glyphs outside `keep` emptied: `cff` replaces an OpenType font's
+/// CFF table; a TrueType font's kept composites keep their components.
+fn empty_sfnt(font: &Font, keep: &BTreeSet<u16>, cff: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    let face = font
+        .sfnt_face()
+        .ok_or(FontError::Unsupported("not an sfnt font"))?;
+    let data = font.data();
+    let num_glyphs = font.num_glyphs();
+    let mut kept: BTreeSet<u16> = keep
+        .iter()
+        .copied()
+        .filter(|&gid| gid < num_glyphs)
+        .collect();
+    kept.insert(0);
+    let table = |tag: &[u8; 4]| face.sfnt.table(data, tag);
+    let mut head = table(b"head")
+        .ok_or(FontError::Missing("head table"))?
+        .to_vec();
+    if head.len() < 54 {
+        return Err(FontError::Truncated("head table"));
+    }
+    head[8..12].fill(0);
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    let version = match cff {
+        Some(cff) => {
+            tables.push((*b"CFF ", cff));
+            u32::from_be_bytes(*b"OTTO")
+        }
+        None => {
+            let glyf = face.glyf.as_ref().ok_or(FontError::Missing("glyf table"))?;
+            let mut stack: Vec<u16> = kept.iter().copied().collect();
+            while let Some(gid) = stack.pop() {
+                for child in composite_refs(glyf.glyph_data(data, gid)?)?
+                    .into_iter()
+                    .map(|component| component.gid)
+                {
+                    if child < num_glyphs && kept.insert(child) {
+                        stack.push(child);
+                    }
+                }
+            }
+            let offset =
+                |len: usize| u32::try_from(len).map_err(|_| FontError::LimitExceeded("glyf size"));
+            let mut glyf_out = Vec::new();
+            let mut loca = Vec::with_capacity((usize::from(num_glyphs) + 1) * 4);
+            for gid in 0..num_glyphs {
+                loca.extend_from_slice(&offset(glyf_out.len())?.to_be_bytes());
+                if kept.contains(&gid) {
+                    glyf_out.extend_from_slice(glyf.glyph_data(data, gid)?);
+                    glyf_out.resize(glyf_out.len().next_multiple_of(4), 0);
+                }
+            }
+            loca.extend_from_slice(&offset(glyf_out.len())?.to_be_bytes());
+            tables.push((*b"glyf", glyf_out));
+            tables.push((*b"loca", loca));
+            head[50..52].copy_from_slice(&1u16.to_be_bytes());
+            0x0001_0000
+        }
+    };
+    tables.push((*b"head", head));
+    let hmtx = face
+        .hmtx
+        .and_then(|(at, len)| data.get(at..at + len))
+        .unwrap_or(&[]);
+    let num_hmetrics = face.metrics.num_hmetrics;
+    let mut hmtx_out = Vec::with_capacity(usize::from(num_glyphs) * 4);
+    let mut widest = 0u16;
+    for gid in 0..num_glyphs {
+        let (advance, lsb) = if kept.contains(&gid) {
+            (
+                sfnt::hmtx_advance(hmtx, num_hmetrics, gid).unwrap_or(0),
+                sfnt::hmtx_lsb(hmtx, num_hmetrics, gid).unwrap_or(0),
+            )
+        } else {
+            (0, 0)
+        };
+        widest = widest.max(advance);
+        hmtx_out.extend_from_slice(&advance.to_be_bytes());
+        hmtx_out.extend_from_slice(&lsb.to_be_bytes());
+    }
+    tables.push((*b"hmtx", hmtx_out));
+    let mut hhea = table(b"hhea")
+        .ok_or(FontError::Missing("hhea table"))?
+        .to_vec();
+    if hhea.len() < 36 {
+        return Err(FontError::Truncated("hhea table"));
+    }
+    hhea[10..12].copy_from_slice(&widest.to_be_bytes());
+    hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes());
+    tables.push((*b"hhea", hhea));
+    tables.push((
+        *b"maxp",
+        table(b"maxp")
+            .ok_or(FontError::Missing("maxp table"))?
+            .to_vec(),
+    ));
+    let (cmap, unicode) = forget_cmap(font, &kept);
+    tables.push((*b"cmap", cmap));
+    if let Some(post) = table(b"post") {
+        let post = forget_post(post, num_glyphs, &kept).unwrap_or_else(|| post.to_vec());
+        tables.push((*b"post", post));
+    }
+    if let Some(os2) = table(b"OS/2") {
+        let mut os2 = os2.to_vec();
+        // usFirstCharIndex and usLastCharIndex: the code points still mapped.
+        if let Some((first, last)) = unicode
+            && os2.len() >= 68
+        {
+            os2[64..66].copy_from_slice(&first.to_be_bytes());
+            os2[66..68].copy_from_slice(&last.to_be_bytes());
+        }
+        tables.push((*b"OS/2", os2));
+    }
+    for tag in [b"name", b"cvt ", b"fpgm", b"prep", b"gasp"] {
+        if let Some(body) = table(tag) {
+            tables.push((*tag, body.to_vec()));
+        }
+    }
+    Ok(assemble(tables, version))
+}
+
+/// The cmap without its mappings to glyphs outside `kept`, each subtable kept by platform and
+/// encoding (variation sequences go), and the lowest and highest code point below U+FFFF its
+/// Unicode subtables still map.
+fn forget_cmap(font: &Font, kept: &BTreeSet<u16>) -> (Vec<u8>, Option<(u16, u16)>) {
+    let mut seen = BTreeSet::new();
+    let mut subtables: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+    let mut unicode: Option<(u16, u16)> = None;
+    for (platform, encoding, format) in font.cmap_subtables() {
+        if format == 14 || !seen.insert((platform, encoding)) {
+            continue;
+        }
+        let mut pairs: Vec<(u32, u16)> = font
+            .cmap_mappings(platform, encoding)
+            .into_iter()
+            .filter(|(_, gid)| kept.contains(gid))
+            .collect();
+        pairs.sort_unstable();
+        pairs.dedup_by_key(|(code, _)| *code);
+        if platform == 0 || platform == 3 && matches!(encoding, 0 | 1 | 10) {
+            for code in pairs
+                .iter()
+                .filter_map(|&(code, _)| u16::try_from(code).ok())
+                .filter(|&code| code < 0xFFFF)
+            {
+                unicode =
+                    Some(unicode.map_or((code, code), |(lo, hi)| (lo.min(code), hi.max(code))));
+            }
+        }
+        let body = if pairs.iter().all(|&(code, _)| code < 0xFFFF) {
+            format4(&pairs).unwrap_or_else(|| format12(&pairs))
+        } else {
+            format12(&pairs)
+        };
+        subtables.push((platform, encoding, body));
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&(subtables.len() as u16).to_be_bytes());
+    let mut offset = 4 + subtables.len() * 8;
+    for (platform, encoding, body) in &subtables {
+        out.extend_from_slice(&platform.to_be_bytes());
+        out.extend_from_slice(&encoding.to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        offset += body.len();
+    }
+    for (_, _, body) in subtables {
+        out.extend_from_slice(&body);
+    }
+    (out, unicode)
+}
+
+/// A format 2 post table that names only the glyphs in `kept`; `None` for the other formats,
+/// which carry no names of their own.
+fn forget_post(post: &[u8], num_glyphs: u16, kept: &BTreeSet<u16>) -> Option<Vec<u8>> {
+    if read_u32(post, 0)? != 0x0002_0000 || post.len() < 32 {
+        return None;
+    }
+    let names = sfnt::post_glyph_names(post, num_glyphs)?;
+    let mut out = post[..32].to_vec();
+    out.extend_from_slice(&num_glyphs.to_be_bytes());
+    let mut custom: Vec<&str> = Vec::new();
+    for gid in 0..num_glyphs {
+        let name = names
+            .get(usize::from(gid))
+            .and_then(Option::as_deref)
+            .filter(|_| kept.contains(&gid));
+        let index = match name {
+            None => 0,
+            Some(name) => match MAC_GLYPH_NAMES.iter().position(|mac| *mac == name) {
+                Some(index) => index,
+                None => {
+                    custom.push(name);
+                    MAC_GLYPH_NAMES.len() + custom.len() - 1
+                }
+            },
+        };
+        out.extend_from_slice(&u16::try_from(index).ok()?.to_be_bytes());
+    }
+    for name in custom {
+        let bytes = &name.as_bytes()[..name.len().min(255)];
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(bytes);
+    }
+    Some(out)
 }

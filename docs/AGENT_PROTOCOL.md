@@ -112,7 +112,8 @@ use the unrotated crop-local frame below, including `/UserUnit`. Invalid, revers
 empty, nonfinite, or out-of-page regions fail rather than being clipped.
 
 `redact --dry-run` runs the whole rewrite and its checks in memory and returns
-what the run would write, without writing a candidate: every selected
+what the run would write, without writing a candidate, and refuses a destination
+the run would refuse: every selected
 `{page, rect, removed}`, the totals in `removed` (`glyphs`, `images`, `paths`,
 `annotations`, `widgets`), each annotation it would delete as
 `{page, type, rect, object, reason, parent}` (`reason` is `region`, `reply` or
@@ -120,11 +121,29 @@ what the run would write, without writing a candidate: every selected
 source digest, and the affected full field names. A region that removed nothing
 is named in `warnings`. `redact` refuses a document with XFA form data, with
 `--find` or `--region`.
-Region removal uses the glyph, image-sample, hidden-content, soft-mask and nested
-form rewriter; it is not a black-overlay substitute. The glyphs removed between
-two kept ones leave one displacement or move, never their own widths. Alternate
-and replacement text (`/Alt`, `/ActualText`, `/E`) of marked content and structure
-elements that lose content goes with it, and the page's `/Thumb` is dropped.
+Region removal uses the glyph, image-sample, path, hidden-content, soft-mask and
+nested form rewriter; it is not a black-overlay substitute. The glyphs removed
+between two kept ones leave one displacement or move, written in the units in
+force where the kept text resumes, across font, size and scaling changes and with
+the kerns between them folded in, never their own widths. A Type 3 glyph goes when
+its procedure paints inside a region. Paths are cut at a region's edges: fills and
+clips lose the region's area, a stroke loses its centreline wherever the stroke's
+width, caps and joins reach into the region, and a dashed stroke keeps its dashes
+where they were. Alternate and replacement text (`/Alt`, `/ActualText`, `/E`) of
+marked content and structure elements that lose content goes with it; optional
+content keeps its layer, a property list stripped of that text being stored under
+a new name. The page's `/Thumb` is dropped.
+Fonts lose what they record about glyphs only the removed text used: ToUnicode
+entries, `/W`, `/W2` and `/Widths` values, `/Differences` names, `/CIDSet` bits,
+`/CharSet` names, Type 3 procedures, and the glyphs of a subset font program,
+emptied with every glyph id kept, or in a Type 1 program dropped by name with its
+subroutines left in place. A record several fonts share keeps what any of them
+still shows. Use is read the way the document shows it, so a glyph that only a
+hidden annotation or another appearance state draws counts as unused. A table
+that also covers glyphs the document never showed, such as a full font program or
+a `/Widths` array filled for every code, is left whole, so the removed glyphs leave
+no gap to read in it. A font written directly in a resource dictionary, not as an
+object of its own, keeps its records.
 Annotations are selected where a viewer draws them, from their resolved `/Rect`,
 flags, page rotation and appearance; they are removed with their popups and
 replies. A widget a region touches is deleted, appearance, icon, caption and
@@ -132,14 +151,17 @@ options included, and detached from its field; the value it shares with the
 field's widgets elsewhere is cleared there. `--find` instead clears matched text
 and combo box values at every widget with the same full name. A tiling pattern
 that draws text or images, or a function-based or mesh shading, is removed when
-a region covers it and fails the command when it lies partly inside one. The
+a region covers it and fails the command when it lies partly inside one, and so
+does content painted through a soft mask the rewrite cannot read. The
 serialized candidate is reopened and read as a viewer shows it, annotations and
-hidden content included: if a glyph, image sample, annotation or (for `--region`)
-widget other than the fill still shows inside a selected rectangle, nothing is
-written. This does not sanitize unselected content, metadata, bookmarks or
-attachments. A successful command alone is not the full redaction proof:
-independently inspect extraction, decoded objects and images, rendered pixels,
-and re-OCR the affected pages before disclosing the result.
+hidden content included: if a glyph, image sample, annotation, fill, stroke or
+path clip, or (for `--region`) widget, other than the appended black boxes still
+shows inside a selected rectangle, nothing is written. Paths are held to the
+rectangle's edges within 0.01 pt, the precision content is written at. This does
+not sanitize unselected content, metadata, bookmarks or attachments. A successful
+command alone is not the full redaction proof: independently inspect extraction,
+decoded objects and images, rendered pixels, and re-OCR the affected pages before
+disclosing the result.
 
 `annotate highlight|underline|strikeout FILE --quad PAGE:ULX,ULY,URX,URY,LLX,LLY,LRX,LRY
 --if-sha256 SHA [-o OUTPUT]` marks exact selected ranges without searching for the
@@ -155,10 +177,17 @@ Redaction and exact-quad markup reopen the serialized candidate before publishin
 They refuse an existing destination, including source aliases and symlinks, and
 create the new file readable only by its owner (mode 0600), as the security
 commands below do. The candidate is written to a private temporary file beside
-the destination and flushed to disk, then given the destination's name by a
-rename that refuses an existing one. The destination's own name is never
+the destination, `.pdf-goat.PID.N.part`, and flushed to disk, then given the
+destination's name by a rename that refuses an existing one, or by a hard link
+where the volume has no such rename. The destination's own name is never
 resolved, so a dangling symlink there is refused rather than followed, and a
 write cut short leaves nothing at the destination: the same command can run again.
+A volume with neither, such as exFAT, takes the candidate at the destination's
+name directly, created only if nothing is there, and the result warns that a
+write cut short there would leave a partial file. A run stopped by a hangup,
+interrupt, quit, termination, CPU-time or file-size signal removes its temporary file, and
+each publish removes the temporary files that runs which died left in its
+directory.
 Page deletion continues to use `delete --pages`; it removes pages from the page
 tree and garbage-collects the rewrite, and refuses removal of every page. Page
 organization is not a promise to remove all copies of sensitive data from
@@ -184,7 +213,8 @@ password normalization still applies: AES-256 applies SASLprep and uses the firs
 rejected, not silently removed, and the error names no character of the password.
 Files, terminals, stdout/stderr and invalid descriptors are refused. Transport and
 save-option credential buffers, and every copy the security handler makes while
-preparing and hashing a password, are zeroized after use. Neither environment variables nor returned or
+preparing and hashing a password, are zeroized after use; what remains is the
+words a hash's compression step holds on the stack while it runs. Neither environment variables nor returned or
 ledgered objects carry the credential. Certificate-signing transport is separate
 and unchanged by this contract.
 

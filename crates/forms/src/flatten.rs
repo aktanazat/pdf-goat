@@ -147,8 +147,10 @@ fn generate(doc: &mut Document, acro: &Dict) -> Result<(), GoatError> {
                     let old = doc.resolve(&old).map_err(error)?;
                     let mut dictionary =
                         old.as_stream().map(|s| s.dict.clone()).unwrap_or_default();
-                    let bbox = dictionary
-                        .get_array(b"BBox")
+                    let bbox = doc
+                        .resolve_numbers(&dictionary, b"BBox")
+                        .map_err(error)?
+                        .as_deref()
                         .and_then(Rect::from_array)
                         .unwrap_or(Rect::new(0.0, 0.0, rect.width(), rect.height()));
                     let mut resources = child_dict(doc, &dictionary, b"Resources")?;

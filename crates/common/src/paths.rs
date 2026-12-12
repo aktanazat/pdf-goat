@@ -289,6 +289,27 @@ pub fn ensure_parent(path: &str) -> Result<PathBuf, GoatError> {
 /// created, and the last component kept as given. A symlink there, dangling or not, is then
 /// refused by the publish instead of followed to wherever it points.
 pub fn new_output(path: &str) -> Result<PathBuf, GoatError> {
+    let (parent, name) = output_parts(path)?;
+    mkdir_parents(&parent)?;
+    Ok(parent.join(name))
+}
+
+/// What [`new_output`] and [`write_new`] would do with `path`, creating nothing: the path, or
+/// the error the publish gives when something already has its name.
+pub fn check_new_output(path: &str) -> Result<PathBuf, GoatError> {
+    let (parent, name) = output_parts(path)?;
+    let target = parent.join(name);
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err(GoatError::os(
+            &io::Error::from_raw_os_error(libc::EEXIST),
+            &target,
+        ));
+    }
+    Ok(target)
+}
+
+/// `path`'s parent directory, resolved, and its last component as given.
+fn output_parts(path: &str) -> Result<(PathBuf, OsString), GoatError> {
     let expanded = expanduser(path);
     let Some(name) = expanded.file_name() else {
         return Err(GoatError::message(format!(
@@ -299,9 +320,7 @@ pub fn new_output(path: &str) -> Result<PathBuf, GoatError> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let parent = resolve_lenient(parent)?;
-    mkdir_parents(&parent)?;
-    Ok(parent.join(name))
+    Ok((resolve_lenient(parent)?, name.to_owned()))
 }
 
 /// `out_dir(a, src, suffix)`: the requested directory, or `{stem}_{suffix}` in the working
@@ -344,45 +363,135 @@ pub fn mkdir_parents(path: &Path) -> Result<(), GoatError> {
     }
 }
 
-/// Publish a complete candidate as a new file at `path`, readable only by its owner, without
-/// replacing anything already there: a source, a hard link, a symlink (dangling or not), or an
-/// older output. The caller has already validated the bytes. They reach disk in a private
-/// temporary file beside `path` first, and the final name appears only through a rename that
-/// refuses an existing one, so a write that is cut short leaves nothing at `path` and the same
-/// command can run again.
-pub fn write_new(path: &Path, bytes: &[u8]) -> Result<(), GoatError> {
-    let (temporary, mut file) = temporary_beside(path)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let Err(error) = written.and_then(|()| rename_new(&temporary, path)) else {
-        return Ok(());
-    };
-    if let Err(cleanup) = fs::remove_file(&temporary) {
-        return Err(GoatError::message(format!(
-            "candidate write failed ({error}); temporary file cleanup failed at {} ({cleanup})",
-            temporary.display()
-        )));
-    }
-    Err(GoatError::os(&error, path))
+/// How [`write_new`] put a file in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Published {
+    /// Renamed or linked into place complete: a write cut short leaves nothing at the
+    /// destination.
+    Whole,
+    /// Written at its final name, on a volume that can neither rename without replacing nor
+    /// link (exFAT, FAT): a write cut short there can leave a partial file.
+    InPlace,
 }
 
-/// A new private file `.{name}.{pid}-{nanoseconds}-{n}.part` in `path`'s directory.
-fn temporary_beside(path: &Path) -> Result<(PathBuf, fs::File), GoatError> {
-    let Some(name) = path.file_name() else {
-        return Err(GoatError::message(format!(
-            "output path names no file: {}",
-            path.display()
-        )));
+impl Published {
+    /// The warning a receipt carries when the output was written in place.
+    pub fn warning(self) -> Option<&'static str> {
+        match self {
+            Published::Whole => None,
+            Published::InPlace => Some(
+                "This volume cannot put a finished file in place under a new name, so the output was written at its name directly: a write cut short there would leave a partial file.",
+            ),
+        }
+    }
+}
+
+/// Publish a complete candidate as a new file at `path`, readable only by its owner, without
+/// replacing anything already there: a source, a hard link, a symlink (dangling or not), or an
+/// older output. The caller has already validated the bytes.
+///
+/// They reach disk in a private temporary file beside `path` first, and the final name appears
+/// only through a rename that refuses an existing one, or a hard link where the volume has no
+/// such rename. A volume with neither gets the file written at its name with `O_EXCL`, which
+/// still refuses an existing name; [`Published::InPlace`] says so. The temporary file goes on
+/// every error, and when a signal ends the process; ones that earlier runs that were killed
+/// outright left in the directory are removed first.
+pub fn write_new(path: &Path, bytes: &[u8]) -> Result<Published, GoatError> {
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    sweep_stale_temporaries(directory);
+    let (temporary, mut file) = temporary_in(directory, path)?;
+    let mut guard = cleanup::Guard::arm(&temporary);
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let published = match written.and_then(|()| publish(&temporary, path)) {
+        Ok(Some(published)) => return Ok(published),
+        Ok(None) => {
+            remove_temporary(&temporary, None)?;
+            guard.point_at(path);
+            match write_in_place(path, bytes) {
+                Ok(()) => return Ok(Published::InPlace),
+                Err(error) => return Err(GoatError::os(&error, path)),
+            }
+        }
+        Err(error) => error,
     };
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
+    remove_temporary(&temporary, Some(&published))?;
+    Err(GoatError::os(&published, path))
+}
+
+fn remove_temporary(temporary: &Path, error: Option<&io::Error>) -> Result<(), GoatError> {
+    match fs::remove_file(temporary) {
+        Ok(()) => Ok(()),
+        Err(cleanup) => Err(GoatError::message(match error {
+            Some(error) => format!(
+                "candidate write failed ({error}); temporary file cleanup failed at {} ({cleanup})",
+                temporary.display()
+            ),
+            None => format!(
+                "temporary file cleanup failed at {} ({cleanup})",
+                temporary.display()
+            ),
+        })),
+    }
+}
+
+/// Gives `temporary` the name `path` without replacing anything: `Some` once it is there,
+/// `None` when the volume can neither rename without replacing nor link.
+fn publish(temporary: &Path, path: &Path) -> io::Result<Option<Published>> {
+    match rename_new(temporary, path) {
+        Ok(()) => return Ok(Some(Published::Whole)),
+        Err(error) if !unsupported(&error) => return Err(error),
+        Err(_) => {}
+    }
+    match fs::hard_link(temporary, path) {
+        // The output is in place; a temporary name left by a failed unlink is swept later.
+        Ok(()) => {
+            let _ = fs::remove_file(temporary);
+            Ok(Some(Published::Whole))
+        }
+        Err(error) if unsupported(&error) || error.raw_os_error() == Some(libc::EPERM) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// An error a volume gives for an operation it does not implement.
+fn unsupported(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS)
+    )
+}
+
+/// Writes `bytes` to a new file at `path`; `O_EXCL` refuses an existing name, a symlink
+/// included. A failed write removes the file it created.
+fn write_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        if let Err(cleanup) = fs::remove_file(path) {
+            return Err(io::Error::other(format!(
+                "{error}; incomplete output cleanup failed at {} ({cleanup})",
+                path.display()
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// A new private file `.pdf-goat.{pid}.{n}.part` in `directory`: short, so any name the
+/// volume allows for the output can be published.
+fn temporary_in(directory: &Path, path: &Path) -> Result<(PathBuf, fs::File), GoatError> {
     let mut attempt = 0_u64;
     loop {
-        let mut temporary = OsString::from(".");
-        temporary.push(name);
-        temporary.push(format!(".{}-{stamp}-{attempt}.part", std::process::id()));
-        let temporary = path.with_file_name(temporary);
+        let temporary = directory.join(format!(".pdf-goat.{}.{attempt}.part", std::process::id()));
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -392,6 +501,154 @@ fn temporary_beside(path: &Path) -> Result<(PathBuf, fs::File), GoatError> {
             Ok(file) => return Ok((temporary, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
             Err(error) => return Err(GoatError::os(&error, path)),
+        }
+    }
+}
+
+/// The process that made a temporary file of ours: `.pdf-goat.{pid}.{n}.part`, or the
+/// `.{name}.{pid}-{nanoseconds}-{n}.part` earlier versions wrote.
+fn temporary_owner(name: &[u8]) -> Option<libc::pid_t> {
+    let stem = name.strip_prefix(b".")?.strip_suffix(b".part")?;
+    let digits = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    let pid = if let Some(rest) = stem.strip_prefix(b"pdf-goat.") {
+        let (pid, attempt) = rest.split_at(rest.iter().position(|&b| b == b'.')?);
+        (digits(pid) && digits(&attempt[1..])).then_some(pid)?
+    } else {
+        let tail = &stem[stem.iter().rposition(|&b| b == b'.')? + 1..];
+        let mut parts = tail.split(|&b| b == b'-');
+        let (pid, nanos, attempt) = (parts.next()?, parts.next()?, parts.next()?);
+        (parts.next().is_none() && digits(pid) && digits(nanos) && digits(attempt))
+            .then_some(pid)?
+    };
+    std::str::from_utf8(pid).ok()?.parse().ok()
+}
+
+/// Removes the temporary files of ours in `directory` whose process is gone: what a run
+/// killed outright (`SIGKILL`, power loss) left, possibly plaintext. Only regular files this
+/// user owns are touched; a file that cannot be removed is left for the next run.
+fn sweep_stale_temporaries(directory: &Path) {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    // SAFETY: geteuid has no preconditions.
+    let user = unsafe { libc::geteuid() };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = temporary_owner(name.as_bytes()) else {
+            continue;
+        };
+        if pid == std::process::id() as libc::pid_t || process_alive(pid) {
+            continue;
+        }
+        let path = entry.path();
+        if fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.file_type().is_file() && meta.uid() == user)
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn process_alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only checks that the process exists and may be signalled.
+    let signalled = unsafe { libc::kill(pid, 0) };
+    signalled == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// While a temporary file exists, the signals that end a process remove it first.
+mod cleanup {
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+    const SIGNALS: [libc::c_int; 6] = [
+        libc::SIGHUP,
+        libc::SIGINT,
+        libc::SIGQUIT,
+        libc::SIGTERM,
+        libc::SIGXCPU,
+        libc::SIGXFSZ,
+    ];
+    /// The longest path the system calls accept, terminator included.
+    const CAPACITY: usize = libc::PATH_MAX as usize;
+    static PATH: [AtomicU8; CAPACITY] = [const { AtomicU8::new(0) }; CAPACITY];
+    static ARMED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn remove_and_end(signal: libc::c_int) {
+        if ARMED.swap(false, Ordering::SeqCst) {
+            let mut path = [0u8; CAPACITY];
+            for (byte, slot) in path.iter_mut().zip(&PATH) {
+                *byte = slot.load(Ordering::Relaxed);
+            }
+            // SAFETY: `path` is NUL-terminated (`point_at` writes the terminator), and unlink
+            // is async-signal-safe.
+            unsafe { libc::unlink(path.as_ptr().cast()) };
+        }
+        // SAFETY: restoring the default action and raising again are async-signal-safe; the
+        // process then ends the way the signal would have ended it.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+        }
+    }
+
+    /// The handlers it replaced, restored when it drops. One write at a time: a second
+    /// guard would point the handlers at its own file.
+    pub(super) struct Guard {
+        previous: Vec<(libc::c_int, libc::sigaction)>,
+    }
+
+    impl Guard {
+        pub(super) fn arm(path: &Path) -> Guard {
+            let mut guard = Guard {
+                previous: Vec::new(),
+            };
+            guard.point_at(path);
+            for signal in SIGNALS {
+                // SAFETY: zeroed is a valid sigaction; sigaction reads `action` and writes `old`.
+                unsafe {
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction = remove_and_end as extern "C" fn(libc::c_int) as usize;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(signal, &action, &mut old) != 0 {
+                        continue;
+                    }
+                    // A signal the process ignores (nohup) stays ignored.
+                    if old.sa_sigaction == libc::SIG_IGN {
+                        libc::sigaction(signal, &old, std::ptr::null_mut());
+                        continue;
+                    }
+                    guard.previous.push((signal, old));
+                }
+            }
+            guard
+        }
+
+        /// Makes `path` the file a signal removes.
+        pub(super) fn point_at(&mut self, path: &Path) {
+            ARMED.store(false, Ordering::SeqCst);
+            let bytes = path.as_os_str().as_bytes();
+            // Longer paths, or ones with a NUL, cannot reach unlink at all.
+            if bytes.len() >= CAPACITY || bytes.contains(&0) {
+                return;
+            }
+            for (slot, byte) in PATH.iter().zip(bytes.iter().chain([&0])) {
+                slot.store(*byte, Ordering::Relaxed);
+            }
+            ARMED.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ARMED.store(false, Ordering::SeqCst);
+            for (signal, old) in &self.previous {
+                // SAFETY: `old` is the action sigaction returned for this signal.
+                unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
+            }
         }
     }
 }
