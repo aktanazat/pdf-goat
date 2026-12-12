@@ -126,24 +126,44 @@ nested form rewriter; it is not a black-overlay substitute. The glyphs removed
 between two kept ones leave one displacement or move, written in the units in
 force where the kept text resumes, across font, size and scaling changes and with
 the kerns between them folded in, never their own widths. A Type 3 glyph goes when
-its procedure paints inside a region. Paths are cut at a region's edges: fills and
-clips lose the region's area, a stroke loses its centreline wherever the stroke's
-width, caps and joins reach into the region, and a dashed stroke keeps its dashes
-where they were. Alternate and replacement text (`/Alt`, `/ActualText`, `/E`) of
-marked content and structure elements that lose content goes with it; optional
-content keeps its layer, a property list stripped of that text being stored under
-a new name. The page's `/Thumb` is dropped.
-Fonts lose what they record about glyphs only the removed text used: ToUnicode
-entries, `/W`, `/W2` and `/Widths` values, `/Differences` names, `/CIDSet` bits,
-`/CharSet` names, Type 3 procedures, and the glyphs of a subset font program,
-emptied with every glyph id kept, or in a Type 1 program dropped by name with its
-subroutines left in place. A record several fonts share keeps what any of them
-still shows. Use is read the way the document shows it, so a glyph that only a
-hidden annotation or another appearance state draws counts as unused. A table
-that also covers glyphs the document never showed, such as a full font program or
-a `/Widths` array filled for every code, is left whole, so the removed glyphs leave
-no gap to read in it. A font written directly in a resource dictionary, not as an
-object of its own, keeps its records.
+its procedure paints inside a region. Paths are cut at a region's edges: a fill
+loses the region's area (a fill that only surrounds a region keeps its outline
+and takes the region as a hole), a clip loses the outline it draws inside a
+region (a clip that only surrounds one is left as it is), a stroke loses its
+centreline wherever the stroke's width, caps and joins reach into the region,
+measured along each axis of the page, and a dashed stroke keeps its dashes where
+they were. Cutting around many regions costs about one rectangle each. Alternate
+and replacement text (`/Alt`, `/ActualText`, `/E`) of marked content and
+structure elements that lose content goes with it; optional content keeps its
+layer, a property list stripped of that text being stored under a new name. The
+page's `/Thumb` is dropped.
+Fonts lose what they record about glyphs only the removed text used. Use is read
+the way a viewer can show the document, with every appearance state of every
+annotation whatever its flags; only pages that can reach a font that lost glyphs
+are read, and a page among them that cannot be read fails the command, named. A
+font written directly in a resource dictionary is first given an object of its
+own. A font whose glyph numbering is a record of use (a subset, tagged `ABCDEF+`,
+or a program holding only shown glyphs and the glyphs they are built from, or a
+Type 3 font whose procedures are all shown) is renumbered: its program is rebuilt
+around the glyphs still shown and the glyphs they are built from, numbered in an
+order that depends only on what they are, with no outline, name, subroutine,
+metric or bounding box left from the others; its codes become 1, 2, … in the same
+order (a simple font's code 32 stays 32 where word spacing applies to it, and a
+Type 0 font's codes become two-byte Identity CIDs), every show operation that uses
+it is rewritten to them, and its ToUnicode, `/W`, `/W2`, `/Widths`, `/FirstChar`,
+`/LastChar`, `/Differences`, `/CharSet`, `/CIDSet`, `/CIDToGIDMap` and subset tag
+are written anew for exactly those codes. A font shown where its codes cannot be
+rewritten (by an operation that shows another font elsewhere), whose CMap gives
+code 32 one byte, or whose program cannot be rebuilt keeps its numbering, and the
+receipt warns: it loses ToUnicode entries, widths, names, CIDSet bits and the
+glyphs only the removed text used, emptied in place. A font without an embedded
+program keeps the codes its encoding gives, which a viewer needs to find its
+glyphs, losing the same records. A record several fonts share keeps what any of
+them still shows. A table that also covers glyphs the document never showed, such
+as a full font program or a `/Widths` array filled for every code, is left whole,
+so the removed glyphs leave no gap to read in it; so are the fonts of an
+interactive form's default resources. Every glyph the document still shows is
+then checked to keep its outline and place, or nothing is written.
 Annotations are selected where a viewer draws them, from their resolved `/Rect`,
 flags, page rotation and appearance; they are removed with their popups and
 replies. A widget a region touches is deleted, appearance, icon, caption and
@@ -152,7 +172,8 @@ field's widgets elsewhere is cleared there. `--find` instead clears matched text
 and combo box values at every widget with the same full name. A tiling pattern
 that draws text or images, or a function-based or mesh shading, is removed when
 a region covers it and fails the command when it lies partly inside one, and so
-does content painted through a soft mask the rewrite cannot read. The
+does content painted through a soft mask the rewrite cannot read (invisible text,
+`3 Tr`, paints nothing through one). The
 serialized candidate is reopened and read as a viewer shows it, annotations and
 hidden content included: if a glyph, image sample, annotation, fill, stroke or
 path clip, or (for `--region`) widget, other than the appended black boxes still
@@ -182,12 +203,18 @@ destination's name by a rename that refuses an existing one, or by a hard link
 where the volume has no such rename. The destination's own name is never
 resolved, so a dangling symlink there is refused rather than followed, and a
 write cut short leaves nothing at the destination: the same command can run again.
-A volume with neither, such as exFAT, takes the candidate at the destination's
-name directly, created only if nothing is there, and the result warns that a
-write cut short there would leave a partial file. A run stopped by a hangup,
-interrupt, quit, termination, CPU-time or file-size signal removes its temporary file, and
-each publish removes the temporary files that runs which died left in its
-directory.
+A volume with neither, such as exFAT, has the destination's name taken by an
+empty file the write creates (only if nothing is there), then the finished
+candidate renamed over it, so no partial file ever has the destination's name;
+the result warns that a run killed outright between the two steps leaves that
+empty file. A volume that cannot rename at all takes the candidate at that name
+directly, and warns that a write cut short there would leave a partial file.
+Each write records the files it makes in a journal under the state directory
+(`writes/`, held locked while it runs). A run stopped by a hangup, interrupt,
+quit, termination, CPU-time or file-size signal removes them; a later write
+removes those a run killed outright left, if each is still the file it made (the
+same device and inode). Nothing else is ever removed: a file that only looks like
+a temporary file is the user's.
 Page deletion continues to use `delete --pages`; it removes pages from the page
 tree and garbage-collects the rewrite, and refuses removal of every page. Page
 organization is not a promise to remove all copies of sensitive data from
@@ -266,7 +293,7 @@ Every `rect` a result carries is `[x0, y0, x1, y1]` in points on the page's crop
 
 `get images` preserves stored compression where possible: `.jpg` for DCT, `.jp2` for JPX, `.tif` for CCITT, `.tiff` for CMYK rasters, and `.png` otherwise. A stencil mask is written with the PDF's sample values, not its painted appearance. Other supported streams are decoded and re-encoded by the native codecs; an unsupported encoding returns an error.
 
-`split`, `extract`, `compress`, and `convert from-office` write through a sibling `.part` file and rename it over the destination. A failed run leaves neither file. An existing read-only destination is replaced, because the rename needs write access to the directory, not the file.
+`split`, `extract`, `delete`, `reorder`, `render`, `compare visual`, `security sign`, `convert ocr` and `convert from-office` write through a new `.pdf-goat.PID.N.part` file beside the destination, recorded in the same journal, and rename it over the destination. A failed run leaves neither file; one killed outright leaves the temporary file for the next write to remove. An existing read-only destination is replaced, because the rename needs write access to the directory, not the file. `compress` and `optimize reduce` write the destination directly.
 
 `reorder --order` accepts a full permutation or a partial, ordered subset of a document's pages. Named pages come first, in the requested order; every page the caller does not name follows once, in its original relative order. A full permutation keeps its existing result: the output page order is exactly `--order`. `--order` may not name a page outside the range 1 to the document's page count, may not name the same page twice, and must name at least one page: an empty list is an error rather than a copy of the input. The empty list is an error in `reorder` alone. `delete --pages ""` writes a resaved file with every page kept, and `extract --pages ""` writes a page-less file that most readers refuse. A repeated page also means something different in those two verbs, and neither rejects it: `delete --pages 2,2` drops page 2 once, and `extract --pages 1,1` writes page 1 twice. A page list part whose number cannot be read, such as `x` or `2-`, fails with that part quoted.
 

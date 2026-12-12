@@ -20,7 +20,7 @@ pdf-goat --agent redact "$W/redacted-1.pdf" --find 'Acme Corp' -o "$W/redacted.p
 
 - `regions` holds one rectangle per match: at least the `search` count. `removed` counts what came out (`glyphs`, `images`, `paths`, `annotations`, `widgets`); `glyphs: 0` means it missed.
 - A selected region: repeat `--region PAGE:X0,Y0,X1,Y1` with `--if-sha256 SHA` (no `--find`). It deletes the widgets it touches, not just their values; a region that removed nothing is named in `warnings`. `--dry-run` does everything but write: per-region `removed`, and the `annotations` it would delete with their replies and popups.
-- The candidate is reread first: if any glyph, image, path, annotation or widget other than the black box still shows in a selected area, nothing is written. Subset fonts drop the characters only the removed text used. New output paths only (a symlink there is refused, not followed, and `--dry-run` refuses one too); XFA refused. On a volume without exclusive rename (exFAT) the output is written at its name directly, with a warning.
+- The candidate is reread first: if any glyph, image, path, annotation or widget other than the black box still shows in a selected area, nothing is written. A subset font (tagged or not) is rebuilt around the characters left and renumbered, so nothing of the removed ones stays in it; a font that keeps its numbering is named in `warnings`. A page that may still use such a font but cannot be read fails the command, named. New output paths only (a symlink there is refused, not followed, and `--dry-run` refuses one too); XFA refused. On a volume without exclusive rename (exFAT) an empty file holds the output's name until the finished file replaces it, with a warning.
 
 ## 3. Prove it
 
