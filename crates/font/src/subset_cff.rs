@@ -1,17 +1,22 @@
-//! CFF subsets for embedding. Glyph ids stay as they are, so a name-keyed subset's CIDs
+//! CFF subsets. [`subset_cff`] keeps glyph ids as they are, so a name-keyed subset's CIDs
 //! (its glyph ids) and a CID-keyed subset's charset select the same glyphs as the full
-//! font. The charstrings of unused glyphs become a bare `endchar`, subroutines no kept
-//! charstring calls become a bare `return`, and every offset structure is rebuilt around
-//! the smaller INDEXes.
+//! font: the charstrings of unused glyphs become a bare `endchar`. [`renumber_cff`] writes
+//! the kept glyphs alone, numbered anew. Either way subroutines no kept charstring calls
+//! become a bare `return`, and every offset structure is rebuilt around the smaller INDEXes.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::cff::{Index, parse_fd_select};
+use crate::cff::{Cff, Index, parse_fd_select};
 use crate::charstring::subr_bias;
+use crate::data::cff_tables::STANDARD_STRINGS;
 use crate::error::{FontError, Result};
+use crate::font::Font;
 use crate::reader::read_u16;
 
+const OP_FONT_BBOX: u16 = 5;
+const OP_UNIQUE_ID: u16 = 13;
+const OP_XUID: u16 = 14;
 const OP_CHARSET: u16 = 15;
 const OP_ENCODING: u16 = 16;
 const OP_CHARSTRINGS: u16 = 17;
@@ -20,13 +25,15 @@ const OP_SUBRS: u16 = 19;
 const OP_ROS: u16 = 0x0C1E;
 const OP_FDARRAY: u16 = 0x0C24;
 const OP_FDSELECT: u16 = 0x0C25;
+const OP_FONT_NAME: u16 = 0x0C26;
+/// Top DICT operators whose first operand is a string: version, Notice, FullName,
+/// FamilyName, Weight, Copyright, PostScript and BaseFontName.
+const TOP_STRINGS: [u16; 8] = [0, 1, 2, 3, 4, 0x0C00, 0x0C15, 0x0C16];
 
 const ENDCHAR: &[u8] = &[14];
 const RETURN: &[u8] = &[11];
 /// Type 2 subroutine nesting limit.
 const MAX_SUBR_DEPTH: usize = 10;
-/// Most charstring operations read while looking for subroutine calls.
-const MAX_WORK: usize = 4_000_000;
 
 /// A DICT entry: operator, the operands' bytes as stored, and their integer values
 /// (`None` for a real).
@@ -119,18 +126,14 @@ fn operand(entries: &[Entry<'_>], op: u16, index: usize) -> Option<usize> {
 
 /// Serialises `entries`, writing the operands of each operator in `values` as five-byte
 /// integers so the DICT's length does not depend on them, and dropping operators in `drop`.
-fn write_dict(
-    entries: &[Entry<'_>],
-    values: &[(u16, Vec<usize>)],
-    drop: &[u16],
-) -> Result<Vec<u8>> {
+fn write_dict(entries: &[Entry<'_>], values: &[(u16, Vec<i64>)], drop: &[u16]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for entry in entries.iter().filter(|e| !drop.contains(&e.op)) {
         match values.iter().find(|(op, _)| *op == entry.op) {
             Some((_, operands)) => {
                 for &value in operands {
                     let value = i32::try_from(value)
-                        .map_err(|_| FontError::LimitExceeded("CFF subset offset"))?;
+                        .map_err(|_| FontError::LimitExceeded("CFF DICT operand"))?;
                     out.push(29);
                     out.extend_from_slice(&value.to_be_bytes());
                 }
@@ -144,6 +147,11 @@ fn write_dict(
         }
     }
     Ok(out)
+}
+
+/// An offset as a DICT operand.
+fn at(offset: usize) -> Result<i64> {
+    i64::try_from(offset).map_err(|_| FontError::LimitExceeded("CFF offset"))
 }
 
 fn write_index(items: &[&[u8]]) -> Result<Vec<u8>> {
@@ -398,10 +406,27 @@ impl<'a> Private<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Flow {
     Continue,
     End,
 }
+
+/// What a subroutine did: how it ended, the operand stack and stem count it left, and the
+/// codes an accent composition in it named.
+#[derive(Clone)]
+struct Outcome {
+    flow: Flow,
+    stack: Vec<f64>,
+    stems: usize,
+    seac: Vec<u8>,
+}
+
+/// Subroutine outcomes by whether the subroutine is local, the font dict its local
+/// subroutines belong to, its number, and the operand stack and stem count it starts from:
+/// run again from the same state it does the same, so it is followed once. `None`: the calls
+/// it makes cannot be known.
+type Memo = HashMap<(bool, usize, u32, Vec<u64>, usize), Option<Outcome>>;
 
 /// Follows a Type 2 charstring's subroutine calls, recording each subroutine it reaches and
 /// the StandardEncoding codes an `endchar` accent composition names.
@@ -409,12 +434,13 @@ struct Walker<'a, 'u> {
     cff: &'a [u8],
     global: &'a Index,
     local: Option<&'a Index>,
+    fd: usize,
     used_global: &'u mut BTreeSet<u32>,
     used_local: &'u mut BTreeSet<u32>,
+    memo: &'u mut Memo,
     seac: Vec<u8>,
     stack: Vec<f64>,
     stems: usize,
-    work: usize,
 }
 
 impl Walker<'_, '_> {
@@ -426,10 +452,6 @@ impl Walker<'_, '_> {
         }
         let mut pos = 0;
         while pos < code.len() {
-            self.work += 1;
-            if self.work > MAX_WORK {
-                return None;
-            }
             let b0 = code[pos];
             pos += 1;
             match b0 {
@@ -468,16 +490,45 @@ impl Walker<'_, '_> {
                     pos += self.stems.div_ceil(8);
                 }
                 10 | 29 => {
-                    let subrs = if b0 == 10 { self.local? } else { self.global };
+                    let local = b0 == 10;
+                    let subrs = if local { self.local? } else { self.global };
                     let index = self.stack.pop()?;
                     let n = u32::try_from(index as i64 + subr_bias(subrs.count())).ok()?;
                     let body = subrs.get(self.cff, n)?;
-                    if b0 == 10 {
+                    if local {
                         self.used_local.insert(n);
                     } else {
                         self.used_global.insert(n);
                     }
-                    if let Flow::End = self.run(body, depth + 1)? {
+                    let key = (
+                        local,
+                        self.fd,
+                        n,
+                        self.stack.iter().map(|v| v.to_bits()).collect(),
+                        self.stems,
+                    );
+                    let flow = match self.memo.get(&key).cloned() {
+                        Some(outcome) => {
+                            let outcome = outcome?;
+                            self.stack = outcome.stack;
+                            self.stems = outcome.stems;
+                            self.seac.extend(outcome.seac);
+                            outcome.flow
+                        }
+                        None => {
+                            let from = self.seac.len();
+                            let flow = self.run(body, depth + 1);
+                            let outcome = flow.map(|flow| Outcome {
+                                flow,
+                                stack: self.stack.clone(),
+                                stems: self.stems,
+                                seac: self.seac[from..].to_vec(),
+                            });
+                            self.memo.insert(key, outcome);
+                            flow?
+                        }
+                    };
+                    if let Flow::End = flow {
                         return Some(Flow::End);
                     }
                 }
@@ -506,7 +557,219 @@ impl Walker<'_, '_> {
     }
 }
 
-/// Offsets in the subset of each section placed after the Global Subrs INDEX.
+/// The first font of a CFF program, read.
+struct Source<'a> {
+    cff: &'a [u8],
+    names: Index,
+    top_index: Index,
+    strings: Index,
+    global: Index,
+    top: Vec<Entry<'a>>,
+    charstrings: Index,
+    glyphs: usize,
+    cid: bool,
+    font_dicts: Vec<Vec<Entry<'a>>>,
+    privates: Vec<Option<Private<'a>>>,
+    select_at: Option<usize>,
+    select: Vec<u8>,
+}
+
+/// The subroutines kept charstrings call. Unless `known`, a charstring computes its
+/// operands, so the calls it makes cannot be followed and every subroutine stays.
+struct Used {
+    global: BTreeSet<u32>,
+    local: Vec<BTreeSet<u32>>,
+    known: bool,
+}
+
+impl<'a> Source<'a> {
+    fn parse(cff: &'a [u8]) -> Result<Source<'a>> {
+        let header_size = usize::from(*cff.get(2).ok_or(FontError::Truncated("CFF header"))?);
+        let names = Index::parse(cff, header_size)?;
+        let top_index = Index::parse(cff, names.end())?;
+        let strings = Index::parse(cff, top_index.end())?;
+        let global = Index::parse(cff, strings.end())?;
+        let top = parse_dict(
+            top_index
+                .get(cff, 0)
+                .ok_or(FontError::Missing("CFF Top DICT"))?,
+        )?;
+        let charstrings = Index::parse(
+            cff,
+            operand(&top, OP_CHARSTRINGS, 0).ok_or(FontError::Missing("CFF CharStrings"))?,
+        )?;
+        let glyphs = charstrings.count() as usize;
+        let cid = entry(&top, OP_ROS).is_some();
+        let font_dicts = if cid {
+            let fd_array = Index::parse(
+                cff,
+                operand(&top, OP_FDARRAY, 0).ok_or(FontError::Missing("CFF FDArray"))?,
+            )?;
+            (0..fd_array.count())
+                .map(|i| {
+                    parse_dict(
+                        fd_array
+                            .get(cff, i)
+                            .ok_or(FontError::Malformed("CFF FDArray entry"))?,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        let privates = if cid {
+            font_dicts
+                .iter()
+                .map(|fd| Private::of(cff, fd))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            vec![Private::of(cff, &top)?]
+        };
+        let select_at = if cid {
+            Some(operand(&top, OP_FDSELECT, 0).ok_or(FontError::Missing("CFF FDSelect"))?)
+        } else {
+            None
+        };
+        let select = match select_at {
+            Some(at) => parse_fd_select(cff, at, glyphs)?,
+            None => Vec::new(),
+        };
+        Ok(Source {
+            cff,
+            names,
+            top_index,
+            strings,
+            global,
+            top,
+            charstrings,
+            glyphs,
+            cid,
+            font_dicts,
+            privates,
+            select_at,
+            select,
+        })
+    }
+
+    /// The font dict glyph `gid`'s subroutines come from.
+    fn fd(&self, gid: u16) -> usize {
+        self.select
+            .get(usize::from(gid))
+            .map_or(0, |&fd| usize::from(fd))
+    }
+
+    /// Follows the charstrings of `glyphs` for the subroutines they call, adding the glyphs
+    /// their accent compositions name (`seac_glyph` maps a StandardEncoding code to a glyph)
+    /// to the end of `glyphs` as first met.
+    fn walk(&self, glyphs: &mut Vec<u16>, seac_glyph: &dyn Fn(u8) -> Option<u16>) -> Result<Used> {
+        let mut used = Used {
+            global: BTreeSet::new(),
+            local: vec![BTreeSet::new(); self.privates.len()],
+            known: true,
+        };
+        let mut memo = Memo::new();
+        let mut met: HashSet<u16> = glyphs.iter().copied().collect();
+        let mut next = 0;
+        while next < glyphs.len() {
+            let gid = glyphs[next];
+            next += 1;
+            let code = self
+                .charstrings
+                .get(self.cff, u32::from(gid))
+                .ok_or(FontError::Missing("CFF glyph"))?;
+            let fd = self.fd(gid);
+            let private = self
+                .privates
+                .get(fd)
+                .ok_or(FontError::Malformed("CFF FDSelect entry"))?;
+            let mut walker = Walker {
+                cff: self.cff,
+                global: &self.global,
+                local: private.as_ref().and_then(|p| p.subrs.as_ref()),
+                fd,
+                used_global: &mut used.global,
+                used_local: &mut used.local[fd],
+                memo: &mut memo,
+                seac: Vec::new(),
+                stack: Vec::new(),
+                stems: 0,
+            };
+            let known = walker.run(code, 0).is_some();
+            let seac = std::mem::take(&mut walker.seac);
+            used.known &= known;
+            for code in seac {
+                if let Some(g) = seac_glyph(code)
+                    && usize::from(g) < self.glyphs
+                    && met.insert(g)
+                {
+                    glyphs.push(g);
+                }
+            }
+        }
+        Ok(used)
+    }
+
+    /// The subroutines of `index`, those `used` does not name a bare `return`.
+    fn subrs(&self, index: &Index, used: &BTreeSet<u32>, known: bool) -> Vec<&'a [u8]> {
+        (0..index.count())
+            .map(|i| match index.get(self.cff, i) {
+                Some(body) if !known || used.contains(&i) => body,
+                _ => RETURN,
+            })
+            .collect()
+    }
+
+    /// Each Private DICT followed by the local subroutines it addresses relative to its start,
+    /// with the DICT's length.
+    fn private_blocks(&self, used: &Used) -> Result<Vec<Option<Block>>> {
+        let mut blocks = Vec::new();
+        for (private, local) in self.privates.iter().zip(&used.local) {
+            let Some(private) = private else {
+                blocks.push(None);
+                continue;
+            };
+            let block = match &private.subrs {
+                Some(index) => {
+                    let len = write_dict(&private.entries, &[(OP_SUBRS, vec![0])], &[])?.len();
+                    let mut block =
+                        write_dict(&private.entries, &[(OP_SUBRS, vec![at(len)?])], &[])?;
+                    block.extend(write_index(&self.subrs(index, local, used.known))?);
+                    (block, len)
+                }
+                None => {
+                    let block = write_dict(&private.entries, &[], &[OP_SUBRS])?;
+                    let len = block.len();
+                    (block, len)
+                }
+            };
+            blocks.push(Some(block));
+        }
+        Ok(blocks)
+    }
+}
+
+/// What a rebuilt program holds that is not copied from its source as it was.
+struct Assembly<'a> {
+    name: &'a [u8],
+    /// Operand values for Top DICT operators other than the offsets, and operators dropped.
+    top_values: Vec<(u16, Vec<i64>)>,
+    top_drop: Vec<u16>,
+    /// The String INDEX, as written.
+    strings: Cow<'a, [u8]>,
+    global: Vec<u8>,
+    charset: Option<Cow<'a, [u8]>>,
+    encoding: Option<Cow<'a, [u8]>>,
+    fd_select: Option<Cow<'a, [u8]>>,
+    charstrings: Vec<u8>,
+    /// Operand values for each Font DICT besides its Private offset.
+    fd_values: Vec<Vec<(u16, Vec<i64>)>>,
+    blocks: Vec<Option<Block>>,
+}
+
+/// A Private DICT with its local subroutines after it, and the DICT's own length.
+type Block = (Vec<u8>, usize);
+
+/// Offsets in the program of each section placed after the Global Subrs INDEX.
 struct Layout {
     charset: Option<usize>,
     encoding: Option<usize>,
@@ -514,6 +777,122 @@ struct Layout {
     charstrings: usize,
     fd_array: Option<usize>,
     privates: Vec<Option<usize>>,
+}
+
+/// A CFF program of one font: `source`'s Top and Font DICTs with `parts`, and the offsets of
+/// the sections laid out after the Global Subrs INDEX.
+fn write_cff(source: &Source<'_>, parts: &Assembly<'_>) -> Result<Vec<u8>> {
+    let cid = source.cid;
+    let top_values = |layout: &Layout| -> Result<Vec<(u16, Vec<i64>)>> {
+        let mut values = parts.top_values.clone();
+        values.push((OP_CHARSTRINGS, vec![at(layout.charstrings)?]));
+        if let Some(offset) = layout.charset {
+            values.push((OP_CHARSET, vec![at(offset)?]));
+        }
+        if let Some(offset) = layout.encoding {
+            values.push((OP_ENCODING, vec![at(offset)?]));
+        }
+        if let Some(offset) = layout.fd_select {
+            values.push((OP_FDSELECT, vec![at(offset)?]));
+        }
+        if let Some(offset) = layout.fd_array {
+            values.push((OP_FDARRAY, vec![at(offset)?]));
+        }
+        if !cid
+            && let (Some(Some(offset)), Some(Some((_, len)))) =
+                (layout.privates.first(), parts.blocks.first())
+        {
+            values.push((OP_PRIVATE, vec![at(*len)?, at(*offset)?]));
+        }
+        Ok(values)
+    };
+    let font_dict_bytes = |layout: &Layout| -> Result<Vec<Vec<u8>>> {
+        source
+            .font_dicts
+            .iter()
+            .zip(&layout.privates)
+            .zip(&parts.blocks)
+            .zip(&parts.fd_values)
+            .map(|(((fd, offset), block), extra)| {
+                let mut values = extra.clone();
+                match (offset, block) {
+                    (Some(offset), Some((_, len))) => {
+                        values.push((OP_PRIVATE, vec![at(*len)?, at(*offset)?]));
+                        write_dict(fd, &values, &[])
+                    }
+                    _ => write_dict(fd, &values, &[OP_PRIVATE]),
+                }
+            })
+            .collect()
+    };
+    let name_index = write_index(&[parts.name])?;
+    // Five-byte operands fix the DICTs' lengths, so a placeholder layout sizes them.
+    let placeholder = Layout {
+        charset: parts.charset.as_ref().map(|_| 0),
+        encoding: parts.encoding.as_ref().map(|_| 0),
+        fd_select: parts.fd_select.as_ref().map(|_| 0),
+        charstrings: 0,
+        fd_array: cid.then_some(0),
+        privates: parts.blocks.iter().map(|b| b.as_ref().map(|_| 0)).collect(),
+    };
+    let top_len = write_index(&[&write_dict(
+        &source.top,
+        &top_values(&placeholder)?,
+        &parts.top_drop,
+    )?])?
+    .len();
+    let fd_array_len = if cid {
+        let dicts = font_dict_bytes(&placeholder)?;
+        write_index(&dicts.iter().map(Vec::as_slice).collect::<Vec<_>>())?.len()
+    } else {
+        0
+    };
+    let mut pos = 4 + name_index.len() + top_len + parts.strings.len() + parts.global.len();
+    let mut place = |len: usize| {
+        let offset = pos;
+        pos += len;
+        offset
+    };
+    let layout = Layout {
+        charset: parts.charset.as_ref().map(|c| place(c.len())),
+        encoding: parts.encoding.as_ref().map(|e| place(e.len())),
+        fd_select: parts.fd_select.as_ref().map(|f| place(f.len())),
+        charstrings: place(parts.charstrings.len()),
+        fd_array: cid.then(|| place(fd_array_len)),
+        privates: parts
+            .blocks
+            .iter()
+            .map(|b| b.as_ref().map(|(block, _)| place(block.len())))
+            .collect(),
+    };
+
+    let mut out = vec![1, 0, 4, 4];
+    out.extend(name_index);
+    out.extend(write_index(&[&write_dict(
+        &source.top,
+        &top_values(&layout)?,
+        &parts.top_drop,
+    )?])?);
+    out.extend_from_slice(&parts.strings);
+    out.extend_from_slice(&parts.global);
+    for section in [&parts.charset, &parts.encoding, &parts.fd_select]
+        .into_iter()
+        .flatten()
+    {
+        out.extend_from_slice(section);
+    }
+    out.extend_from_slice(&parts.charstrings);
+    if cid {
+        let dicts = font_dict_bytes(&layout)?;
+        out.extend(write_index(
+            &dicts.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        )?);
+    }
+    for (block, _) in parts.blocks.iter().flatten() {
+        out.extend_from_slice(block);
+    }
+    debug_assert_eq!(out.len(), pos);
+    Ok(out)
 }
 
 /// A subset of the first font of the CFF data `cff` that keeps the outlines of `keep`, of
@@ -527,122 +906,31 @@ pub(crate) fn subset_cff(
     seac_glyph: &dyn Fn(u8) -> Option<u16>,
     forget: bool,
 ) -> Result<Vec<u8>> {
-    let header_size = usize::from(*cff.get(2).ok_or(FontError::Truncated("CFF header"))?);
-    let names = Index::parse(cff, header_size)?;
-    let top_index = Index::parse(cff, names.end())?;
-    let strings = Index::parse(cff, top_index.end())?;
-    let global = Index::parse(cff, strings.end())?;
-    let top = parse_dict(
-        top_index
-            .get(cff, 0)
-            .ok_or(FontError::Missing("CFF Top DICT"))?,
-    )?;
-    let charstrings = Index::parse(
-        cff,
-        operand(&top, OP_CHARSTRINGS, 0).ok_or(FontError::Missing("CFF CharStrings"))?,
-    )?;
-    let glyphs = charstrings.count() as usize;
-    let cid = entry(&top, OP_ROS).is_some();
-    let font_dicts = if cid {
-        let fd_array = Index::parse(
-            cff,
-            operand(&top, OP_FDARRAY, 0).ok_or(FontError::Missing("CFF FDArray"))?,
-        )?;
-        (0..fd_array.count())
-            .map(|i| {
-                parse_dict(
-                    fd_array
-                        .get(cff, i)
-                        .ok_or(FontError::Malformed("CFF FDArray entry"))?,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
-    let privates = if cid {
-        font_dicts
-            .iter()
-            .map(|fd| Private::of(cff, fd))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        vec![Private::of(cff, &top)?]
-    };
-    let select_at = if cid {
-        Some(operand(&top, OP_FDSELECT, 0).ok_or(FontError::Missing("CFF FDSelect"))?)
-    } else {
-        None
-    };
-    let select = match select_at {
-        Some(at) => parse_fd_select(cff, at, glyphs)?,
-        None => Vec::new(),
-    };
-
-    let mut kept: BTreeSet<u16> = keep
-        .iter()
-        .copied()
-        .filter(|&g| usize::from(g) < glyphs)
+    let source = Source::parse(cff)?;
+    let glyphs = source.glyphs;
+    let mut walked: Vec<u16> = std::iter::once(0)
+        .chain(
+            keep.iter()
+                .copied()
+                .filter(|&g| g != 0 && usize::from(g) < glyphs),
+        )
         .collect();
-    kept.insert(0);
-    let mut used_global = BTreeSet::new();
-    let mut used_local = vec![BTreeSet::new(); privates.len()];
-    let mut known = true;
-    let mut queue: Vec<u16> = kept.iter().copied().collect();
-    while let Some(gid) = queue.pop() {
-        let code = charstrings
-            .get(cff, u32::from(gid))
-            .ok_or(FontError::Missing("CFF glyph"))?;
-        let fd = select
-            .get(usize::from(gid))
-            .map_or(0, |&fd| usize::from(fd));
-        let private = privates
-            .get(fd)
-            .ok_or(FontError::Malformed("CFF FDSelect entry"))?;
-        let mut walker = Walker {
-            cff,
-            global: &global,
-            local: private.as_ref().and_then(|p| p.subrs.as_ref()),
-            used_global: &mut used_global,
-            used_local: &mut used_local[fd],
-            seac: Vec::new(),
-            stack: Vec::new(),
-            stems: 0,
-            work: 0,
-        };
-        known &= walker.run(code, 0).is_some();
-        for code in walker.seac {
-            if let Some(g) = seac_glyph(code)
-                && usize::from(g) < glyphs
-                && kept.insert(g)
-            {
-                queue.push(g);
-            }
-        }
-    }
+    let used = source.walk(&mut walked, seac_glyph)?;
+    let kept: BTreeSet<u16> = walked.into_iter().collect();
 
-    let subrs = |index: &Index, used: &BTreeSet<u32>| -> Vec<&[u8]> {
-        (0..index.count())
-            .map(|i| match index.get(cff, i) {
-                Some(body) if !known || used.contains(&i) => body,
-                _ => RETURN,
-            })
-            .collect()
-    };
-    let name_index = write_index(&[names.get(cff, 0).ok_or(FontError::Missing("CFF name"))?])?;
-    let string_index = &cff[top_index.end()..strings.end()];
-    let global_index = write_index(&subrs(&global, &used_global))?;
-    let custom = |op: u16, predefined: usize| operand(&top, op, 0).filter(|&at| at > predefined);
+    let custom =
+        |op: u16, predefined: usize| operand(&source.top, op, 0).filter(|&at| at > predefined);
     let charset_at = custom(OP_CHARSET, 2);
     let charset: Option<Cow<'_, [u8]>> = match charset_at {
         Some(at) if forget => Some(Cow::Owned(forget_charset(
             &charset_entries(cff, at, glyphs)?,
             &kept,
-            cid,
+            source.cid,
         ))),
         Some(at) => Some(Cow::Borrowed(&cff[at..at + charset_len(cff, at, glyphs)?])),
         None => None,
     };
-    let encoding: Option<Cow<'_, [u8]>> = match custom(OP_ENCODING, 1).filter(|_| !cid) {
+    let encoding: Option<Cow<'_, [u8]>> = match custom(OP_ENCODING, 1).filter(|_| !source.cid) {
         Some(at) if forget => {
             let names = match charset_at {
                 Some(at) => charset_entries(cff, at, glyphs)?,
@@ -653,127 +941,238 @@ pub(crate) fn subset_cff(
         Some(at) => Some(Cow::Borrowed(&cff[at..at + encoding_len(cff, at)?])),
         None => None,
     };
-    let fd_select = match select_at {
-        Some(at) => Some(&cff[at..at + fd_select_len(cff, at, glyphs)?]),
+    let fd_select = match source.select_at {
+        Some(at) => Some(Cow::Borrowed(
+            &cff[at..at + fd_select_len(cff, at, glyphs)?],
+        )),
         None => None,
     };
-    let glyph_items: Vec<&[u8]> = (0..charstrings.count())
-        .map(|g| match charstrings.get(cff, g) {
+    let glyph_items: Vec<&[u8]> = (0..source.charstrings.count())
+        .map(|g| match source.charstrings.get(cff, g) {
             Some(code) if kept.contains(&(g as u16)) => code,
             _ => ENDCHAR,
         })
         .collect();
-    let charstrings_index = write_index(&glyph_items)?;
-    // Each Private DICT is followed by its local subroutines, which its Subrs operand
-    // addresses relative to the DICT's start.
-    let mut blocks = Vec::new();
-    for (private, used) in privates.iter().zip(&used_local) {
-        let Some(private) = private else {
-            blocks.push(None);
-            continue;
-        };
-        let block = match &private.subrs {
-            Some(index) => {
-                let len = write_dict(&private.entries, &[(OP_SUBRS, vec![0])], &[])?.len();
-                let mut block = write_dict(&private.entries, &[(OP_SUBRS, vec![len])], &[])?;
-                block.extend(write_index(&subrs(index, used))?);
-                (block, len)
-            }
-            None => {
-                let block = write_dict(&private.entries, &[], &[OP_SUBRS])?;
-                let len = block.len();
-                (block, len)
-            }
-        };
-        blocks.push(Some(block));
-    }
+    let parts = Assembly {
+        name: source
+            .names
+            .get(cff, 0)
+            .ok_or(FontError::Missing("CFF name"))?,
+        top_values: Vec::new(),
+        // A CID-keyed font has no encoding; a stray Encoding offset would point into the new
+        // data.
+        top_drop: if source.cid {
+            vec![OP_ENCODING]
+        } else {
+            Vec::new()
+        },
+        strings: Cow::Borrowed(&cff[source.top_index.end()..source.strings.end()]),
+        global: write_index(&source.subrs(&source.global, &used.global, used.known))?,
+        charset,
+        encoding,
+        fd_select,
+        charstrings: write_index(&glyph_items)?,
+        fd_values: vec![Vec::new(); source.font_dicts.len()],
+        blocks: source.private_blocks(&used)?,
+    };
+    write_cff(&source, &parts)
+}
 
-    let top_values = |layout: &Layout| -> Vec<(u16, Vec<usize>)> {
-        let mut values = vec![(OP_CHARSTRINGS, vec![layout.charstrings])];
-        values.extend(layout.charset.map(|at| (OP_CHARSET, vec![at])));
-        values.extend(layout.encoding.map(|at| (OP_ENCODING, vec![at])));
-        values.extend(layout.fd_select.map(|at| (OP_FDSELECT, vec![at])));
-        values.extend(layout.fd_array.map(|at| (OP_FDARRAY, vec![at])));
-        if !cid
-            && let (Some(Some(at)), Some(Some((_, len)))) =
-                (layout.privates.first(), blocks.first())
-        {
-            values.push((OP_PRIVATE, vec![*len, *at]));
+/// The first font of the CFF data `cff` rebuilt with glyph 0 and the glyphs of `order` (old
+/// ids) as glyphs 0, 1, … in that order, then the base and accent glyphs their `endchar`
+/// accent compositions name, and nothing else: no other charstring, glyph name, string,
+/// subroutine or encoding, no unique id that would tie it to the old program, and a font
+/// bounding box over its own glyphs. `cids` gives a CID-keyed font's CID for each glyph of
+/// `order`; `name` is the font's new name. Returns the program and the old id of each glyph.
+pub(crate) fn renumber_cff(
+    cff: &[u8],
+    order: &[u16],
+    cids: Option<&[u16]>,
+    seac_glyph: &dyn Fn(u8) -> Option<u16>,
+    name: &str,
+) -> Result<(Vec<u8>, Vec<u16>)> {
+    let source = Source::parse(cff)?;
+    if order.iter().any(|&g| usize::from(g) >= source.glyphs) {
+        return Err(FontError::Missing("glyph id out of range"));
+    }
+    let cids = match (source.cid, cids) {
+        (true, Some(cids)) if cids.len() == order.len() => Some(cids),
+        (false, None) => None,
+        _ => {
+            return Err(FontError::Malformed(
+                "CIDs for a CID-keyed program only, one per glyph",
+            ));
         }
-        values
     };
-    let font_dict_bytes = |layout: &Layout| -> Result<Vec<Vec<u8>>> {
-        font_dicts
-            .iter()
-            .zip(&layout.privates)
-            .zip(&blocks)
-            .map(|((fd, at), block)| match (at, block) {
-                (Some(at), Some((_, len))) => write_dict(fd, &[(OP_PRIVATE, vec![*len, *at])], &[]),
-                _ => write_dict(fd, &[], &[OP_PRIVATE]),
-            })
-            .collect()
-    };
-    // Five-byte operands fix the DICTs' lengths, so a placeholder layout sizes them.
-    let placeholder = Layout {
-        charset: charset.as_ref().map(|_| 0),
-        encoding: encoding.as_ref().map(|_| 0),
-        fd_select: fd_select.map(|_| 0),
-        charstrings: 0,
-        fd_array: cid.then_some(0),
-        privates: blocks.iter().map(|b| b.as_ref().map(|_| 0)).collect(),
-    };
-    // A CID-keyed font has no encoding; a stray Encoding offset would point into the new data.
-    let top_drop: &[u16] = if cid { &[OP_ENCODING] } else { &[] };
-    let top_len = write_index(&[&write_dict(&top, &top_values(&placeholder), top_drop)?])?.len();
-    let fd_array_len = if cid {
-        let dicts = font_dict_bytes(&placeholder)?;
-        write_index(&dicts.iter().map(Vec::as_slice).collect::<Vec<_>>())?.len()
-    } else {
-        0
-    };
-    let mut pos = 4 + name_index.len() + top_len + string_index.len() + global_index.len();
-    let mut place = |len: usize| {
-        let at = pos;
-        pos += len;
-        at
-    };
-    let layout = Layout {
-        charset: charset.as_ref().map(|c| place(c.len())),
-        encoding: encoding.as_ref().map(|e| place(e.len())),
-        fd_select: fd_select.map(|f| place(f.len())),
-        charstrings: place(charstrings_index.len()),
-        fd_array: cid.then(|| place(fd_array_len)),
-        privates: blocks
-            .iter()
-            .map(|b| b.as_ref().map(|(block, _)| place(block.len())))
-            .collect(),
-    };
+    if cids.is_none() {
+        let distinct: HashSet<u16> = order.iter().copied().collect();
+        if distinct.len() != order.len() || distinct.contains(&0) {
+            return Err(FontError::Malformed("glyph asked for twice"));
+        }
+    }
+    let mut glyphs = vec![0u16];
+    glyphs.extend_from_slice(order);
+    let used = source.walk(&mut glyphs, seac_glyph)?;
+    let parsed = Cff::parse(cff)?;
 
-    let mut out = vec![1, 0, 4, 4];
-    out.extend(name_index);
-    out.extend(write_index(&[&write_dict(
-        &top,
-        &top_values(&layout),
-        top_drop,
-    )?])?);
-    out.extend_from_slice(string_index);
-    out.extend(global_index);
-    for section in [charset.as_deref(), encoding.as_deref(), fd_select]
-        .into_iter()
-        .flatten()
+    // The strings the DICTs name, then the glyph names that are not standard strings.
+    let mut strings: Vec<Vec<u8>> = Vec::new();
+    let sid = |bytes: &[u8], strings: &mut Vec<Vec<u8>>| -> i64 {
+        if let Some(standard) = STANDARD_STRINGS.iter().position(|s| s.as_bytes() == bytes) {
+            return standard as i64;
+        }
+        let index = match strings.iter().position(|s| s == bytes) {
+            Some(index) => index,
+            None => {
+                strings.push(bytes.to_vec());
+                strings.len() - 1
+            }
+        };
+        (STANDARD_STRINGS.len() + index) as i64
+    };
+    let old_string = |old: i64| -> Option<&[u8]> {
+        let old = usize::try_from(old).ok()?;
+        match STANDARD_STRINGS.get(old) {
+            Some(standard) => Some(standard.as_bytes()),
+            None => source
+                .strings
+                .get(cff, u32::try_from(old - STANDARD_STRINGS.len()).ok()?),
+        }
+    };
+    let renamed = |dict: &[Entry<'_>],
+                   ops: &[(u16, usize)],
+                   strings: &mut Vec<Vec<u8>>|
+     -> Result<Vec<(u16, Vec<i64>)>> {
+        let mut values = Vec::new();
+        for &(op, count) in ops {
+            let Some(entry) = entry(dict, op) else {
+                continue;
+            };
+            let mut operands = Vec::with_capacity(entry.ints.len());
+            for (index, value) in entry.ints.iter().enumerate() {
+                let value = value.ok_or(FontError::Malformed("CFF string operand"))?;
+                operands.push(if index < count {
+                    sid(
+                        old_string(value).ok_or(FontError::Missing("CFF string"))?,
+                        strings,
+                    )
+                } else {
+                    value
+                });
+            }
+            values.push((op, operands));
+        }
+        Ok(values)
+    };
+    let top_ops: Vec<(u16, usize)> = TOP_STRINGS
+        .iter()
+        .map(|&op| (op, 1))
+        .chain([(OP_ROS, 2)])
+        .collect();
+    let mut top_values = renamed(&source.top, &top_ops, &mut strings)?;
+    let fd_values = source
+        .font_dicts
+        .iter()
+        .map(|fd| renamed(fd, &[(OP_FONT_NAME, 1)], &mut strings))
+        .collect::<Result<Vec<_>>>()?;
+    let mut charset = vec![0u8];
+    for (index, &old) in glyphs.iter().enumerate().skip(1) {
+        let value = match cids {
+            Some(cids) => i64::from(cids[index - 1]),
+            None => {
+                let glyph_name = parsed
+                    .glyph_name(cff, old)
+                    .ok_or(FontError::Missing("CFF glyph name"))?;
+                sid(glyph_name.as_bytes(), &mut strings)
+            }
+        };
+        let value = u16::try_from(value).map_err(|_| FontError::LimitExceeded("CFF charset"))?;
+        charset.extend_from_slice(&value.to_be_bytes());
+    }
+    let fd_select = if source.cid {
+        let mut select = vec![0u8];
+        for &old in &glyphs {
+            select.push(
+                u8::try_from(source.fd(old)).map_err(|_| FontError::Malformed("CFF FDSelect"))?,
+            );
+        }
+        Some(Cow::Owned(select))
+    } else {
+        None
+    };
+    let items: Vec<&[u8]> = glyphs
+        .iter()
+        .map(|&g| source.charstrings.get(cff, u32::from(g)).unwrap_or(ENDCHAR))
+        .collect();
+    let string_items: Vec<&[u8]> = strings.iter().map(Vec::as_slice).collect();
+    let bbox_present = entry(&source.top, OP_FONT_BBOX).is_some();
+    if bbox_present {
+        top_values.push((OP_FONT_BBOX, vec![0; 4]));
+    }
+    let mut parts = Assembly {
+        name: name.as_bytes(),
+        top_values,
+        top_drop: vec![OP_ENCODING, OP_UNIQUE_ID, OP_XUID],
+        strings: Cow::Owned(write_index(&string_items)?),
+        global: write_index(&source.subrs(&source.global, &used.global, used.known))?,
+        charset: Some(Cow::Owned(charset)),
+        encoding: None,
+        fd_select,
+        charstrings: write_index(&items)?,
+        fd_values,
+        blocks: source.private_blocks(&used)?,
+    };
+    let program = write_cff(&source, &parts)?;
+    if !bbox_present {
+        return Ok((program, glyphs));
+    }
+    // The bounding box over the glyphs the program now has; the operands' width is fixed, so
+    // the program's layout does not change.
+    let font = Font::parse(program)?;
+    let mut bbox: Option<[f32; 4]> = None;
+    for gid in 0..font.num_glyphs() {
+        if let Some(b) = font.glyph_bounds(gid)? {
+            bbox = Some(bbox.map_or([b.x_min, b.y_min, b.x_max, b.y_max], |a| {
+                [
+                    a[0].min(b.x_min),
+                    a[1].min(b.y_min),
+                    a[2].max(b.x_max),
+                    a[3].max(b.y_max),
+                ]
+            }));
+        }
+    }
+    let [x0, y0, x1, y1] = bbox.unwrap_or_default();
+    let values = vec![
+        x0.floor() as i64,
+        y0.floor() as i64,
+        x1.ceil() as i64,
+        y1.ceil() as i64,
+    ];
+    if let Some(slot) = parts
+        .top_values
+        .iter_mut()
+        .find(|(op, _)| *op == OP_FONT_BBOX)
     {
-        out.extend_from_slice(section);
+        slot.1 = values;
     }
-    out.extend(charstrings_index);
-    if cid {
-        let dicts = font_dict_bytes(&layout)?;
-        out.extend(write_index(
-            &dicts.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-        )?);
-    }
-    for (block, _) in blocks.into_iter().flatten() {
-        out.extend(block);
-    }
-    debug_assert_eq!(out.len(), pos);
-    Ok(out)
+    Ok((write_cff(&source, &parts)?, glyphs))
+}
+
+/// `gids` and the glyphs their accent compositions name, with glyph 0.
+pub(crate) fn cff_closure(
+    cff: &[u8],
+    gids: &BTreeSet<u16>,
+    seac_glyph: &dyn Fn(u8) -> Option<u16>,
+) -> Result<BTreeSet<u16>> {
+    let source = Source::parse(cff)?;
+    let mut glyphs: Vec<u16> = std::iter::once(0)
+        .chain(
+            gids.iter()
+                .copied()
+                .filter(|&g| g != 0 && usize::from(g) < source.glyphs),
+        )
+        .collect();
+    source.walk(&mut glyphs, seac_glyph)?;
+    Ok(glyphs.into_iter().collect())
 }

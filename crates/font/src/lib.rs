@@ -39,5 +39,8 @@ pub use glyphnames::{agl_lookup, dingbats_name_to_unicode, glyph_name_to_unicode
 pub use layout::{PositionedGlyph, layout_text, text_advance};
 pub use outline::{Outline, PathOp, Rect};
 pub use std14::{Standard14, Std14Metrics, strip_subset_tag};
-pub use subset::{Forgotten, TrueTypeSubset, forget_glyphs, subset_truetype};
+pub use subset::{
+    Forgotten, Renumbered, Selection, TrueTypeSubset, forget_glyphs, glyph_closure,
+    renumber_glyphs, subset_truetype,
+};
 pub use subst::{FontLocator, FontRequest, MatchQuality, Script, Substitute};

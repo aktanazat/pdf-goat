@@ -1,16 +1,16 @@
 //! TrueType subsetting for embedding as a CIDFontType2 with Identity-H encoding.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::data::mac_glyphs::MAC_GLYPH_NAMES;
 use crate::encoding::BaseEncoding;
 use crate::error::{FontError, Result};
 use crate::font::{Font, FontKind};
-use crate::glyf::composite_refs;
+use crate::glyf::{GlyfTables, composite_refs};
 use crate::reader::{read_i16, read_u16, read_u32};
 use crate::sfnt;
-use crate::subset_cff::subset_cff;
-use crate::subset_type1::{forget_type1_encoding, subset_type1};
+use crate::subset_cff::{cff_closure, renumber_cff, subset_cff};
+use crate::subset_type1::{forget_type1_encoding, renumber_type1, subset_type1, type1_closure};
 
 /// Tables copied unchanged when present.
 const COPIED: [&[u8; 4]; 5] = [b"OS/2", b"cvt ", b"fpgm", b"prep", b"gasp"];
@@ -496,20 +496,26 @@ fn build_name(original: Option<&[u8]>) -> Vec<u8> {
             Some((id, text.encode_utf16().flat_map(u16::to_be_bytes).collect()))
         })
         .collect();
+    write_name(&records)
+}
+
+/// A format 0 name table of Windows Unicode (3,1,0x409) records, each name id with its
+/// UTF-16BE text.
+fn write_name(records: &[(u16, Vec<u8>)]) -> Vec<u8> {
     let count = records.len() as u16;
     let mut out = Vec::new();
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&count.to_be_bytes());
     out.extend_from_slice(&(6 + count * 12).to_be_bytes());
     let mut offset = 0usize;
-    for (id, bytes) in &records {
+    for (id, bytes) in records {
         let len = bytes.len().min(0xFFFF);
         for v in [3u16, 1, 0x409, *id, len as u16, offset as u16] {
             out.extend_from_slice(&v.to_be_bytes());
         }
         offset += len;
     }
-    for (_, bytes) in &records {
+    for (_, bytes) in records {
         out.extend_from_slice(&bytes[..bytes.len().min(0xFFFF)]);
     }
     out
@@ -766,4 +772,573 @@ fn forget_post(post: &[u8], num_glyphs: u16, kept: &BTreeSet<u16>) -> Option<Vec
         out.extend_from_slice(bytes);
     }
     Some(out)
+}
+
+/// A font program rebuilt around some of its glyphs and numbered anew.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renumbered {
+    pub data: Vec<u8>,
+    /// `Length1` to `Length3` of a Type 1 program.
+    pub lengths: Option<[usize; 3]>,
+    /// The old glyph id of each new glyph: glyph 0, the glyphs asked for in their order, then
+    /// the glyphs those are built from.
+    pub glyphs: Vec<u16>,
+}
+
+/// How the glyphs of a renumbered program are selected and what it is called.
+#[derive(Debug, Clone, Copy)]
+pub struct Selection<'a> {
+    /// A simple TrueType font's codes, each with the old glyph id it shows. They become the
+    /// program's only cmaps, (3,0) at 0xF000 plus the code and (1,0), which select glyphs
+    /// the way a symbolic font is read.
+    pub codes: &'a [(u8, u16)],
+    /// A CID-keyed CFF program's CID for each glyph of `order`.
+    pub cids: Option<&'a [u16]>,
+    /// The PostScript name the program takes.
+    pub name: &'a str,
+}
+
+/// The font program `data` rebuilt with glyph 0 and the glyphs of `order` (old ids) as glyphs
+/// 0, 1, 2, … in that order, then the glyphs they are built from (composite components,
+/// accent compositions), and nothing else of the old program: no other glyph's outline,
+/// metrics, name, code or subroutine, and no trace of the old numbering. Measures over all
+/// glyphs (bounding boxes, maxima, averages) are taken over the new ones; tables that describe
+/// glyphs one by one and are not rebuilt (kerning, layout, vertical metrics) go.
+///
+/// The ids in `order` are distinct, except in a CID-keyed CFF program, where each is one CID
+/// of [`Selection::cids`] and a repeated glyph is drawn twice.
+pub fn renumber_glyphs(
+    data: Vec<u8>,
+    order: &[u16],
+    selection: &Selection<'_>,
+) -> Result<Renumbered> {
+    let font = Font::parse(data)?;
+    let seac_glyph = |code: u8| {
+        BaseEncoding::Standard
+            .glyph_name(code)
+            .and_then(|name| font.glyph_by_name(name))
+    };
+    let (data, lengths, glyphs) = match font.kind() {
+        FontKind::TrueType => {
+            let (data, glyphs) = renumber_glyf(&font, order, selection)?;
+            (data, None, glyphs)
+        }
+        FontKind::OpenTypeCff => {
+            let (cff, glyphs) = renumber_cff(
+                font.cff_bytes(),
+                order,
+                selection.cids,
+                &seac_glyph,
+                selection.name,
+            )?;
+            (
+                renumber_sfnt(&font, &glyphs, selection, Some(cff))?,
+                None,
+                glyphs,
+            )
+        }
+        FontKind::Cff => {
+            let (cff, glyphs) = renumber_cff(
+                font.data(),
+                order,
+                selection.cids,
+                &seac_glyph,
+                selection.name,
+            )?;
+            (cff, None, glyphs)
+        }
+        FontKind::Type1 => {
+            let names: Vec<String> = order
+                .iter()
+                .map(|&gid| {
+                    font.glyph_name(gid)
+                        .ok_or(FontError::Missing("glyph id out of range"))
+                })
+                .collect::<Result<_>>()?;
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let (program, kept) = renumber_type1(font.data(), &names, selection.name)?;
+            let glyphs = kept
+                .iter()
+                .map(|name| font.glyph_by_name(name).unwrap_or(0))
+                .collect();
+            (program.data, Some(program.lengths), glyphs)
+        }
+    };
+    Ok(Renumbered {
+        data,
+        lengths,
+        glyphs,
+    })
+}
+
+/// `gids` and every glyph they are built from (composite components, accent compositions),
+/// with glyph 0.
+pub fn glyph_closure(data: Vec<u8>, gids: &BTreeSet<u16>) -> Result<BTreeSet<u16>> {
+    let font = Font::parse(data)?;
+    let num_glyphs = font.num_glyphs();
+    let mut closure: BTreeSet<u16> = gids.iter().copied().filter(|&g| g < num_glyphs).collect();
+    closure.insert(0);
+    let seac_glyph = |code: u8| {
+        BaseEncoding::Standard
+            .glyph_name(code)
+            .and_then(|name| font.glyph_by_name(name))
+    };
+    match font.kind() {
+        FontKind::TrueType => {
+            let glyf = font
+                .truetype_face()
+                .and_then(|face| face.glyf.as_ref())
+                .ok_or(FontError::Missing("glyf table"))?;
+            let mut stack: Vec<u16> = closure.iter().copied().collect();
+            while let Some(gid) = stack.pop() {
+                for component in composite_refs(glyf.glyph_data(font.data(), gid)?)? {
+                    if component.gid < num_glyphs && closure.insert(component.gid) {
+                        stack.push(component.gid);
+                    }
+                }
+            }
+        }
+        FontKind::OpenTypeCff => closure = cff_closure(font.cff_bytes(), &closure, &seac_glyph)?,
+        FontKind::Cff => closure = cff_closure(font.data(), &closure, &seac_glyph)?,
+        FontKind::Type1 => {
+            let names: Vec<String> = closure.iter().filter_map(|&g| font.glyph_name(g)).collect();
+            for name in type1_closure(font.data(), &names)? {
+                closure.extend(font.glyph_by_name(&name));
+            }
+        }
+    }
+    Ok(closure)
+}
+
+/// The renumbered glyphs of a TrueType program: glyph 0, `order`, then the components they are
+/// built from, as first met.
+fn renumber_glyf(
+    font: &Font,
+    order: &[u16],
+    selection: &Selection<'_>,
+) -> Result<(Vec<u8>, Vec<u16>)> {
+    let glyf = font
+        .truetype_face()
+        .and_then(|face| face.glyf.as_ref())
+        .ok_or(FontError::Missing("glyf table"))?;
+    let data = font.data();
+    let mut glyphs = vec![0u16];
+    let mut new_of: HashMap<u16, u16> = HashMap::from([(0, 0)]);
+    let count =
+        |len: usize| u16::try_from(len).map_err(|_| FontError::LimitExceeded("glyph count"));
+    for &gid in order {
+        if gid >= glyf.num_glyphs {
+            return Err(FontError::Missing("glyph id out of range"));
+        }
+        if new_of.contains_key(&gid) {
+            return Err(FontError::Malformed("glyph asked for twice"));
+        }
+        new_of.insert(gid, count(glyphs.len())?);
+        glyphs.push(gid);
+    }
+    let mut next = 0;
+    while next < glyphs.len() {
+        for component in composite_refs(glyf.glyph_data(data, glyphs[next])?)? {
+            if component.gid < glyf.num_glyphs && !new_of.contains_key(&component.gid) {
+                new_of.insert(component.gid, count(glyphs.len())?);
+                glyphs.push(component.gid);
+            }
+        }
+        next += 1;
+    }
+    let cff = None;
+    let program = renumber_sfnt_with(font, &glyphs, selection, cff, Some((glyf, &new_of)))?;
+    Ok((program, glyphs))
+}
+
+/// An OpenType CFF program around its renumbered `cff` table, whose glyphs are `glyphs` (old
+/// ids).
+fn renumber_sfnt(
+    font: &Font,
+    glyphs: &[u16],
+    selection: &Selection<'_>,
+    cff: Option<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    renumber_sfnt_with(font, glyphs, selection, cff, None)
+}
+
+/// What a rebuilt glyph table says about its glyphs: their union bounding box and the
+/// maxima `maxp` records.
+#[derive(Default)]
+struct GlyphStats {
+    bbox: Option<(i16, i16, i16, i16)>,
+    points: u16,
+    contours: u16,
+    composite_points: u16,
+    composite_contours: u16,
+    instructions: u16,
+    elements: u16,
+    depth: u16,
+}
+
+/// Points, contours and nesting depth of glyph `gid` once its components are placed; a
+/// component that leads back to the glyph counts for nothing.
+fn composed(
+    glyf: &GlyfTables,
+    data: &[u8],
+    gid: u16,
+    seen: &mut HashMap<u16, (u32, u32, u16)>,
+    visiting: &mut BTreeSet<u16>,
+) -> Result<(u32, u32, u16)> {
+    if let Some(&known) = seen.get(&gid) {
+        return Ok(known);
+    }
+    if !visiting.insert(gid) {
+        return Ok((0, 0, 0));
+    }
+    let glyph = glyf.glyph_data(data, gid)?;
+    let contours = read_i16(glyph, 0).unwrap_or(0);
+    let result = if glyph.is_empty() {
+        (0, 0, 0)
+    } else if contours >= 0 {
+        let n = usize::from(contours as u16);
+        let points = if n == 0 {
+            0
+        } else {
+            u32::from(read_u16(glyph, 10 + 2 * (n - 1)).unwrap_or(0)) + 1
+        };
+        (points, u32::from(contours as u16), 0)
+    } else {
+        let mut total = (0u32, 0u32, 0u16);
+        for component in composite_refs(glyph)? {
+            if component.gid >= glyf.num_glyphs {
+                continue;
+            }
+            let (points, contours, depth) = composed(glyf, data, component.gid, seen, visiting)?;
+            total.0 = total.0.saturating_add(points);
+            total.1 = total.1.saturating_add(contours);
+            total.2 = total.2.max(depth);
+        }
+        (total.0, total.1, total.2.saturating_add(1))
+    };
+    visiting.remove(&gid);
+    seen.insert(gid, result);
+    Ok(result)
+}
+
+/// The bytes of a glyph's instructions, composite or simple.
+fn instruction_len(glyph: &[u8]) -> Result<u16> {
+    let Some(contours) = read_i16(glyph, 0) else {
+        return Ok(0);
+    };
+    if contours >= 0 {
+        let at = 10 + 2 * usize::from(contours as u16);
+        return Ok(read_u16(glyph, at).unwrap_or(0));
+    }
+    let refs = composite_refs(glyph)?;
+    let Some(last) = refs.last() else {
+        return Ok(0);
+    };
+    if !refs.iter().any(|component| component.flags & 0x0100 != 0) {
+        return Ok(0);
+    }
+    let flags = last.flags;
+    let args = if flags & 0x0001 != 0 { 4 } else { 2 };
+    let transform = if flags & 0x0008 != 0 {
+        2
+    } else if flags & 0x0040 != 0 {
+        4
+    } else if flags & 0x0080 != 0 {
+        8
+    } else {
+        0
+    };
+    Ok(read_u16(glyph, last.gid_offset + 2 + args + transform).unwrap_or(0))
+}
+
+/// The sfnt tables of a renumbered program whose glyphs are `glyphs` (old ids): `glyf` gives a
+/// TrueType program's outlines and the new id of each old glyph; `cff` an OpenType one's.
+fn renumber_sfnt_with(
+    font: &Font,
+    glyphs: &[u16],
+    selection: &Selection<'_>,
+    cff: Option<Vec<u8>>,
+    glyf: Option<(&GlyfTables, &HashMap<u16, u16>)>,
+) -> Result<Vec<u8>> {
+    let face = font
+        .sfnt_face()
+        .ok_or(FontError::Unsupported("not an sfnt font"))?;
+    let data = font.data();
+    let table = |tag: &[u8; 4]| face.sfnt.table(data, tag);
+    let count = u16::try_from(glyphs.len()).map_err(|_| FontError::LimitExceeded("glyph count"))?;
+    let hmtx = face
+        .hmtx
+        .and_then(|(at, len)| data.get(at..at + len))
+        .unwrap_or(&[]);
+    let num_hmetrics = face.metrics.num_hmetrics;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    let mut stats = GlyphStats::default();
+    let mut extents: Vec<Option<(i16, i16)>> = Vec::with_capacity(glyphs.len());
+    let version = match (cff, glyf) {
+        (Some(cff), _) => {
+            let parsed = Font::parse(cff.clone())?;
+            for gid in 0..count {
+                let bounds = parsed.glyph_bounds(gid)?;
+                extents.push(bounds.map(|b| (b.x_min.floor() as i16, b.x_max.ceil() as i16)));
+                if let Some(b) = bounds {
+                    let b = (
+                        b.x_min.floor() as i16,
+                        b.y_min.floor() as i16,
+                        b.x_max.ceil() as i16,
+                        b.y_max.ceil() as i16,
+                    );
+                    stats.bbox = Some(stats.bbox.map_or(b, |a| {
+                        (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+                    }));
+                }
+            }
+            tables.push((*b"CFF ", cff));
+            u32::from_be_bytes(*b"OTTO")
+        }
+        (None, Some((glyf, new_of))) => {
+            let offset =
+                |len: usize| u32::try_from(len).map_err(|_| FontError::LimitExceeded("glyf size"));
+            let mut glyf_out = Vec::new();
+            let mut loca = Vec::with_capacity((glyphs.len() + 1) * 4);
+            let mut seen = HashMap::new();
+            for &old in glyphs {
+                loca.extend_from_slice(&offset(glyf_out.len())?.to_be_bytes());
+                let src = glyf.glyph_data(data, old)?;
+                let start = glyf_out.len();
+                glyf_out.extend_from_slice(src);
+                let refs = composite_refs(src)?;
+                for component in &refs {
+                    let new = new_of.get(&component.gid).copied().unwrap_or(0);
+                    let at = start + component.gid_offset;
+                    glyf_out[at..at + 2].copy_from_slice(&new.to_be_bytes());
+                }
+                glyf_out.resize(glyf_out.len().next_multiple_of(4), 0);
+                let contours = read_i16(src, 0).unwrap_or(0);
+                let header = (
+                    read_i16(src, 2),
+                    read_i16(src, 4),
+                    read_i16(src, 6),
+                    read_i16(src, 8),
+                );
+                let bounds = match header {
+                    (Some(x0), Some(y0), Some(x1), Some(y1)) if contours != 0 => {
+                        Some((x0, y0, x1, y1))
+                    }
+                    _ => None,
+                };
+                extents.push(bounds.map(|b| (b.0, b.2)));
+                if let Some(b) = bounds {
+                    stats.bbox = Some(stats.bbox.map_or(b, |a| {
+                        (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+                    }));
+                }
+                if src.is_empty() {
+                    continue;
+                }
+                let (points, contour_count, depth) =
+                    composed(glyf, data, old, &mut seen, &mut BTreeSet::new())?;
+                let points = u16::try_from(points).unwrap_or(u16::MAX);
+                let contour_count = u16::try_from(contour_count).unwrap_or(u16::MAX);
+                if contours >= 0 {
+                    stats.points = stats.points.max(points);
+                    stats.contours = stats.contours.max(contour_count);
+                } else {
+                    stats.composite_points = stats.composite_points.max(points);
+                    stats.composite_contours = stats.composite_contours.max(contour_count);
+                    stats.elements = stats
+                        .elements
+                        .max(u16::try_from(refs.len()).unwrap_or(u16::MAX));
+                    stats.depth = stats.depth.max(depth);
+                }
+                stats.instructions = stats.instructions.max(instruction_len(src)?);
+            }
+            loca.extend_from_slice(&offset(glyf_out.len())?.to_be_bytes());
+            tables.push((*b"glyf", glyf_out));
+            tables.push((*b"loca", loca));
+            0x0001_0000
+        }
+        (None, None) => return Err(FontError::Unsupported("renumbering needs outlines")),
+    };
+
+    let mut head = table(b"head")
+        .ok_or(FontError::Missing("head table"))?
+        .to_vec();
+    if head.len() < 54 {
+        return Err(FontError::Truncated("head table"));
+    }
+    head[8..12].fill(0);
+    let (x0, y0, x1, y1) = stats.bbox.unwrap_or_default();
+    for (at, value) in [(36, x0), (38, y0), (40, x1), (42, y1)] {
+        head[at..at + 2].copy_from_slice(&value.to_be_bytes());
+    }
+    if glyf.is_some() {
+        head[50..52].copy_from_slice(&1u16.to_be_bytes());
+    }
+    tables.push((*b"head", head));
+
+    let mut hmtx_out = Vec::with_capacity(glyphs.len() * 4);
+    let (mut widest, mut min_lsb, mut min_rsb, mut max_extent) =
+        (0u16, i16::MAX, i32::MAX, i32::MIN);
+    let mut advances_sum = 0u64;
+    let mut inked = 0u64;
+    for (&old, extent) in glyphs.iter().zip(&extents) {
+        let advance = sfnt::hmtx_advance(hmtx, num_hmetrics, old).unwrap_or(0);
+        let lsb = sfnt::hmtx_lsb(hmtx, num_hmetrics, old).unwrap_or(0);
+        hmtx_out.extend_from_slice(&advance.to_be_bytes());
+        hmtx_out.extend_from_slice(&lsb.to_be_bytes());
+        widest = widest.max(advance);
+        if advance > 0 {
+            advances_sum += u64::from(advance);
+            inked += 1;
+        }
+        if let Some((x_min, x_max)) = extent {
+            let extent = i32::from(lsb) + i32::from(*x_max) - i32::from(*x_min);
+            min_lsb = min_lsb.min(lsb);
+            min_rsb = min_rsb.min(i32::from(advance) - extent);
+            max_extent = max_extent.max(extent);
+        }
+    }
+    tables.push((*b"hmtx", hmtx_out));
+    let mut hhea = table(b"hhea")
+        .ok_or(FontError::Missing("hhea table"))?
+        .to_vec();
+    if hhea.len() < 36 {
+        return Err(FontError::Truncated("hhea table"));
+    }
+    let clamp =
+        |value: i32| i16::try_from(value).unwrap_or(if value < 0 { i16::MIN } else { i16::MAX });
+    let (min_lsb, min_rsb, max_extent) = if max_extent == i32::MIN {
+        (0, 0, 0)
+    } else {
+        (min_lsb, clamp(min_rsb), clamp(max_extent))
+    };
+    hhea[10..12].copy_from_slice(&widest.to_be_bytes());
+    hhea[12..14].copy_from_slice(&min_lsb.to_be_bytes());
+    hhea[14..16].copy_from_slice(&min_rsb.to_be_bytes());
+    hhea[16..18].copy_from_slice(&max_extent.to_be_bytes());
+    hhea[34..36].copy_from_slice(&count.to_be_bytes());
+    tables.push((*b"hhea", hhea));
+
+    let mut maxp = table(b"maxp")
+        .ok_or(FontError::Missing("maxp table"))?
+        .to_vec();
+    if maxp.len() < 6 {
+        return Err(FontError::Truncated("maxp table"));
+    }
+    maxp[4..6].copy_from_slice(&count.to_be_bytes());
+    if glyf.is_some() && maxp.len() >= 32 {
+        for (at, value) in [
+            (6, stats.points),
+            (8, stats.contours),
+            (10, stats.composite_points),
+            (12, stats.composite_contours),
+            (26, stats.instructions),
+            (28, stats.elements),
+            (30, stats.depth),
+        ] {
+            maxp[at..at + 2].copy_from_slice(&value.to_be_bytes());
+        }
+    }
+    tables.push((*b"maxp", maxp));
+
+    let new_of: HashMap<u16, u16> = glyphs
+        .iter()
+        .enumerate()
+        .map(|(new, &old)| (old, new as u16))
+        .collect();
+    let mut symbol: Vec<(u32, u16)> = selection
+        .codes
+        .iter()
+        .filter_map(|&(code, old)| new_of.get(&old).map(|&new| (0xF000 + u32::from(code), new)))
+        .collect();
+    symbol.sort_unstable();
+    symbol.dedup_by_key(|(code, _)| *code);
+    let mut subtables: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+    if symbol.is_empty() {
+        subtables.extend(format4(&[]).map(|body| (3, 1, body)));
+    } else {
+        let mut mac = vec![0u8; 262];
+        mac[2..4].copy_from_slice(&262u16.to_be_bytes());
+        let fits = symbol.iter().all(|&(_, new)| new <= 0xFF);
+        if fits {
+            for &(code, new) in &symbol {
+                mac[6 + (code - 0xF000) as usize] = new as u8;
+            }
+            subtables.push((1, 0, mac));
+        }
+        subtables.extend(format4(&symbol).map(|body| (3, 0, body)));
+    }
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes());
+    cmap.extend_from_slice(&(subtables.len() as u16).to_be_bytes());
+    let mut offset = 4 + subtables.len() * 8;
+    for (platform, encoding, body) in &subtables {
+        cmap.extend_from_slice(&platform.to_be_bytes());
+        cmap.extend_from_slice(&encoding.to_be_bytes());
+        cmap.extend_from_slice(&(offset as u32).to_be_bytes());
+        offset += body.len();
+    }
+    for (_, _, body) in subtables {
+        cmap.extend_from_slice(&body);
+    }
+    tables.push((*b"cmap", cmap));
+
+    let mut post = vec![0u8; 32];
+    post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+    if let Some(src) = table(b"post").and_then(|p| p.get(4..16)) {
+        post[4..16].copy_from_slice(src);
+    }
+    tables.push((*b"post", post));
+    tables.push((*b"name", renumbered_name(table(b"name"), selection.name)));
+    if let Some(os2) = table(b"OS/2") {
+        let mut os2 = os2.to_vec();
+        if os2.len() >= 68 {
+            let average = advances_sum.checked_div(inked).unwrap_or(0);
+            os2[2..4].copy_from_slice(&(u16::try_from(average).unwrap_or(u16::MAX)).to_be_bytes());
+            // Which Unicode blocks and code pages the old glyphs covered.
+            os2[42..58].fill(0);
+            let (first, last) = match (symbol.first(), symbol.last()) {
+                (Some(&(first, _)), Some(&(last, _))) => (first as u16, last as u16),
+                _ => (0, 0),
+            };
+            os2[64..66].copy_from_slice(&first.to_be_bytes());
+            os2[66..68].copy_from_slice(&last.to_be_bytes());
+        }
+        if os2.len() >= 86 {
+            os2[78..86].fill(0);
+        }
+        tables.push((*b"OS/2", os2));
+    }
+    for tag in [b"cvt ", b"fpgm", b"prep", b"gasp"] {
+        if let Some(body) = table(tag) {
+            tables.push((*tag, body.to_vec()));
+        }
+    }
+    Ok(assemble(tables, version))
+}
+
+/// A name table with the original family, subfamily and full names, subset tag removed, and
+/// `postscript` as the PostScript name; the unique id, which can name the old subset, goes.
+fn renumbered_name(original: Option<&[u8]>, postscript: &str) -> Vec<u8> {
+    let untagged = |text: String| match text.split_once('+') {
+        Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => {
+            rest.to_string()
+        }
+        _ => text,
+    };
+    let mut records: Vec<(u16, Vec<u8>)> = [1u16, 2, 4]
+        .iter()
+        .filter_map(|&id| {
+            let text = untagged(sfnt::name_string(original?, id)?);
+            Some((id, text.encode_utf16().flat_map(u16::to_be_bytes).collect()))
+        })
+        .collect();
+    records.push((
+        6,
+        postscript
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect(),
+    ));
+    write_name(&records)
 }
