@@ -1251,7 +1251,7 @@ impl RevisionDiff<'_> {
 
     /// `is_field_visible`: the field's own widget or any kid has a rectangle with area.
     fn field_visible(&self, field: &Dict) -> bool {
-        if annot_visible(field) {
+        if annot_visible(self.new, field) {
             return true;
         }
         let kids = field
@@ -1263,22 +1263,26 @@ impl RevisionDiff<'_> {
                 .resolve_dict(kid)
                 .ok()
                 .flatten()
-                .is_some_and(|dict| annot_visible(&dict))
+                .is_some_and(|dict| annot_visible(self.new, &dict))
         })
     }
 }
 
-fn annot_visible(dict: &Dict) -> bool {
-    widget_box(dict).is_some()
+/// A rectangle that cannot be read counts as visible: a viewer may still draw it.
+fn annot_visible(doc: &Document, dict: &Dict) -> bool {
+    widget_box(doc, dict).map_or(true, |area| area.is_some())
 }
 
-/// A widget's `/Rect`, normalized, when it has area.
-pub fn widget_box(widget: &Dict) -> Option<Rect> {
-    let Some([x0, y0, x1, y1]) = widget.get_array(b"Rect") else {
-        return None;
-    };
-    let rect = Rect::new(x0.as_f64()?, y0.as_f64()?, x1.as_f64()?, y1.as_f64()?).normalized();
-    (!rect.is_empty()).then_some(rect)
+/// A widget's `/Rect`, normalized, when it has area. An indirect array and
+/// indirect numbers are resolved, as a viewer resolves them to draw the widget.
+pub fn widget_box(doc: &Document, widget: &Dict) -> Result<Option<Rect>, String> {
+    let items = doc
+        .resolve_numbers(widget, b"Rect")
+        .map_err(|error| error.to_string())?;
+    Ok(items
+        .as_deref()
+        .and_then(Rect::from_array)
+        .filter(|rect| !rect.is_empty()))
 }
 
 /// `compare_dicts`: every key outside `ignored` must be present in both with the same raw

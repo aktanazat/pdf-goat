@@ -1741,6 +1741,91 @@ fn after_a_certification_a_new_visible_signature_field_is_not_allowed() {
 }
 
 #[test]
+fn after_a_certification_a_page_sized_widget_is_refused_whether_its_rectangle_is_direct_or_indirect()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = plain_pdf(dir.path());
+    let ca = Ca::new("CN=Goat Test Root");
+    let (p12, _) = identity(dir.path(), &ca, &Key::p256(), Sealing::Modern);
+    let certified = path_in(dir.path(), "certified.pdf");
+    sign(
+        dir.path(),
+        &src,
+        &p12,
+        &["--certify", "2", "-o", &certified],
+    );
+    let data = fs::read(&certified).expect("certified file");
+    for indirect in [false, true] {
+        // An unsigned signature widget over the whole page whose appearance paints over it.
+        let shadowed = incremental_update(&data, |doc| {
+            let page = doc.page(0).expect("page");
+            let rect = Object::Array([0.0, 0.0, 612.0, 792.0].map(Object::Real).to_vec());
+            let rect = if indirect {
+                Object::Reference(doc.add(rect))
+            } else {
+                rect
+            };
+            let mut look = Dict::new();
+            look.insert("Type", Object::name("XObject"));
+            look.insert("Subtype", Object::name("Form"));
+            look.insert("BBox", rect.clone());
+            let look = doc.add(pdf_core::Stream::new(
+                look,
+                b"q 1 1 1 rg 0 0 612 792 re f Q".to_vec(),
+            ));
+            let mut appearance = Dict::new();
+            appearance.insert("N", look);
+            let mut widget = Dict::new();
+            widget.insert("Type", Object::name("Annot"));
+            widget.insert("Subtype", Object::name("Widget"));
+            widget.insert("FT", Object::name("Sig"));
+            widget.insert("T", Object::text("Signature2"));
+            widget.insert("F", 4);
+            widget.insert("Rect", rect);
+            widget.insert("P", page.id);
+            widget.insert("AP", appearance);
+            let widget = doc.add(widget);
+            let mut page_dict = page.dict.clone();
+            let mut annots = page_dict
+                .get(b"Annots")
+                .map(|annots| doc.resolve_array(annots).expect("resolve").expect("annots"))
+                .unwrap_or_default();
+            annots.push(Object::Reference(widget));
+            page_dict.insert("Annots", annots);
+            doc.set(page.id, page_dict);
+            let catalog_ref = doc.catalog_ref().expect("catalog");
+            let mut catalog = doc.catalog().expect("catalog");
+            let form_value = catalog.get(b"AcroForm").expect("AcroForm").clone();
+            let mut form = doc
+                .resolve_dict(&form_value)
+                .expect("resolve")
+                .expect("form");
+            let mut fields = doc
+                .resolve_array(form.get(b"Fields").expect("Fields"))
+                .expect("resolve")
+                .expect("fields");
+            fields.push(Object::Reference(widget));
+            form.insert("Fields", fields);
+            match form_value.as_reference() {
+                Some(id) => doc.set(id, form),
+                None => {
+                    catalog.insert("AcroForm", form);
+                    doc.set(catalog_ref, catalog);
+                }
+            }
+        });
+        let file = path_in(dir.path(), &format!("shadowed-{indirect}.pdf"));
+        fs::write(&file, shadowed).expect("write");
+        let row = &signature_rows(dir.path(), &file)[0];
+        assert_eq!(
+            (&row["changes_allowed"], &row["modified"]),
+            (&json!(false), &json!("OTHER")),
+            "indirect rectangle {indirect}: {row}"
+        );
+    }
+}
+
+#[test]
 fn a_certification_comes_first_and_level_one_takes_no_later_signature() {
     let dir = tempfile::tempdir().expect("tempdir");
     let src = plain_pdf(dir.path());

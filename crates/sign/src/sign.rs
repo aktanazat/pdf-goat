@@ -499,7 +499,7 @@ fn fill_field(
             }
         }
     };
-    let area = widget_box(kid.as_ref().map_or(&field_dict, |(_, widget)| widget));
+    let area = widget_box(doc, kid.as_ref().map_or(&field_dict, |(_, widget)| widget))?;
     match area {
         Some(area) => {
             let face = appearance::form(doc, area.width(), area.height(), &request.face)?;
