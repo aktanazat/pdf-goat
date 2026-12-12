@@ -417,10 +417,11 @@ pub(crate) struct Pen {
     pub dash_phase: f64,
 }
 
-/// How far from its centreline a stroke of `subpaths` paints, in device space: half the
-/// width, times √2 for square caps and the longest miter a join draws, through the CTM's
-/// largest scale; half a unit at least, for hairlines.
-fn reach(subpaths: &[Subpath], ctm: &Matrix, pen: &Pen) -> f64 {
+/// How far from its centreline a stroke of `subpaths` paints, in device space, along x and
+/// along y: half the width, times √2 for square caps and the longest miter a join draws,
+/// through how far the CTM stretches a user-space length along each device axis; half a
+/// unit at least, for hairlines.
+fn reach(subpaths: &[Subpath], ctm: &Matrix, pen: &Pen) -> (f64, f64) {
     let mut factor: f64 = if pen.cap == LineCap::Square {
         std::f64::consts::SQRT_2
     } else {
@@ -463,7 +464,12 @@ fn reach(subpaths: &[Subpath], ctm: &Matrix, pen: &Pen) -> f64 {
             }
         }
     }
-    (pen.width.max(0.0) / 2.0 * factor * largest_scale(ctm)).max(0.5)
+    let half = pen.width.max(0.0) / 2.0 * factor;
+    // A user-space vector of length 1 moves device x by at most |(a, c)|, y by |(b, d)|.
+    (
+        (half * ctm.a.hypot(ctm.c)).max(0.5),
+        (half * ctm.b.hypot(ctm.d)).max(0.5),
+    )
 }
 
 /// A flattening tolerance of a thousandth of the curve's control-polygon size.
@@ -476,15 +482,12 @@ fn flat_tolerance(seg: &Seg) -> f64 {
     (size / 1000.0).max(f64::MIN_POSITIVE)
 }
 
-/// The largest factor by which `ctm` stretches a length.
-fn largest_scale(ctm: &Matrix) -> f64 {
-    let s = ctm.a * ctm.a + ctm.b * ctm.b + ctm.c * ctm.c + ctm.d * ctm.d;
-    let det = ctm.a * ctm.d - ctm.b * ctm.c;
-    ((s + (s * s - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt()
+fn grow(rect: Rect, by: f64) -> Rect {
+    grow_xy(rect, (by, by))
 }
 
-fn grow(rect: Rect, by: f64) -> Rect {
-    Rect::new(rect.x0 - by, rect.y0 - by, rect.x1 + by, rect.y1 + by)
+fn grow_xy(rect: Rect, (x, y): (f64, f64)) -> Rect {
+    Rect::new(rect.x0 - x, rect.y0 - y, rect.x1 + x, rect.y1 + y)
 }
 
 /// Device bounds of the control points.
@@ -506,8 +509,29 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
 }
 
-/// Rectangles that tile `bounds` minus the union of `rects`.
+/// Rectangles that tile `bounds` minus the union of `rects`. No edge of them lies strictly
+/// inside one of `rects`: they are bands between the rectangles' edges along one axis, cut
+/// at the rectangles' edges along the other. The bands run along the axis on which the
+/// rectangles have fewer distinct edges (rows of text share theirs), so the tiles number
+/// about as many as the rectangles.
 pub(crate) fn cells(bounds: Rect, rects: &[Rect]) -> Vec<Rect> {
+    let distinct = |edges: &mut Vec<f64>| {
+        edges.sort_by(f64::total_cmp);
+        edges.dedup();
+        edges.len()
+    };
+    let mut xs: Vec<f64> = rects.iter().flat_map(|rect| [rect.x0, rect.x1]).collect();
+    let mut ys: Vec<f64> = rects.iter().flat_map(|rect| [rect.y0, rect.y1]).collect();
+    if distinct(&mut ys) < distinct(&mut xs) {
+        let turn = |rect: &Rect| Rect::new(rect.y0, rect.x0, rect.y1, rect.x1);
+        let turned: Vec<Rect> = rects.iter().map(turn).collect();
+        return slabs(turn(&bounds), &turned).iter().map(turn).collect();
+    }
+    slabs(bounds, rects)
+}
+
+/// [`cells`] in vertical slabs.
+fn slabs(bounds: Rect, rects: &[Rect]) -> Vec<Rect> {
     let mut xs = vec![bounds.x0, bounds.x1];
     for rect in rects {
         xs.extend(
@@ -587,8 +611,157 @@ fn clip_ring(ring: &[Seg], plane: &Plane) -> Vec<Seg> {
     out
 }
 
-/// The rings that fill exactly what `subpaths` fill outside `rects` (device space).
-fn cut_area(subpaths: &[Subpath], ctm: &Matrix, rects: &[Rect]) -> Vec<Vec<Seg>> {
+/// Regions that overlap one another, cut around as one.
+struct Cluster {
+    members: Vec<Rect>,
+    bounds: Rect,
+}
+
+/// `rects` grouped by overlap.
+fn clusters(rects: &[Rect]) -> Vec<Cluster> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut parent: Vec<usize> = (0..rects.len()).collect();
+    for i in 0..rects.len() {
+        for j in i + 1..rects.len() {
+            if overlaps(rects[i], rects[j]) {
+                let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                parent[a] = b;
+            }
+        }
+    }
+    let mut groups: std::collections::BTreeMap<usize, Vec<Rect>> = Default::default();
+    for (i, rect) in rects.iter().enumerate() {
+        let r = root(&mut parent, i);
+        groups.entry(r).or_default().push(*rect);
+    }
+    groups
+        .into_values()
+        .map(|members| {
+            let bounds = members[1..]
+                .iter()
+                .fold(members[0], |bounds, rect| bounds.union(rect));
+            Cluster { members, bounds }
+        })
+        .collect()
+}
+
+/// Whether the boundary of `ring` passes strictly inside `rect` (device space).
+fn enters(ring: &[Seg], ctm: &Matrix, rect: Rect) -> bool {
+    if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
+        return false;
+    }
+    let region = [planes(rect, ctm)];
+    ring.iter()
+        .any(|seg| !intervals_inside(seg, &region).is_empty())
+}
+
+/// The winding number of `ring` around `point` (device space), and how often a ray from it
+/// crosses the ring; `point` lies at least `clearance` from the ring.
+fn winding(ring: &[Seg], ctm: &Matrix, point: Point, clearance: f64) -> (i64, u64) {
+    let mut points = Vec::new();
+    for seg in ring {
+        flatten(
+            seg,
+            ctm,
+            (clearance / 2.0).max(f64::MIN_POSITIVE),
+            &mut points,
+        );
+    }
+    let (mut winding, mut crossings) = (0_i64, 0_u64);
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if (a.y <= point.y) != (b.y <= point.y) {
+            let x = a.x + (point.y - a.y) * (b.x - a.x) / (b.y - a.y);
+            if x > point.x {
+                crossings += 1;
+                winding += if b.y > a.y { 1 } else { -1 };
+            }
+        }
+    }
+    (winding, crossings)
+}
+
+/// `rect` (device space) as a ring in user space that winds around its inside once, the
+/// other way from a positive `against`.
+fn hole(rect: Rect, ctm: &Matrix, against: i64) -> Option<Vec<Seg>> {
+    let inverse = ctm.invert()?;
+    let corners = if against > 0 {
+        [
+            (rect.x0, rect.y0),
+            (rect.x0, rect.y1),
+            (rect.x1, rect.y1),
+            (rect.x1, rect.y0),
+        ]
+    } else {
+        [
+            (rect.x0, rect.y0),
+            (rect.x1, rect.y0),
+            (rect.x1, rect.y1),
+            (rect.x0, rect.y1),
+        ]
+    };
+    let points: Vec<Point> = corners
+        .iter()
+        .map(|&(x, y)| Point::new(x, y).transform(&inverse))
+        .collect();
+    Some(
+        (0..4)
+            .map(|i| Seg::Line(points[i], points[(i + 1) % 4]))
+            .collect(),
+    )
+}
+
+/// `ring` clipped to device rectangle `rect`.
+fn clip_to(ring: &[Seg], ctm: &Matrix, rect: Rect) -> Vec<Seg> {
+    let mut piece = ring.to_vec();
+    for plane in planes(rect, ctm) {
+        piece = clip_ring(&piece, &plane);
+        if piece.is_empty() {
+            break;
+        }
+    }
+    piece
+}
+
+/// Holes in `ring` (filled by `rule`) over the regions of `groups`, single regions its
+/// boundary does not enter: as many as cancel the ring's winding there, which is the same
+/// all over such a region.
+fn holes(ring: &[Seg], ctm: &Matrix, rule: FillRule, groups: &[&Cluster], out: &mut Vec<Vec<Seg>>) {
+    for group in groups {
+        let region = group.members[0];
+        let centre = Point::new((region.x0 + region.x1) / 2.0, (region.y0 + region.y1) / 2.0);
+        let clearance = region.width().min(region.height()) / 2.0;
+        let (wound, crossings) = winding(ring, ctm, centre, clearance);
+        let count = match rule {
+            FillRule::NonZero => wound.unsigned_abs(),
+            FillRule::EvenOdd => crossings % 2,
+        };
+        for _ in 0..count {
+            out.extend(hole(region, ctm, wound));
+        }
+    }
+}
+
+/// The rings that fill or clip exactly what `subpaths` do outside `rects` (device space),
+/// with no edge strictly inside a region.
+///
+/// A ring no region's boundary enters, near regions that do not overlap, keeps its outline:
+/// with a fill `rule` each region it covers becomes a hole, one rectangle each, and a clip
+/// (`rule` `None`) keeps covering them. Any other ring is cut into [`cells`] around every
+/// region near it.
+fn cut_area(
+    subpaths: &[Subpath],
+    ctm: &Matrix,
+    rects: &[Rect],
+    rule: Option<FillRule>,
+) -> Vec<Vec<Seg>> {
+    let groups = clusters(rects);
     let mut rings = Vec::new();
     for subpath in subpaths {
         let ring = subpath.ring();
@@ -598,18 +771,26 @@ fn cut_area(subpaths: &[Subpath], ctm: &Matrix, rects: &[Rect]) -> Vec<Vec<Seg>>
         let Some(bounds) = device_bounds(std::slice::from_ref(subpath), ctm) else {
             continue;
         };
-        if !rects.iter().any(|rect| overlaps(bounds, *rect)) {
-            rings.push(ring);
+        let near: Vec<&Cluster> = groups
+            .iter()
+            .filter(|group| overlaps(bounds, group.bounds))
+            .collect();
+        let whole = near
+            .iter()
+            .all(|group| group.members.len() == 1 && !enters(&ring, ctm, group.members[0]));
+        if whole {
+            rings.push(ring.clone());
+            if let Some(rule) = rule {
+                holes(&ring, ctm, rule, &near, &mut rings);
+            }
             continue;
         }
-        for cell in cells(grow(bounds, 1.0), rects) {
-            let mut piece = ring.clone();
-            for plane in planes(cell, ctm) {
-                piece = clip_ring(&piece, &plane);
-                if piece.is_empty() {
-                    break;
-                }
-            }
+        let excluded: Vec<Rect> = near
+            .iter()
+            .flat_map(|group| group.members.iter().copied())
+            .collect();
+        for cell in cells(grow(bounds, 1.0), &excluded) {
+            let piece = clip_to(&ring, ctm, cell);
             if !piece.is_empty() {
                 rings.push(piece);
             }
@@ -757,16 +938,20 @@ pub(crate) fn cut(
     }
     let subpaths = subpaths(&path);
     let reach = paint.stroke.then(|| reach(&subpaths, &ctm, pen));
-    // A path that neither paints nor clips (`n`) is cut like a fill: its data goes too.
-    let area_rule = paint
-        .fill
-        .or(clip)
-        .or((!paint.stroke).then_some(FillRule::NonZero));
+    // What a clip, or a path that neither paints nor clips (`n`), holds inside a region is
+    // its boundary there: one that only surrounds regions is left as it is.
+    let rings: Vec<Vec<Seg>> = subpaths.iter().map(Subpath::ring).collect();
+    let boundary_enters = |rect: Rect| rings.iter().any(|ring| enters(ring, &ctm, rect));
+    let outline = clip.is_some() || (paint.fill.is_none() && !paint.stroke);
     let regions: Vec<usize> = (0..rects.len())
         .filter(|&index| {
-            area_rule.is_some_and(|rule| fills_inside(&subpaths, &ctm, rule, rects[index]))
-                || reach
-                    .is_some_and(|reach| strokes_inside(&subpaths, &ctm, grow(rects[index], reach)))
+            paint
+                .fill
+                .is_some_and(|rule| fills_inside(&subpaths, &ctm, rule, rects[index]))
+                || reach.is_some_and(|reach| {
+                    strokes_inside(&subpaths, &ctm, grow_xy(rects[index], reach))
+                })
+                || (outline && boundary_enters(rects[index]))
         })
         .collect();
     if regions.is_empty() {
@@ -777,7 +962,7 @@ pub(crate) fn cut(
     let mut fills = false;
     let mut strokes = false;
     if let Some(rule) = paint.fill {
-        let rings = cut_area(&subpaths, &ctm, &touched);
+        let rings = cut_area(&subpaths, &ctm, rects, Some(rule));
         if !rings.is_empty() {
             write_rings(&rings, &mut out);
             out.push(op(
@@ -790,7 +975,7 @@ pub(crate) fn cut(
     if let Some(reach) = reach {
         let grown: Vec<[Plane; 4]> = touched
             .iter()
-            .map(|rect| planes(grow(*rect, reach), &ctm))
+            .map(|rect| planes(grow_xy(*rect, reach), &ctm))
             .collect();
         let mut solid = Vec::new();
         for subpath in &subpaths {
@@ -828,7 +1013,17 @@ pub(crate) fn cut(
         }
     }
     if let Some(rule) = clip {
-        let rings = cut_area(&subpaths, &ctm, &touched);
+        // A clip only cut where its outline enters a region; the regions it surrounds are
+        // cut around too then, so no new edge runs through them.
+        let rings = if touched.iter().any(|rect| boundary_enters(*rect)) {
+            cut_area(&subpaths, &ctm, rects, None)
+        } else {
+            subpaths
+                .iter()
+                .map(Subpath::ring)
+                .filter(|ring| !ring.is_empty())
+                .collect()
+        };
         if rings.is_empty() {
             // Nothing of the clip is left outside the regions: clip to nothing.
             out.push(op("re", numbers(&[0.0; 4])));
@@ -883,11 +1078,9 @@ fn fills_inside(subpaths: &[Subpath], ctm: &Matrix, rule: FillRule, rect: Rect) 
     if !overlaps(bounds, rect) {
         return false;
     }
-    let region = [planes(rect, ctm)];
     if subpaths
         .iter()
-        .flat_map(Subpath::ring)
-        .any(|seg| !intervals_inside(&seg, &region).is_empty())
+        .any(|subpath| enters(&subpath.ring(), ctm, rect))
     {
         return true;
     }
@@ -941,8 +1134,8 @@ fn strokes_inside(subpaths: &[Subpath], ctm: &Matrix, grown: Rect) -> bool {
     })
 }
 
-/// Whether filling or clipping `path` (mapped to the page by `ctm`) paints inside `rect`
-/// shrunk by `margin`.
+/// Whether filling `path` (mapped to the page by `ctm`) paints inside `rect` shrunk by
+/// `margin`.
 pub(crate) fn fill_meets(
     path: &Path,
     ctm: &Matrix,
@@ -953,9 +1146,18 @@ pub(crate) fn fill_meets(
     fills_inside(&subpaths(path), ctm, rule, grow(rect, -margin))
 }
 
+/// Whether the outline of clip `path` passes inside `rect` shrunk by `margin`: a clip that
+/// only surrounds a region holds nothing of it.
+pub(crate) fn clip_meets(path: &Path, ctm: &Matrix, rect: Rect, margin: f64) -> bool {
+    let inner = grow(rect, -margin);
+    subpaths(path)
+        .iter()
+        .any(|subpath| enters(&subpath.ring(), ctm, inner))
+}
+
 /// Whether stroking `path` with `pen` paints inside `rect` shrunk by `margin`.
 pub(crate) fn stroke_meets(path: &Path, ctm: &Matrix, pen: &Pen, rect: Rect, margin: f64) -> bool {
     let subpaths = subpaths(path);
-    let reach = reach(&subpaths, ctm, pen);
-    strokes_inside(&subpaths, ctm, grow(rect, reach - margin))
+    let (x, y) = reach(&subpaths, ctm, pen);
+    strokes_inside(&subpaths, ctm, grow_xy(rect, (x - margin, y - margin)))
 }

@@ -970,7 +970,21 @@ impl Raw {
             3,
             &format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] {page} >>"),
         );
-        self.set(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        self.finish_pages(path, &[3], catalog)
+    }
+
+    /// Writes a document whose pages are the objects `pages`, already set, with `catalog`
+    /// entries added; returns its path and SHA-256.
+    fn finish_pages(&mut self, path: &Path, pages: &[usize], catalog: &str) -> (String, String) {
+        let kids: Vec<String> = pages.iter().map(|page| format!("{page} 0 R")).collect();
+        self.set(
+            2,
+            &format!(
+                "<< /Type /Pages /Kids [{}] /Count {} >>",
+                kids.join(" "),
+                pages.len()
+            ),
+        );
         self.set(1, &format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>"));
         let mut pdf = b"%PDF-1.7\n".to_vec();
         let mut offsets = Vec::with_capacity(self.0.len());
@@ -2179,10 +2193,13 @@ fn listed_cids(doc: &Document, widths: &[Object]) -> Vec<u32> {
 #[test]
 fn a_redacted_words_letters_leave_the_subset_fonts_that_drew_them() {
     const KEPT: &str = "Patient name";
-    const GONE: &str = "XQZvw";
-    for path in [
-        "/System/Library/Fonts/Helvetica.ttc",
-        "/System/Library/Fonts/Supplemental/STIXGeneral.otf",
+    // Helvetica draws "é" from "e" and an acute accent: the accent goes with it.
+    const GONE: &str = "XQZvw\u{e9}";
+    // A subset without its tag is still a subset.
+    for (path, tagged) in [
+        ("/System/Library/Fonts/Helvetica.ttc", true),
+        ("/System/Library/Fonts/Helvetica.ttc", false),
+        ("/System/Library/Fonts/Supplemental/STIXGeneral.otf", true),
     ] {
         let source = pdf_font::Font::parse(fs::read(path).expect("macOS font")).expect("font");
         let mut letters: Vec<char> = Vec::new();
@@ -2204,6 +2221,39 @@ fn a_redacted_words_letters_leave_the_subset_fonts_that_drew_them() {
         builder.page(612.0, 792.0);
         let mut doc = builder.build();
         let embedded = pdf_font::embed_font(&mut doc, &source, &glyphs).expect("embed");
+        if !tagged {
+            let untag =
+                |name: &[u8]| Object::name(String::from_utf8_lossy(&name[7..]).into_owned());
+            let font_ref = embedded.font;
+            let mut font = doc
+                .resolve_dict(&Object::Reference(font_ref))
+                .expect("font")
+                .expect("dict");
+            let descendant_ref = font.get_array(b"DescendantFonts").expect("descendants")[0]
+                .as_reference()
+                .expect("descendant object");
+            let mut descendant = doc
+                .resolve_dict(&Object::Reference(descendant_ref))
+                .expect("descendant")
+                .expect("dict");
+            let descriptor_ref = descendant.get_ref(b"FontDescriptor").expect("descriptor");
+            let mut descriptor = doc
+                .resolve_dict(&Object::Reference(descriptor_ref))
+                .expect("descriptor")
+                .expect("dict");
+            font.insert("BaseFont", untag(font.get_name(b"BaseFont").expect("name")));
+            descendant.insert(
+                "BaseFont",
+                untag(descendant.get_name(b"BaseFont").expect("name")),
+            );
+            descriptor.insert(
+                "FontName",
+                untag(descriptor.get_name(b"FontName").expect("name")),
+            );
+            doc.set(font_ref, font);
+            doc.set(descendant_ref, descendant);
+            doc.set(descriptor_ref, descriptor);
+        }
         let code = |letter: char| {
             let index = letters.iter().position(|&l| l == letter).expect("letter");
             embedded.codes[index]
@@ -2245,7 +2295,7 @@ fn a_redacted_words_letters_leave_the_subset_fonts_that_drew_them() {
             &["1:66,128,250,162"],
         )
         .expect("redact");
-        assert_eq!(result["removed"]["glyphs"], 5, "{path}");
+        assert_eq!(result["removed"]["glyphs"], GONE.chars().count(), "{path}");
         let candidate = Document::open(output(&result)).expect("candidate");
         let font = page_font(&candidate, b"G1");
         let unicode = pdf_font::ToUnicodeMap::parse(&decoded(
@@ -2276,19 +2326,20 @@ fn a_redacted_words_letters_leave_the_subset_fonts_that_drew_them() {
             Some(map) => pdf_font::CidToGid::Map(map),
             None => pdf_font::CidToGid::Identity,
         };
+        // The font holds the kept letters alone, numbered 1, 2, … in an order of their own.
+        let mut kept: Vec<char> = KEPT.chars().collect();
+        kept.sort_unstable();
+        kept.dedup();
+        assert_eq!(
+            cids,
+            (1..=kept.len() as u32).collect::<Vec<_>>(),
+            "{path}: /W lists other CIDs"
+        );
+        let texts: Vec<Option<String>> = cids.iter().map(|&cid| unicode.lookup(cid)).collect();
         for letter in GONE.chars() {
-            let cid = code(letter);
-            assert_eq!(
-                unicode.lookup(cid),
-                None,
+            assert!(
+                !texts.contains(&Some(letter.to_string())),
                 "{path}: {letter} kept in ToUnicode"
-            );
-            assert!(!cids.contains(&cid), "{path}: {letter} kept in /W");
-            let gid = program.glyph_for_cid(cid, cid_to_gid).expect("glyph id");
-            assert_eq!(
-                program.glyph_bounds(gid).expect("outline"),
-                None,
-                "{path}: {letter} kept its outline"
             );
             assert!(
                 program
@@ -2298,19 +2349,29 @@ fn a_redacted_words_letters_leave_the_subset_fonts_that_drew_them() {
             );
         }
         for letter in KEPT.chars().filter(|letter| *letter != ' ') {
-            let cid = code(letter);
-            assert_eq!(
-                unicode.lookup(cid),
-                Some(letter.to_string()),
-                "{path}: {letter}"
-            );
-            assert!(cids.contains(&cid), "{path}: {letter} lost its width");
+            let cid = cids
+                .iter()
+                .copied()
+                .find(|&cid| unicode.lookup(cid) == Some(letter.to_string()))
+                .unwrap_or_else(|| panic!("{path}: no code shows {letter}"));
             let gid = program.glyph_for_cid(cid, cid_to_gid).expect("glyph id");
             assert!(
                 program.glyph_bounds(gid).expect("outline").is_some(),
                 "{path}: {letter} lost its outline"
             );
         }
+        // Every glyph left is one a kept letter draws or is built from: no accent is left
+        // over from a removed letter.
+        let drawn: std::collections::BTreeSet<u16> = cids
+            .iter()
+            .map(|&cid| program.glyph_for_cid(cid, cid_to_gid).expect("glyph id"))
+            .collect();
+        let closure = pdf_font::glyph_closure(decoded(&candidate, file), &drawn).expect("closure");
+        assert_eq!(
+            closure.len(),
+            usize::from(program.num_glyphs()),
+            "{path}: the program holds glyphs nothing draws"
+        );
         // The kept line draws as it did.
         let render = |doc: &Document| {
             let page = doc.page(0).expect("page");
@@ -2417,6 +2478,482 @@ fn an_encoding_two_fonts_share_keeps_the_names_the_other_font_still_shows() {
     );
     for y in 64..104 {
         for x in 60..130 {
+            assert_eq!(before.pixel(x, y), after.pixel(x, y), "({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn a_stroke_under_a_stretched_matrix_is_cut_at_the_region_edge() {
+    // A 1 pt line stretched tenfold in y is 10 pt tall but still 1 pt wide along x: it is cut
+    // half a point outside the region's sides, not five.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = one_page();
+    let mut data = b"q 1 0 0 10 0 0 cm 0 0 1 RG 1 w 100 45 m 400 45 l S Q ".to_vec();
+    data.extend_from_slice(UNRELATED);
+    let stream = pdf.stream("", &data);
+    let (src, digest) = pdf.finish(
+        &dir.path().join("stretched.pdf"),
+        &format!("/Contents {stream} 0 R /Resources << /Font << /F1 4 0 R >> >>"),
+        "",
+    );
+    let result = redact_regions(dir.path(), &src, &digest, &["1:200,312,300,372"]).expect("redact");
+    assert_eq!(result["removed"]["paths"], 1);
+    let candidate = Document::open(output(&result)).expect("candidate");
+    let xs: Vec<f64> = path_points(&first_content(&candidate))
+        .into_iter()
+        .filter(|&(_, y)| y == 45.0)
+        .map(|(x, _)| x)
+        .collect();
+    let left = xs
+        .iter()
+        .copied()
+        .filter(|&x| x < 250.0)
+        .fold(f64::MIN, f64::max);
+    let right = xs
+        .iter()
+        .copied()
+        .filter(|&x| x > 250.0)
+        .fold(f64::MAX, f64::min);
+    assert!(
+        (199.0..=200.0).contains(&left),
+        "kept up to x {left}: {xs:?}"
+    );
+    assert!(
+        (300.0..=301.0).contains(&right),
+        "kept from x {right}: {xs:?}"
+    );
+}
+
+#[test]
+fn a_page_clip_and_background_around_many_matches_cost_a_rectangle_each() {
+    // LibreOffice pages start with a clip of the whole page; producers often paint a page
+    // background too. Neither is cut into a grid around every match.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = one_page();
+    let words = vec!["zq"; 60].join(" ");
+    let content = format!(
+        "q 0 0 612 792 re W n 1 1 1 rg 0 0 612 792 re f Q BT /F1 6 Tf 40 700 Td ({words}) Tj ET"
+    );
+    let stream = pdf.stream("", content.as_bytes());
+    let (src, _) = pdf.finish(
+        &dir.path().join("dense.pdf"),
+        &format!("/Contents {stream} 0 R /Resources << /Font << /F1 4 0 R >> >>"),
+        "",
+    );
+    let result = run(dir.path(), &["redact", &src, "--find", "zq"]).expect("redact");
+    assert_eq!(result["removed"]["glyphs"], 120);
+    let ops = first_content(&Document::open(output(&result)).expect("candidate"));
+    let clip = ops.windows(3).any(|three| {
+        three[0].operator == b"re"
+            && three[0]
+                .operands
+                .iter()
+                .filter_map(Object::as_f64)
+                .collect::<Vec<_>>()
+                == [0.0, 0.0, 612.0, 792.0]
+            && three[1].operator == b"W"
+            && three[2].operator == b"n"
+    });
+    assert!(clip, "the page clip was rewritten");
+    let path_ops = ops
+        .iter()
+        .filter(|op| matches!(op.operator.as_slice(), b"m" | b"l" | b"c" | b"h" | b"re"))
+        .count();
+    // The background and one hole per match, five operations each, and the clip.
+    assert!(path_ops <= 6 * 60 + 20, "{path_ops} path operations");
+}
+
+#[test]
+fn invisible_text_under_a_soft_mask_is_kept_without_the_mask_being_read() {
+    // An OCR layer is invisible text (`3 Tr`): nothing paints through the soft mask its
+    // graphics state sets, so the mask is never run and the text needs none of it.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = one_page();
+    let group = pdf.stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 612 792] \
+         /Group << /S /Transparency /CS /DeviceGray >>",
+        b"1 g 0 0 612 792 re f",
+    );
+    let mut data = b"q /GS1 gs BT 3 Tr /F1 12 Tf 72 600 Td (invisible ocr layer) Tj ET Q \
+        BT /F1 18 Tf 72 700 Td (Patient: SECRET-NAME) Tj ET "
+        .to_vec();
+    data.extend_from_slice(UNRELATED);
+    let stream = pdf.stream("", &data);
+    let (src, _) = pdf.finish(
+        &dir.path().join("ocr.pdf"),
+        &format!(
+            "/Contents {stream} 0 R /Resources << /Font << /F1 4 0 R >> \
+             /ExtGState << /GS1 << /SMask << /S /Luminosity /G {group} 0 R >> >> >> >>"
+        ),
+        "",
+    );
+    let result = run(dir.path(), &["redact", &src, "--find", "SECRET-NAME"]).expect("redact");
+    assert_eq!(result["removed"]["glyphs"], 11);
+    let kept = words(&Document::open(output(&result)).expect("candidate"));
+    for word in [
+        "invisible",
+        "ocr",
+        "layer",
+        "Patient:",
+        "unrelated-visible-line",
+    ] {
+        assert!(
+            kept.iter().any(|kept| kept == word),
+            "{word} is gone: {kept:?}"
+        );
+    }
+    assert!(!kept.iter().any(|kept| kept.contains("SECRET")), "{kept:?}");
+}
+
+/// The texts a font's ToUnicode map gives its codes.
+fn font_texts(doc: &Document, font: &Dict) -> Vec<String> {
+    let map =
+        pdf_font::ToUnicodeMap::parse(&decoded(doc, font.get(b"ToUnicode").expect("ToUnicode")))
+            .expect("ToUnicode map");
+    map.ranges()
+        .into_iter()
+        .flat_map(|(lo, hi)| lo..=hi)
+        .filter_map(|code| map.lookup(code))
+        .collect()
+}
+
+/// A ToUnicode stream for one-byte codes that stand for the ASCII letters of `letters`.
+fn letters_to_unicode(letters: &str) -> Vec<u8> {
+    let texts: Vec<(u8, String)> = letters
+        .bytes()
+        .map(|b| (b, (b as char).to_string()))
+        .collect();
+    let entries: Vec<(u8, &str)> = texts
+        .iter()
+        .map(|(code, text)| (*code, text.as_str()))
+        .collect();
+    pdf_font::write_simple_to_unicode_cmap(&entries)
+}
+
+#[test]
+fn a_cid_keyed_font_keeps_the_outline_of_every_glyph_it_still_shows() {
+    // XeLaTeX writes Latin Modern as a CID-keyed CFF subset whose CIDs are the full font's
+    // glyph ids, not the subset's: CID 27 draws glyph 12 and glyph 27 draws CID 118. Removing
+    // "Anna Ørsted" must leave every glyph the rest of the page draws as it was.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("xelatex.pdf");
+    fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/xelatex-cid-cff.pdf"
+        ),
+        &src,
+    )
+    .expect("fixture");
+    let result = run(
+        dir.path(),
+        &[
+            "redact",
+            src.to_str().expect("path"),
+            "--find",
+            "Anna Ørsted",
+        ],
+    )
+    .expect("redact");
+    assert_eq!(result["removed"]["glyphs"], 10);
+    let regions: Vec<Vec<f64>> = result["regions"]
+        .as_array()
+        .expect("regions")
+        .iter()
+        .map(|region| {
+            region["rect"]
+                .as_array()
+                .expect("rect")
+                .iter()
+                .map(|value| value.as_f64().expect("number"))
+                .collect()
+        })
+        .collect();
+    let render = |doc: &Document| {
+        let page = doc.page(0).expect("page");
+        pdf_render::render_page(doc, &page, &pdf_render::RenderOptions::default()).expect("render")
+    };
+    let before = render(&Document::open(&src).expect("source"));
+    let after = render(&Document::open(output(&result)).expect("candidate"));
+    let mut changed = Vec::new();
+    for y in 0..before.height() {
+        for x in 0..before.width() {
+            let (px, py) = (f64::from(x), f64::from(y));
+            // A removed glyph's edge can shade the pixels just outside its box.
+            let removed = regions
+                .iter()
+                .any(|r| px + 3.0 > r[0] && px - 2.0 < r[2] && py + 3.0 > r[1] && py - 2.0 < r[3]);
+            if !removed && before.pixel(x, y) != after.pixel(x, y) {
+                changed.push((x, y));
+            }
+        }
+    }
+    assert!(
+        changed.is_empty(),
+        "{} pixels changed outside the name: {:?}",
+        changed.len(),
+        &changed[..changed.len().min(10)]
+    );
+}
+
+#[test]
+fn a_glyph_only_an_appearance_state_not_in_force_shows_keeps_its_records() {
+    // A check box draws "J" only when it is checked: its /On appearance is not the one in force,
+    // but the glyph is still the font's to show.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = Raw::default();
+    for _ in 0..3 {
+        pdf.reserve();
+    }
+    let unicode = pdf.stream("", &letters_to_unicode("XJQkep"));
+    let font = pdf.add(&format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Helvetica \
+         /Encoding /WinAnsiEncoding /ToUnicode {unicode} 0 R >>"
+    ));
+    let off = pdf.stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", b"");
+    let on = pdf.stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 20 20] /Resources << /Font << /F1 {font} 0 R >> >>"
+        ),
+        b"BT /F1 12 Tf 2 4 Td (J) Tj ET",
+    );
+    let annot = pdf.add(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (box) /Rect [300 600 320 620] /AS /Off \
+         /AP << /N << /Off {off} 0 R /On {on} 0 R >> >> >>"
+    ));
+    let stream = pdf.stream("", b"BT /F1 12 Tf 72 700 Td (XJQ) Tj 0 -40 Td (keep) Tj ET");
+    let (src, digest) = pdf.finish(
+        &dir.path().join("states.pdf"),
+        &format!(
+            "/Contents {stream} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Annots [{annot} 0 R]"
+        ),
+        "",
+    );
+    let result = redact_regions(dir.path(), &src, &digest, &["1:66,80,110,100"]).expect("redact");
+    assert_eq!(result["removed"]["glyphs"], 3);
+    let candidate = Document::open(output(&result)).expect("candidate");
+    let texts = font_texts(&candidate, &page_font(&candidate, b"F1"));
+    assert!(texts.iter().any(|text| text == "J"), "{texts:?}");
+    for gone in ["X", "Q"] {
+        assert!(!texts.iter().any(|text| text == gone), "{gone}: {texts:?}");
+    }
+}
+
+#[test]
+fn a_font_written_into_the_resources_loses_the_records_of_removed_letters() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = Raw::default();
+    for _ in 0..3 {
+        pdf.reserve();
+    }
+    let unicode = pdf.stream("", &letters_to_unicode("XQZkep"));
+    let stream = pdf.stream("", b"BT /F1 12 Tf 72 700 Td (XQZ) Tj 0 -40 Td (keep) Tj ET");
+    let (src, digest) = pdf.finish(
+        &dir.path().join("direct.pdf"),
+        &format!(
+            "/Contents {stream} 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 \
+             /BaseFont /ABCDEF+Helvetica /Encoding /WinAnsiEncoding /ToUnicode {unicode} 0 R >> >> >>"
+        ),
+        "",
+    );
+    let result = redact_regions(dir.path(), &src, &digest, &["1:66,80,110,100"]).expect("redact");
+    assert_eq!(result["removed"]["glyphs"], 3);
+    let candidate = Document::open(output(&result)).expect("candidate");
+    let texts = font_texts(&candidate, &page_font(&candidate, b"F1"));
+    for kept in ["k", "e", "p"] {
+        assert!(texts.iter().any(|text| text == kept), "{kept}: {texts:?}");
+    }
+    for gone in ["X", "Q", "Z"] {
+        assert!(!texts.iter().any(|text| text == gone), "{gone}: {texts:?}");
+    }
+}
+
+#[test]
+fn a_page_that_cannot_be_read_fails_a_redaction_only_when_it_can_show_the_pruned_font() {
+    for shares in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut pdf = Raw::default();
+        for _ in 0..3 {
+            pdf.reserve();
+        }
+        let unicode = pdf.stream("", &letters_to_unicode("XQZkep"));
+        let font = pdf.add(&format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Helvetica \
+             /Encoding /WinAnsiEncoding /ToUnicode {unicode} 0 R >>"
+        ));
+        // Forms nested deeper than the interpreter follows: the page cannot be read.
+        let mut inner = pdf.stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 1 1]",
+            b"0 0 1 1 re f",
+        );
+        for _ in 0..70 {
+            inner = pdf.stream(
+                &format!(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << /XObject << /Fm {inner} 0 R >> >>"
+                ),
+                b"/Fm Do",
+            );
+        }
+        let first = pdf.stream("", b"BT /F1 12 Tf 72 700 Td (XQZ) Tj 0 -40 Td (keep) Tj ET");
+        let second = pdf.stream("", b"/Fm Do");
+        pdf.set(
+            3,
+            &format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {first} 0 R \
+                 /Resources << /Font << /F1 {font} 0 R >> >> >>"
+            ),
+        );
+        let fonts = if shares {
+            format!("/Font << /F1 {font} 0 R >>")
+        } else {
+            String::new()
+        };
+        let page = pdf.add(&format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {second} 0 R \
+             /Resources << /XObject << /Fm {inner} 0 R >> {fonts} >> >>"
+        ));
+        let (src, digest) = pdf.finish_pages(&dir.path().join("pages.pdf"), &[3, page], "");
+        let outcome = redact_regions(dir.path(), &src, &digest, &["1:66,80,110,100"]);
+        if shares {
+            let error = outcome.expect_err("page 2 may show what the font would lose");
+            assert!(error.to_string().contains("cannot read page 2"), "{error}");
+        } else {
+            let result = outcome.expect("page 2 cannot show the font");
+            assert_eq!(result["removed"]["glyphs"], 3);
+        }
+    }
+}
+
+#[test]
+fn files_that_only_look_like_temporary_files_are_never_removed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = fixture(dir.path(), "secret-value unrelated");
+    let lookalikes = [
+        ".notes.2024-01-02.part",
+        ".redacted.pdf.12345.0.part",
+        ".pdf-goat.99999999.0.part",
+    ];
+    for name in lookalikes {
+        fs::write(dir.path().join(name), b"the user's own data").expect("lookalike");
+    }
+    let out = dir.path().join("redacted.pdf");
+    run(
+        dir.path(),
+        &[
+            "redact",
+            &src,
+            "--find",
+            "secret-value",
+            "-o",
+            out.to_str().expect("path"),
+        ],
+    )
+    .expect("redact");
+    for name in lookalikes {
+        assert_eq!(
+            fs::read(dir.path().join(name)).expect("still there"),
+            b"the user's own data",
+            "{name}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_simple_subset_font_is_renumbered_around_the_letters_left() {
+    // A simple TrueType subset shows its letters at their WinAnsiEncoding codes, 32 to 233.
+    // Once "XQZvwé" goes, its codes run 1, 2, … over the letters left, and its widths with them.
+    const KEPT: &str = "Patient name";
+    const GONE: &str = "XQZvw\u{e9}";
+    let source =
+        pdf_font::Font::parse(fs::read("/System/Library/Fonts/Helvetica.ttc").expect("font"))
+            .expect("parse");
+    let mut letters: Vec<char> = Vec::new();
+    for letter in KEPT.chars().chain(GONE.chars()) {
+        if !letters.contains(&letter) {
+            letters.push(letter);
+        }
+    }
+    let gids: Vec<u16> = letters
+        .iter()
+        .map(|&letter| source.glyph_for_char(letter).expect("glyph"))
+        .collect();
+    let subset = pdf_font::subset_truetype(&source, &gids).expect("subset");
+    let widths_by_glyph = subset.pdf_widths();
+    let code = |letter: char| pdf_font::cp1252_from_unicode(letter).expect("WinAnsi code");
+    let first = letters.iter().map(|&l| code(l)).min().expect("codes");
+    let last = letters.iter().map(|&l| code(l)).max().expect("codes");
+    let mut widths = vec!["0".to_owned(); usize::from(last - first) + 1];
+    for (&letter, &gid) in letters.iter().zip(&gids) {
+        let new = subset.new_gid(gid).expect("subset glyph");
+        widths[usize::from(code(letter) - first)] =
+            format!("{}", widths_by_glyph[usize::from(new)].round());
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = Raw::default();
+    for _ in 0..3 {
+        pdf.reserve();
+    }
+    let file = pdf.stream(&format!("/Length1 {}", subset.data.len()), &subset.data);
+    let descriptor = pdf.add(&format!(
+        "<< /Type /FontDescriptor /FontName /ABCDEF+Helvetica /Flags 32 \
+         /FontBBox [-951 -481 1445 1122] /ItalicAngle 0 /Ascent 770 /Descent -230 \
+         /CapHeight 717 /StemV 80 /FontFile2 {file} 0 R >>"
+    ));
+    let font = pdf.add(&format!(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Helvetica /FirstChar {first} \
+         /LastChar {last} /Widths [{}] /Encoding /WinAnsiEncoding /FontDescriptor {descriptor} 0 R >>",
+        widths.join(" ")
+    ));
+    let mut content = b"BT /T1 24 Tf 72 700 Td (Patient name) Tj 0 -60 Td (XQZvw".to_vec();
+    content.extend_from_slice(&[0xE9]);
+    content.extend_from_slice(b") Tj ET");
+    let stream = pdf.stream("", &content);
+    let (src, digest) = pdf.finish(
+        &dir.path().join("simple.pdf"),
+        &format!("/Contents {stream} 0 R /Resources << /Font << /T1 {font} 0 R >> >>"),
+        "",
+    );
+    let result = redact_regions(dir.path(), &src, &digest, &["1:66,128,250,162"]).expect("redact");
+    assert_eq!(result["removed"]["glyphs"], 6);
+    let candidate = Document::open(output(&result)).expect("candidate");
+    let font = page_font(&candidate, b"T1");
+    let mut kept: Vec<char> = KEPT.chars().collect();
+    kept.sort_unstable();
+    kept.dedup();
+    let number = |key: &[u8]| candidate.resolve_key(&font, key).expect("entry").as_i64();
+    assert_eq!(number(b"FirstChar"), Some(1));
+    assert_eq!(number(b"LastChar"), Some(kept.len() as i64));
+    let widths = candidate.resolve_key(&font, b"Widths").expect("widths");
+    let widths = widths.as_array().expect("array");
+    assert_eq!(widths.len(), kept.len());
+    assert!(
+        widths
+            .iter()
+            .all(|width| width.as_f64().is_some_and(|width| width > 0.0)),
+        "{widths:?}"
+    );
+    let texts = font_texts(&candidate, &font);
+    let mut sorted = texts.clone();
+    sorted.sort();
+    assert_eq!(
+        texts, sorted,
+        "codes follow what they show, not the producer's order"
+    );
+    for gone in GONE.chars() {
+        assert!(!texts.contains(&gone.to_string()), "{gone}: {texts:?}");
+    }
+    let render = |doc: &Document| {
+        let page = doc.page(0).expect("page");
+        pdf_render::render_page(doc, &page, &pdf_render::RenderOptions::default()).expect("render")
+    };
+    let (before, after) = (
+        render(&Document::open(&src).expect("source")),
+        render(&candidate),
+    );
+    for y in 66..104 {
+        for x in 60..320 {
             assert_eq!(before.pixel(x, y), after.pixel(x, y), "({x}, {y})");
         }
     }

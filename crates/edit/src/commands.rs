@@ -176,6 +176,7 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
     let count: usize = hits.iter().map(Vec::len).sum();
     if count > 0 {
         redact::materialize_resources(&mut doc)?;
+        font_redact::materialize_fonts(&mut doc)?;
     }
     let policy = redact::Policy {
         fill: [0.0; 3],
@@ -195,7 +196,7 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
             fonts.entry(*font).or_default().add(glyphs);
         }
     }
-    font_redact::forget(&mut doc, &fonts)?;
+    let font_warnings = font_redact::forget(&mut doc, &fonts)?;
     let bytes = doc
         .save_to_bytes(&SaveOptions {
             compress_streams: true,
@@ -303,6 +304,7 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
                 .map(|region| format!("Region {region} removed nothing.")),
         );
     }
+    warnings.extend(font_warnings);
     warnings.push("This is region removal, not document sanitization. Unselected content, metadata, bookmarks and attachments need separate review.".to_owned());
     let requested = requested(matches, &src, "redacted", "pdf")?;
     if matches.get_flag("dry_run") {

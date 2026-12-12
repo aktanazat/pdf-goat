@@ -97,7 +97,9 @@ struct GlyphEdit {
     advance: f64,
     code: u32,
     cid: u32,
-    gid: u32,
+    /// The glyph of the font's program it draws: for a CID-keyed CFF program the glyph its
+    /// charset gives the CID, not the CID.
+    program: Option<u16>,
 }
 
 impl GlyphEdit {
@@ -109,6 +111,9 @@ impl GlyphEdit {
 struct Show {
     glyphs: Vec<GlyphEdit>,
     clips: bool,
+    /// Whether the text fills or strokes: invisible (`3 Tr`) and clip-only (`7 Tr`) text
+    /// paints nothing, so neither a soft mask nor a pattern is painted through.
+    paints: bool,
     /// The text-space length of a `TJ` number of 1000: the `Tf` size, times
     /// `Tz` / 100 for horizontal writing.
     unit: f64,
@@ -414,7 +419,7 @@ impl Device for Collector<'_> {
                     },
                     code: glyph.code,
                     cid: glyph.cid,
-                    gid: glyph.gid,
+                    program: run.font.program_glyph(glyph.gid),
                 }
             })
             .collect();
@@ -423,6 +428,7 @@ impl Device for Collector<'_> {
             Show {
                 glyphs,
                 clips: run.clip,
+                paints: run.fill.is_some() || run.stroke.is_some(),
                 unit: if vertical {
                     run.size
                 } else {
@@ -696,7 +702,7 @@ pub(crate) fn apply(
             let glyphs = report.fonts.entry(font).or_default();
             glyphs.codes.insert(glyph.code);
             glyphs.cids.insert(glyph.cid);
-            glyphs.gids.insert(glyph.gid);
+            glyphs.gids.extend(glyph.program.map(u32::from));
         }
     }
     Ok(report)
@@ -1876,7 +1882,7 @@ impl<'a> Filter<'a> {
             self.text_kept |= kept;
             self.text_clip |= show.clips;
         }
-        if kept {
+        if kept && show.is_some_and(|show| show.paints) {
             self.paints()?;
             self.use_patterns(true, true);
         }
@@ -1923,6 +1929,7 @@ impl<'a> Filter<'a> {
         let empty = Show {
             glyphs: Vec::new(),
             clips: false,
+            paints: false,
             unit: self.unit(),
             vertical: false,
             font: None,
@@ -2454,12 +2461,14 @@ impl Device for Checker<'_> {
 
     fn clip_path(&mut self, path: &Path, event: &ClipEvent<'_>) {
         self.clips.push(path, event);
+        // A clip paints nothing: what it keeps of a region is the outline it draws there.
         if event.origin == ClipOrigin::Path
             && self.annotations == 0
             && self.glyphs == 0
-            && self.rects.iter().any(|rect| {
-                path_redact::fill_meets(path, &event.ctm, event.rule, *rect, CUT_MARGIN)
-            })
+            && self
+                .rects
+                .iter()
+                .any(|rect| path_redact::clip_meets(path, &event.ctm, *rect, CUT_MARGIN))
         {
             self.report(left("a clipping path"));
         }
