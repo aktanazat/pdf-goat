@@ -26,7 +26,7 @@ mod shading;
 
 use std::fmt;
 
-use pdf_core::{Document, Matrix, ObjRef, Page, Rect};
+use pdf_core::{Document, Matrix, ObjRef, Object, Page, Rect};
 
 pub use annot::annotation_area;
 pub use device::{
@@ -48,7 +48,7 @@ pub enum InterpError {
     /// The document could not be read: [`pdf_core::Error::NeedsPassword`]
     /// for a locked document, a missing page content, a decode bound.
     Pdf(pdf_core::Error),
-    /// [`RunOptions::max_operations`] or another work bound was exceeded.
+    /// A nesting bound was exceeded.
     Limit(String),
 }
 
@@ -101,8 +101,6 @@ pub struct RunOptions {
     /// it. Editors use this to remove hidden data; display devices leave
     /// it false (the default).
     pub include_hidden_content: bool,
-    /// Bound on operations executed in one run, nested streams included.
-    pub max_operations: u64,
 }
 
 impl Default for RunOptions {
@@ -112,7 +110,6 @@ impl Default for RunOptions {
             annotations: true,
             intent: Intent::View,
             include_hidden_content: false,
-            max_operations: 50_000_000,
         }
     }
 }
@@ -264,5 +261,24 @@ impl Interpreter {
     ) -> Result<bool, InterpError> {
         let run = interp::Run::new(doc, &self.cache, options);
         annot::run_one(&run, page, annot, device)
+    }
+
+    /// Runs `appearance`, one appearance stream of annotation `annot` on `page`, whatever
+    /// state it is for and whatever the annotation's flags, placed at the identity. Editors
+    /// use it to read every state an annotation can show, not only the one in force.
+    pub fn run_appearance_stream(
+        &self,
+        doc: &Document,
+        page: &Page,
+        annot: ObjRef,
+        appearance: ObjRef,
+        device: &mut dyn Device,
+        options: &RunOptions,
+    ) -> Result<(), InterpError> {
+        let Some(stream) = doc.resolve_stream(&Object::Reference(appearance))? else {
+            return Ok(());
+        };
+        let run = interp::Run::new(doc, &self.cache, options);
+        run.appearance(page, annot, appearance, &stream, Matrix::IDENTITY, device)
     }
 }

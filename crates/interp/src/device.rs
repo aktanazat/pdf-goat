@@ -332,8 +332,10 @@ pub struct Glyph {
     pub code: u32,
     /// The CID for Type 0 fonts, the code otherwise.
     pub cid: u32,
-    /// The glyph in the font program; for Type 3 fonts, the code. Glyph 0 is
-    /// `.notdef` (a missing glyph).
+    /// The glyph the font's outlines are fetched by; for Type 3 fonts, the
+    /// code. It is the font program's glyph index except for a CID-keyed CFF
+    /// program, where it is the CID ([`PdfFont::program_glyph`] maps it).
+    /// Glyph 0 is `.notdef` (a missing glyph).
     pub gid: u32,
     pub unicode: GlyphText,
     /// Glyph space (1 unit = 1 em, the font matrix already applied; for

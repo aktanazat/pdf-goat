@@ -14,8 +14,9 @@ use crate::{Intent, InterpError, RunOptions, page_transform};
 use pdf_core::{
     Dict, Document, Matrix, ObjRef, Object, Operation, Page, Point, Rect, Stream, parse_content,
 };
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -44,7 +45,6 @@ pub(crate) struct Run<'a> {
     pub(crate) cache: &'a Cache,
     pub(crate) options: &'a RunOptions,
     pub(crate) oc: OptionalContent,
-    operations: Cell<u64>,
 }
 
 impl<'a> Run<'a> {
@@ -54,7 +54,6 @@ impl<'a> Run<'a> {
             cache,
             options,
             oc: OptionalContent::load(doc),
-            operations: Cell::new(0),
         }
     }
     /// `pdf_load_default_colorspaces`: the page's DefaultGray, DefaultRGB
@@ -398,6 +397,21 @@ struct MaskDef {
     bbox: Rect,
     key: u64,
 }
+/// A content stream a run is inside of: an object's, or a direct stream by its bytes. A
+/// form or pattern cell that draws itself draws nothing the second time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContentKey(ObjRef, u64);
+
+fn content_key(id: ObjRef, stream: &Stream) -> ContentKey {
+    if id.num != 0 {
+        return ContentKey(id, 0);
+    }
+    let mut hasher = std::hash::DefaultHasher::new();
+    stream.raw().hash(&mut hasher);
+    format!("{:?}", stream.dict).hash(&mut hasher);
+    ContentKey(id, hasher.finish())
+}
+
 struct ReplayContent {
     state: State,
     resources: Vec<Dict>,
@@ -405,7 +419,7 @@ struct ReplayContent {
     stream: Stream,
     id: ObjRef,
     source: Provenance,
-    active: Vec<ObjRef>,
+    active: Vec<ContentKey>,
     depth: usize,
     bbox: Rect,
     form: bool,
@@ -418,6 +432,11 @@ struct ContentReplay<'a, 'd> {
 impl Replay for ContentReplay<'_, '_> {
     fn replay(&self, device: &mut dyn Device) -> Result<(), InterpError> {
         let c = self.content;
+        // A form checks itself on entry; a pattern cell that paints itself is checked here.
+        let key = content_key(c.id, &c.stream);
+        if !c.form && c.active.contains(&key) {
+            return Ok(());
+        }
         if c.depth >= MAX_NESTING {
             return Err(InterpError::Limit("paint recursion exceeds 64".into()));
         }
@@ -427,6 +446,9 @@ impl Replay for ContentReplay<'_, '_> {
         engine.resources = c.resources.clone();
         engine.source = c.source.clone();
         engine.active = c.active.clone();
+        if !c.form {
+            engine.active.push(key);
+        }
         engine.depth = c.depth + 1;
         engine.type3_mask = c.uncolored;
         let result = if c.form {
@@ -471,7 +493,7 @@ struct Engine<'r, 'd> {
     text_pending: bool,
     last_text_mode: u8,
     source: Provenance,
-    active: Vec<ObjRef>,
+    active: Vec<ContentKey>,
     depth: usize,
     marks: Vec<bool>,
     hidden: usize,
@@ -727,13 +749,6 @@ impl<'r, 'd> Engine<'r, 'd> {
         };
         let mut errors = 0;
         for (index, op) in ops.iter().enumerate() {
-            let count = self.run.operations.get() + 1;
-            if count > self.run.options.max_operations {
-                return Err(InterpError::Limit(
-                    "content operation limit exceeded".into(),
-                ));
-            }
-            self.run.operations.set(count);
             self.source.op = index;
             if !self.operator(op, device)? {
                 errors += 1;
@@ -1496,7 +1511,8 @@ impl<'r, 'd> Engine<'r, 'd> {
         source_override: Option<ContentSource>,
         device: &mut dyn Device,
     ) -> Result<(), InterpError> {
-        if self.active.contains(&id) && id.num != 0 {
+        let key = content_key(id, stream);
+        if self.active.contains(&key) {
             return Ok(());
         }
         if self.depth >= MAX_NESTING {
@@ -1603,7 +1619,7 @@ impl<'r, 'd> Engine<'r, 'd> {
             glyph: None,
             forms: forms.into(),
         };
-        self.active.push(id);
+        self.active.push(key);
         self.depth += 1;
         let result = self.stream(stream, (id.num != 0).then_some(id), device);
         self.depth -= 1;

@@ -184,7 +184,7 @@ fn axial_shading_has_unpainted_ends_without_extension() {
 }
 
 #[test]
-fn operation_limit_stops_cyclic_pattern_replay() {
+fn a_pattern_cell_that_paints_itself_twice_runs_once() {
     struct Recur {
         errors: Vec<pdf_interp::InterpError>,
         fills: usize,
@@ -199,7 +199,9 @@ fn operation_limit_stops_cyclic_pattern_replay() {
             }
         }
     }
-    let mut tile = form(b"/Pattern cs /P scn 0 0 1 1 re f");
+    // Each run of the cell would paint the cell twice more: only the depth bound or a count
+    // of operations ever stopped it, after millions of fills.
+    let mut tile = form(b"/Pattern cs /P scn 0 0 1 1 re f 0 0 1 1 re f");
     tile.dict.insert("PatternType", 1);
     tile.dict.insert("PaintType", 1);
     tile.dict.insert("XStep", 1);
@@ -217,15 +219,10 @@ fn operation_limit_stops_cyclic_pattern_replay() {
         &doc,
         &doc.page(0).expect("page"),
         &mut device,
-        &RunOptions {
-            max_operations: 12,
-            ..RunOptions::default()
-        },
+        &RunOptions::default(),
     )
     .expect("outer call completes");
+    // The page's fill, then the cell's two, whose own cells are the cell already running.
     assert_eq!(device.fills, 3);
-    assert!(matches!(
-        device.errors.as_slice(),
-        [pdf_interp::InterpError::Limit(_)]
-    ));
+    assert!(device.errors.is_empty(), "{:?}", device.errors);
 }

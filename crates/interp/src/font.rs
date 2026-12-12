@@ -168,6 +168,16 @@ impl PdfFont {
     pub fn is_embedded(&self) -> bool {
         self.embedded
     }
+    /// The glyph index in the embedded font program that glyph `gid` of a
+    /// [`Glyph`](crate::Glyph) draws: `gid` itself, or for a CID-keyed CFF
+    /// program the glyph its charset gives CID `gid`. `None` for a font
+    /// with no embedded program or a glyph its program lacks.
+    pub fn program_glyph(&self, gid: u32) -> Option<u16> {
+        match &self.program {
+            Program::Face(face) if self.embedded => face_gid(face, gid),
+            _ => None,
+        }
+    }
     pub fn flags(&self) -> FontFlags {
         self.flags
     }
