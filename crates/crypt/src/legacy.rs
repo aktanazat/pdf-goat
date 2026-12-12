@@ -32,6 +32,32 @@ fn pad_password(password: &[u8]) -> Zeroizing<[u8; 32]> {
     out
 }
 
+/// MD5 of `password` padded to 32 bytes (ISO 32000-1 7.6.3.3) followed by
+/// `rest`. The message and its MD5 padding are built in one zeroized buffer
+/// and hashed with the block function itself, so no hasher's block buffer is
+/// left holding the password.
+fn md5_padded(password: &[u8], rest: &[&[u8]]) -> [u8; 16] {
+    let length = 32 + rest.iter().map(|part| part.len()).sum::<usize>();
+    let padded = (length + 9).div_ceil(64) * 64;
+    let mut message = Zeroizing::new(Vec::with_capacity(padded));
+    let n = password.len().min(32);
+    message.extend_from_slice(&password[..n]);
+    message.extend_from_slice(&PAD[..32 - n]);
+    for part in rest {
+        message.extend_from_slice(part);
+    }
+    message.push(0x80);
+    message.resize(padded - 8, 0);
+    message.extend_from_slice(&(length as u64 * 8).to_le_bytes());
+    let mut state = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    md5::block_api::compress(&mut state, message.as_chunks::<64>().0);
+    let mut out = [0u8; 16];
+    for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *bytes = word.to_le_bytes();
+    }
+    out
+}
+
 fn rehash_50(hash: [u8; 16], n: usize) -> [u8; 16] {
     // Adobe hashes only the first n bytes each round (qpdf, MuPDF, PDFBox
     // agree); hashing all 16 makes 40-bit R3 owner passwords fail in Acrobat.
@@ -42,19 +68,18 @@ fn xor_key(key: &[u8], i: u8) -> Vec<u8> {
     key.iter().map(|b| b ^ i).collect()
 }
 
-/// Algorithm 2: the file key from the user password. The padded password and
-/// what follows it are hashed as one zeroized message longer than a block, so
-/// the hasher reads the password in place instead of buffering it.
+/// Algorithm 2: the file key from the user password.
 pub(crate) fn file_key(params: &Params<'_>, user_password: &[u8]) -> Vec<u8> {
-    let mut message = Zeroizing::new(Vec::with_capacity(72 + params.id0.len()));
-    message.extend_from_slice(&*pad_password(user_password));
-    message.extend_from_slice(params.o);
-    message.extend_from_slice(&(params.p as u32).to_le_bytes());
-    message.extend_from_slice(params.id0);
-    if params.revision >= 4 && !params.encrypt_metadata {
-        message.extend_from_slice(&[0xff; 4]);
-    }
-    let mut hash: [u8; 16] = Md5::digest(&*message).into();
+    let permissions = (params.p as u32).to_le_bytes();
+    let metadata: &[u8] = if params.revision >= 4 && !params.encrypt_metadata {
+        &[0xff; 4]
+    } else {
+        &[]
+    };
+    let mut hash = md5_padded(
+        user_password,
+        &[params.o, &permissions, params.id0, metadata],
+    );
     let n = params.key_len;
     if params.revision >= 3 {
         hash = rehash_50(hash, n);
@@ -64,7 +89,7 @@ pub(crate) fn file_key(params: &Params<'_>, user_password: &[u8]) -> Vec<u8> {
 
 /// Algorithm 3 steps a to d: the RC4 key derived from the owner password.
 fn owner_key(revision: u8, key_len: usize, owner_password: &[u8]) -> Vec<u8> {
-    let mut hash: [u8; 16] = Md5::digest(pad_password(owner_password).as_slice()).into();
+    let mut hash = md5_padded(owner_password, &[]);
     if revision >= 3 {
         hash = rehash_50(hash, key_len);
     }
@@ -150,4 +175,33 @@ pub(crate) fn object_key(file_key: &[u8], num: u32, generation: u16, aes: bool) 
     let hash = md5.finalize();
     let n = (file_key.len() + 5).min(16);
     hash[..n].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use md5::{Digest, Md5};
+
+    use super::{PAD, md5_padded};
+
+    #[test]
+    fn the_zeroized_block_hash_is_md5_of_the_padded_password_and_the_rest() {
+        // Passwords shorter than, equal to and longer than 32 bytes; messages that end
+        // before, at and past the 55-byte point where MD5 padding needs a second block.
+        for password_len in [0, 1, 31, 32, 40] {
+            let password: Vec<u8> = (0..password_len).map(|i| (i * 7 + 3) as u8).collect();
+            for rest_len in [0, 23, 24, 32, 36, 100] {
+                let rest: Vec<u8> = (0..rest_len).map(|i| (i * 13 + 5) as u8).collect();
+                let n = password.len().min(32);
+                let mut whole = password[..n].to_vec();
+                whole.extend_from_slice(&PAD[..32 - n]);
+                whole.extend_from_slice(&rest);
+                let expected: [u8; 16] = Md5::digest(&whole).into();
+                assert_eq!(
+                    md5_padded(&password, &[&rest[..rest_len / 2], &rest[rest_len / 2..]]),
+                    expected,
+                    "password {password_len} bytes, rest {rest_len} bytes"
+                );
+            }
+        }
+    }
 }
