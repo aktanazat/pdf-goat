@@ -2585,20 +2585,12 @@ pub(crate) fn materialize_resources(doc: &mut Document) -> Result<(), EditError>
         let mut dict = page.dict;
         dict.insert("Resources", page.resources);
         doc.set(page.id, dict);
-        for _ in 0..128 {
-            let Some(id) = parent else {
-                break;
-            };
+        // The chain ends where it does or where it comes back on itself.
+        while let Some(id) = parent {
             if !parents.insert(id) {
-                parent = None;
                 break;
             }
             parent = doc.get(id)?.as_dict().and_then(|d| d.get_ref(b"Parent"));
-        }
-        if parent.is_some() {
-            return Err(EditError::Message(
-                "page parent nesting limit exceeded".into(),
-            ));
         }
     }
     for id in parents {

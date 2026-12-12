@@ -2958,3 +2958,48 @@ fn a_simple_subset_font_is_renumbered_around_the_letters_left() {
         }
     }
 }
+
+#[test]
+fn a_page_whose_parent_chain_runs_long_is_redacted() {
+    // A page's /Parent can lead through any number of nodes before the root: inherited
+    // resources come off all of them, however many there are.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = one_page();
+    let stream = pdf.stream(
+        "",
+        b"BT /F1 12 Tf 72 700 Td (SECRET) Tj 0 -40 Td (keep) Tj ET",
+    );
+    let mut parent = 2;
+    for _ in 0..200 {
+        parent = pdf.add(&format!(
+            "<< /Type /Pages /Parent {parent} 0 R /Resources << /Font << /F1 4 0 R >> >> >>"
+        ));
+    }
+    pdf.set(
+        3,
+        &format!(
+            "<< /Type /Page /Parent {parent} 0 R /MediaBox [0 0 612 792] /Contents {stream} 0 R \
+             /Resources << /Font << /F1 4 0 R >> >> >>"
+        ),
+    );
+    let (src, _) = pdf.finish_pages(&dir.path().join("chain.pdf"), &[3], "");
+    let result = run(dir.path(), &["redact", &src, "--find", "SECRET"]).expect("redact");
+    assert_eq!(result["removed"]["glyphs"], 6);
+    let candidate = Document::open(output(&result)).expect("candidate");
+    let mut node = candidate.page(0).expect("page").dict.get_ref(b"Parent");
+    let mut nodes = 0;
+    while let Some(id) = node {
+        let dict = candidate
+            .resolve_dict(&Object::Reference(id))
+            .expect("node")
+            .expect("dict");
+        assert!(
+            dict.get(b"Resources").is_none(),
+            "node {} keeps resources",
+            id.num
+        );
+        node = dict.get_ref(b"Parent");
+        nodes += 1;
+    }
+    assert_eq!(nodes, 201);
+}
