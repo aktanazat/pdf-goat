@@ -137,6 +137,8 @@ struct RenderTask {
     clip: Option<Rect>,
     marks: Vec<Rect>,
     budget: Budget,
+    /// Where writes record their temporary files.
+    ctx: Ctx,
 }
 
 impl PageTask for RenderTask {
@@ -156,12 +158,18 @@ impl PageTask for RenderTask {
         let output =
             self.directory
                 .join(format!("{}_p{:03}.{}", self.stem, index + 1, self.format));
-        save_image(&output, pixmap, &self.format, self.dpi)?;
+        save_image(&self.ctx, &output, pixmap, &self.format, self.dpi)?;
         Ok(output.to_string_lossy().into_owned())
     }
 }
 
-fn save_image(path: &Path, pixmap: Pixmap, format: &str, dpi: f64) -> Result<(), GoatError> {
+fn save_image(
+    ctx: &Ctx,
+    path: &Path,
+    pixmap: Pixmap,
+    format: &str,
+    dpi: f64,
+) -> Result<(), GoatError> {
     let rgb = pixmap.to_rgb8([255; 3]);
     let (width, height) = (pixmap.width(), pixmap.height());
     drop(pixmap);
@@ -190,11 +198,11 @@ fn save_image(path: &Path, pixmap: Pixmap, format: &str, dpi: f64) -> Result<(),
         }
         _ => return Err(GoatError::value_error("unsupported image format")),
     };
-    save_bytes(path, &data)
+    save_bytes(ctx, path, &data)
 }
 
-fn save_bytes(path: &Path, data: &[u8]) -> Result<(), GoatError> {
-    let output = AtomicOutput::new(path);
+fn save_bytes(ctx: &Ctx, path: &Path, data: &[u8]) -> Result<(), GoatError> {
+    let output = AtomicOutput::new(ctx, path)?;
     std::fs::write(output.partial(), data).map_err(|e| GoatError::os(&e, output.partial()))?;
     output.commit()
 }
@@ -298,6 +306,7 @@ fn render(args: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError>
         clip,
         marks,
         budget: Budget::new(DEFAULT_BYTES),
+        ctx: ctx.clone(),
     };
     let outputs = map_pages(&task, &mut doc, &indices, &ctx.pool()?)?;
     let marks: Vec<[f64; 4]> = task
@@ -322,6 +331,7 @@ struct VisualTask {
     directory: PathBuf,
     dpi: f64,
     budget: Budget,
+    ctx: Ctx,
 }
 
 impl PageTask for VisualTask {
@@ -386,7 +396,7 @@ impl PageTask for VisualTask {
         let output = self.directory.join(format!("diff_p{}.png", index + 1));
         let png = pdf_codec::encode_png(&difference, width, height, pdf_codec::PngColor::Rgb, None)
             .map_err(error)?;
-        save_bytes(&output, &png)?;
+        save_bytes(&self.ctx, &output, &png)?;
         let ratio = (changed as f64 / (u64::from(width) * u64::from(height)) as f64 * 10000.0)
             .round_ties_even()
             / 10000.0;
@@ -433,6 +443,7 @@ fn visual(args: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError>
         directory,
         dpi: *required::<i64>(args, "dpi")? as f64,
         budget: Budget::new(DEFAULT_BYTES),
+        ctx: ctx.clone(),
     };
     let mut docs = task.open()?;
     let count = docs
@@ -544,6 +555,7 @@ mod tests {
 
     use std::time::Duration;
 
+    use goat_common::Ctx;
     use goat_common::pool::{PoolTuning, map_pages};
     use pdf_core::SaveOptions;
 
@@ -655,6 +667,7 @@ mod tests {
                 clip: None,
                 marks: vec![Rect::new(2.0, 2.0, 10.0, 10.0)],
                 budget: Budget::new(budget),
+                ctx: Ctx::new(root.join("home")),
             };
             let mut handle = RenderDoc::open(&source).unwrap();
             map_pages(&task, &mut handle, &indices, &tuning)

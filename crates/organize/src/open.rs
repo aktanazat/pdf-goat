@@ -5,9 +5,9 @@
 use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
-use goat_common::GoatError;
 use goat_common::args::{optional, required};
 use goat_common::paths::{self, AtomicOutput};
+use goat_common::{Ctx, GoatError};
 use pdf_core::{Document, Encryption, Error as PdfError, SaveOptions};
 use serde_json::{Map, Value};
 
@@ -129,13 +129,14 @@ fn save(doc: &Document, out: &Path, options: &SaveOptions) -> Result<(), GoatErr
     })
 }
 
-/// `with AtomicOutput(out) as partial`: write `{out}.part`, then rename it over `out`. A
-/// failed write leaves no partial behind.
+/// `with AtomicOutput(out) as partial`: write a new temporary file beside `out`, then rename
+/// it over `out`. A failed write leaves no partial behind.
 pub(crate) fn save_atomic(
+    ctx: &Ctx,
     out: &Path,
     save: impl FnOnce(&Path) -> Result<(), GoatError>,
 ) -> Result<(), GoatError> {
-    let atomic = AtomicOutput::new(out);
+    let atomic = AtomicOutput::new(ctx, out)?;
     save(atomic.partial())?;
     atomic.commit()
 }

@@ -166,7 +166,7 @@ fn aes256(user: &[u8], owner: &[u8], permissions: i32) -> Encryption {
     })
 }
 
-fn encrypt(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn encrypt(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let opened = doc::open_pikepdf(required::<String>(matches, "file")?)?;
     let out = doc::new_output_path(matches, &opened.display(), "encrypted")?;
     distinct_descriptors(matches, "password_fd", "owner_fd")?;
@@ -190,6 +190,7 @@ fn encrypt(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatE
         ..doc::pikepdf_save_options()
     };
     let published = save_checked(
+        ctx,
         &opened.doc,
         &out,
         &mut options,
@@ -201,7 +202,7 @@ fn encrypt(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatE
     Ok(result)
 }
 
-fn decrypt(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn decrypt(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let password = password(matches, "password_fd")?;
     let opened = doc::open_with(
         required::<String>(matches, "file")?,
@@ -212,13 +213,19 @@ fn decrypt(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatE
         return Err(doc::invalid_password(&opened.path));
     }
     let out = doc::new_output_path(matches, &opened.display(), "decrypted")?;
-    let published = save_checked(&opened.doc, &out, &mut doc::pikepdf_save_options(), None)?;
+    let published = save_checked(
+        ctx,
+        &opened.doc,
+        &out,
+        &mut doc::pikepdf_save_options(),
+        None,
+    )?;
     let mut result = doc::result("sec-decrypt", opened.inputs(), vec![out]);
     warn_if_in_place(&mut result, published);
     Ok(result)
 }
 
-fn permissions(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn permissions(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let opened = doc::open_pikepdf(required::<String>(matches, "file")?)?;
     let out = doc::new_output_path(matches, &opened.display(), "restricted")?;
     distinct_descriptors(matches, "owner_fd", "user_fd")?;
@@ -251,7 +258,13 @@ fn permissions(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, G
         encryption: aes256(user, &owner, bits),
         ..doc::pikepdf_save_options()
     };
-    let published = save_checked(&opened.doc, &out, &mut options, Some((user, &owner, bits)))?;
+    let published = save_checked(
+        ctx,
+        &opened.doc,
+        &out,
+        &mut options,
+        Some((user, &owner, bits)),
+    )?;
     let mut result = doc::result("sec-permissions", opened.inputs(), vec![out]);
     result.insert("no_print".to_owned(), Value::Bool(no_print));
     result.insert("no_copy".to_owned(), Value::Bool(no_copy));
@@ -268,6 +281,7 @@ fn warn_if_in_place(result: &mut Map<String, Value>, published: Published) {
 }
 
 fn save_checked(
+    ctx: &Ctx,
     source: &Document,
     out: &str,
     options: &mut pdf_core::SaveOptions,
@@ -318,7 +332,7 @@ fn save_checked(
             ));
         }
     }
-    goat_common::paths::write_new(Path::new(out), reopened.source_bytes())
+    goat_common::paths::write_new(ctx, Path::new(out), reopened.source_bytes())
 }
 
 /// A dictionary that PyMuPDF's scrub prints with `/S /JavaScript` somewhere inside.

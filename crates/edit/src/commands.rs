@@ -79,7 +79,7 @@ fn save(doc: &Document, path: &Path) -> Result<(), GoatError> {
     Ok(())
 }
 
-pub(crate) fn redact(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let find = optional::<String>(matches, "find")?;
     let pattern = find.map(|find| pdf_text::hit_pattern(find)).transpose()?;
     let src = source(matches)?;
@@ -312,7 +312,7 @@ pub(crate) fn redact(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Val
         return Ok(result);
     }
     let out = new_output(&requested)?;
-    let published = goat_common::paths::write_new(&out, reopened.source_bytes())?;
+    let published = goat_common::paths::write_new(ctx, &out, reopened.source_bytes())?;
     warnings.extend(published.warning().map(str::to_owned));
     result.insert("warnings".into(), serde_json::json!(warnings));
     result.insert("outputs".into(), serde_json::json!([out.to_string_lossy()]));

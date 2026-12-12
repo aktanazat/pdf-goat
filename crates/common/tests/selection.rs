@@ -1,6 +1,7 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
+use goat_common::Ctx;
 use goat_common::paths::{new_output, write_new};
 use goat_common::selection::{coordinates, require_sha256, sha256};
 
@@ -30,6 +31,8 @@ fn exact_targets_are_bound_to_complete_source_bytes() {
 #[test]
 fn a_new_candidate_never_replaces_an_existing_file_or_source_alias() {
     let dir = tempfile::tempdir().expect("private fixture directory");
+    let home = tempfile::tempdir().expect("state directory");
+    let ctx = Ctx::new(home.path());
     let source = dir.path().join("source.pdf");
     fs::write(&source, b"unchanged source fixture").expect("source");
     let hard = dir.path().join("hard.pdf");
@@ -40,7 +43,7 @@ fn a_new_candidate_never_replaces_an_existing_file_or_source_alias() {
     symlink(&source, &soft).expect("symlink");
     symlink(elsewhere.join("planted.pdf"), &dangling).expect("dangling symlink");
     for path in [&source, &hard, &soft] {
-        write_new(path, b"replacement must fail").expect_err("no overwrite");
+        write_new(&ctx, path, b"replacement must fail").expect_err("no overwrite");
         assert_eq!(
             fs::read(path).expect("original bytes"),
             b"unchanged source fixture"
@@ -55,10 +58,10 @@ fn a_new_candidate_never_replaces_an_existing_file_or_source_alias() {
             .expect("directory")
             .join("dangling.pdf")
     );
-    write_new(&output, b"must not land at the link's target").expect_err("no follow");
+    write_new(&ctx, &output, b"must not land at the link's target").expect_err("no follow");
     assert!(!elsewhere.exists());
     let candidate = dir.path().join("candidate.pdf");
-    write_new(&candidate, b"complete synthetic candidate").expect("new candidate");
+    write_new(&ctx, &candidate, b"complete synthetic candidate").expect("new candidate");
     assert_eq!(
         fs::read(&candidate).expect("read candidate"),
         b"complete synthetic candidate"
@@ -92,51 +95,17 @@ fn a_new_candidate_never_replaces_an_existing_file_or_source_alias() {
 #[test]
 fn any_name_the_volume_allows_can_be_published() {
     let dir = tempfile::tempdir().expect("private fixture directory");
+    let home = tempfile::tempdir().expect("state directory");
     // 250 bytes: within the 255-byte name limit, but not with a long temporary suffix added.
     let output = dir.path().join(format!("{}.pdf", "n".repeat(246)));
-    write_new(&output, b"complete synthetic candidate").expect("a long name");
+    write_new(
+        &Ctx::new(home.path()),
+        &output,
+        b"complete synthetic candidate",
+    )
+    .expect("a long name");
     assert_eq!(
         fs::read(&output).expect("published"),
         b"complete synthetic candidate"
     );
-}
-
-#[test]
-fn temporaries_that_killed_runs_left_are_removed_by_the_next_publish() {
-    let dir = tempfile::tempdir().expect("private fixture directory");
-    let mut child = std::process::Command::new("/usr/bin/true")
-        .spawn()
-        .expect("a process that ends");
-    let dead = child.id();
-    child.wait().expect("ended");
-    let live = std::os::unix::process::parent_id();
-    let stale = [
-        format!(".pdf-goat.{dead}.0.part"),
-        // The name earlier versions gave their temporary files.
-        format!(".secret.pdf.{dead}-1700000000000000000-0.part"),
-    ];
-    let kept = [
-        format!(".pdf-goat.{live}.0.part"),
-        format!(".pdf-goat.{dead}.0.part.bak"),
-        "notes.part".to_owned(),
-    ];
-    for name in stale.iter().chain(&kept) {
-        fs::write(dir.path().join(name), b"plaintext a killed run left").expect("leftover");
-    }
-    write_new(&dir.path().join("candidate.pdf"), b"complete").expect("publish");
-    let mut names: Vec<String> = fs::read_dir(dir.path())
-        .expect("list")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .into_string()
-                .expect("name")
-        })
-        .collect();
-    names.sort();
-    let mut expected: Vec<String> = kept.to_vec();
-    expected.push("candidate.pdf".to_owned());
-    expected.sort();
-    assert_eq!(names, expected);
 }

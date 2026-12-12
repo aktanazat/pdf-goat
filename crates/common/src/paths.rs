@@ -9,6 +9,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::ctx::Ctx;
 use crate::error::GoatError;
 
 /// `resolve(path)`: the absolute, symlink-free path of an existing file, or
@@ -369,92 +370,129 @@ pub enum Published {
     /// Renamed or linked into place complete: a write cut short leaves nothing at the
     /// destination.
     Whole,
-    /// Written at its final name, on a volume that can neither rename without replacing nor
-    /// link (exFAT, FAT): a write cut short there can leave a partial file.
+    /// Renamed complete over an empty file of its own that held the name first, on a volume
+    /// that can neither rename without replacing nor link (exFAT).
+    Reserved,
+    /// Written at its name directly, on a volume that cannot rename files at all.
     InPlace,
 }
 
 impl Published {
-    /// The warning a receipt carries when the output was written in place.
+    /// The warning a receipt carries when the output did not arrive whole in one step.
     pub fn warning(self) -> Option<&'static str> {
         match self {
             Published::Whole => None,
+            Published::Reserved => Some(
+                "This volume cannot rename a file without replacing another, so an empty file held the output's name until the finished file replaced it: a run killed outright in between leaves that empty file, and the next pdf-goat command that writes a file removes it.",
+            ),
             Published::InPlace => Some(
-                "This volume cannot put a finished file in place under a new name, so the output was written at its name directly: a write cut short there would leave a partial file.",
+                "This volume cannot rename files, so the output was written at its name directly: a write cut short there would leave a partial file.",
             ),
         }
     }
 }
+
+/// The directory under the state directory where each write records the files it makes.
+const JOURNALS: &str = "writes";
 
 /// Publish a complete candidate as a new file at `path`, readable only by its owner, without
 /// replacing anything already there: a source, a hard link, a symlink (dangling or not), or an
 /// older output. The caller has already validated the bytes.
 ///
-/// They reach disk in a private temporary file beside `path` first, and the final name appears
-/// only through a rename that refuses an existing one, or a hard link where the volume has no
-/// such rename. A volume with neither gets the file written at its name with `O_EXCL`, which
-/// still refuses an existing name; [`Published::InPlace`] says so. The temporary file goes on
-/// every error, and when a signal ends the process; ones that earlier runs that were killed
-/// outright left in the directory are removed first.
-pub fn write_new(path: &Path, bytes: &[u8]) -> Result<Published, GoatError> {
+/// They reach disk in a private temporary file beside `path` first. The final name appears
+/// through a rename that refuses an existing one, a hard link where the volume has no such
+/// rename, or, on a volume with neither (exFAT), a rename over an empty file of this write's
+/// own that took the name with `O_EXCL` first ([`Published::Reserved`]). Only a volume that
+/// cannot rename at all gets the bytes written at the name itself ([`Published::InPlace`]).
+///
+/// A write removes only files it made itself: on every error, and when a signal ends the
+/// process. Each write records the files it makes, with their device and inode, in a journal
+/// of its own under `ctx`'s state directory, locked while the write runs; a later write removes
+/// the files a journal nobody holds names, when they are still those files, and then the
+/// journal.
+pub fn write_new(ctx: &Ctx, path: &Path, bytes: &[u8]) -> Result<Published, GoatError> {
     let directory = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    sweep_stale_temporaries(directory);
-    let (temporary, mut file) = temporary_in(directory, path)?;
-    let mut guard = cleanup::Guard::arm(&temporary);
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let published = match written.and_then(|()| publish(&temporary, path)) {
-        Ok(Some(published)) => return Ok(published),
-        Ok(None) => {
-            remove_temporary(&temporary, None)?;
-            guard.point_at(path);
-            match write_in_place(path, bytes) {
-                Ok(()) => return Ok(Published::InPlace),
-                Err(error) => return Err(GoatError::os(&error, path)),
-            }
-        }
-        Err(error) => error,
-    };
-    remove_temporary(&temporary, Some(&published))?;
-    Err(GoatError::os(&published, path))
-}
-
-fn remove_temporary(temporary: &Path, error: Option<&io::Error>) -> Result<(), GoatError> {
-    match fs::remove_file(temporary) {
-        Ok(()) => Ok(()),
-        Err(cleanup) => Err(GoatError::message(match error {
-            Some(error) => format!(
+    let journals = ctx.home().join(JOURNALS);
+    sweep(&journals);
+    let mut guard = cleanup::Guard::arm();
+    let mut journal = Journal::open(&journals);
+    if let Some(journal) = &journal {
+        guard.add(&journal.path);
+    }
+    let (temporary, mut file) = temporary_in(directory, path, 0o600)?;
+    guard.add(&temporary);
+    if let Some(journal) = &mut journal {
+        journal.record(&temporary);
+    }
+    let fail = |error: io::Error, temporary: &Path| -> GoatError {
+        match fs::remove_file(temporary) {
+            Ok(()) => GoatError::os(&error, path),
+            Err(cleanup) => GoatError::message(format!(
                 "candidate write failed ({error}); temporary file cleanup failed at {} ({cleanup})",
                 temporary.display()
-            ),
-            None => format!(
-                "temporary file cleanup failed at {} ({cleanup})",
-                temporary.display()
-            ),
-        })),
+            )),
+        }
+    };
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        return Err(fail(error, &temporary));
     }
-}
-
-/// Gives `temporary` the name `path` without replacing anything: `Some` once it is there,
-/// `None` when the volume can neither rename without replacing nor link.
-fn publish(temporary: &Path, path: &Path) -> io::Result<Option<Published>> {
-    match rename_new(temporary, path) {
-        Ok(()) => return Ok(Some(Published::Whole)),
-        Err(error) if !unsupported(&error) => return Err(error),
+    drop(file);
+    match rename_new(&temporary, path) {
+        Ok(()) => {
+            guard.clear();
+            return Ok(Published::Whole);
+        }
+        Err(error) if !unsupported(&error) => return Err(fail(error, &temporary)),
         Err(_) => {}
     }
-    match fs::hard_link(temporary, path) {
-        // The output is in place; a temporary name left by a failed unlink is swept later.
+    match fs::hard_link(&temporary, path) {
         Ok(()) => {
-            let _ = fs::remove_file(temporary);
-            Ok(Some(Published::Whole))
+            guard.clear();
+            // The output is in place; a temporary name a failed unlink leaves is journaled.
+            let _ = fs::remove_file(&temporary);
+            return Ok(Published::Whole);
         }
-        Err(error) if unsupported(&error) || error.raw_os_error() == Some(libc::EPERM) => Ok(None),
-        Err(error) => Err(error),
+        Err(error) if unsupported(&error) || error.raw_os_error() == Some(libc::EPERM) => {}
+        Err(error) => return Err(fail(error, &temporary)),
     }
+    // Take the name with an empty file of this write's own, which a signal may then remove:
+    // nothing that was there before is ever pointed at.
+    if let Err(error) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        return Err(fail(error, &temporary));
+    }
+    guard.add(path);
+    if let Some(journal) = &mut journal {
+        journal.record(path);
+    }
+    let published = match fs::rename(&temporary, path) {
+        Ok(()) => Published::Reserved,
+        Err(error) if unsupported(&error) => {
+            let written = fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()));
+            if let Err(error) = written {
+                let _ = fs::remove_file(path);
+                return Err(fail(error, &temporary));
+            }
+            let _ = fs::remove_file(&temporary);
+            Published::InPlace
+        }
+        Err(error) => {
+            let _ = fs::remove_file(path);
+            return Err(fail(error, &temporary));
+        }
+    };
+    guard.clear();
+    Ok(published)
 }
 
 /// An error a volume gives for an operation it does not implement.
@@ -465,37 +503,21 @@ fn unsupported(error: &io::Error) -> bool {
     )
 }
 
-/// Writes `bytes` to a new file at `path`; `O_EXCL` refuses an existing name, a symlink
-/// included. A failed write removes the file it created.
-fn write_in_place(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        if let Err(cleanup) = fs::remove_file(path) {
-            return Err(io::Error::other(format!(
-                "{error}; incomplete output cleanup failed at {} ({cleanup})",
-                path.display()
-            )));
-        }
-        return Err(error);
-    }
-    Ok(())
-}
-
-/// A new private file `.pdf-goat.{pid}.{n}.part` in `directory`: short, so any name the
-/// volume allows for the output can be published.
-fn temporary_in(directory: &Path, path: &Path) -> Result<(PathBuf, fs::File), GoatError> {
+/// A new file `.pdf-goat.{pid}.{n}.part` in `directory` with `mode` (before the umask),
+/// created only if no file has the name: short, so any name the volume allows for the output
+/// can be published.
+fn temporary_in(
+    directory: &Path,
+    path: &Path,
+    mode: u32,
+) -> Result<(PathBuf, fs::File), GoatError> {
     let mut attempt = 0_u64;
     loop {
         let temporary = directory.join(format!(".pdf-goat.{}.{attempt}.part", std::process::id()));
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .mode(mode)
             .open(&temporary)
         {
             Ok(file) => return Ok((temporary, file)),
@@ -505,59 +527,153 @@ fn temporary_in(directory: &Path, path: &Path) -> Result<(PathBuf, fs::File), Go
     }
 }
 
-/// The process that made a temporary file of ours: `.pdf-goat.{pid}.{n}.part`, or the
-/// `.{name}.{pid}-{nanoseconds}-{n}.part` earlier versions wrote.
-fn temporary_owner(name: &[u8]) -> Option<libc::pid_t> {
-    let stem = name.strip_prefix(b".")?.strip_suffix(b".part")?;
-    let digits = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
-    let pid = if let Some(rest) = stem.strip_prefix(b"pdf-goat.") {
-        let (pid, attempt) = rest.split_at(rest.iter().position(|&b| b == b'.')?);
-        (digits(pid) && digits(&attempt[1..])).then_some(pid)?
-    } else {
-        let tail = &stem[stem.iter().rposition(|&b| b == b'.')? + 1..];
-        let mut parts = tail.split(|&b| b == b'-');
-        let (pid, nanos, attempt) = (parts.next()?, parts.next()?, parts.next()?);
-        (parts.next().is_none() && digits(pid) && digits(nanos) && digits(attempt))
-            .then_some(pid)?
-    };
-    std::str::from_utf8(pid).ok()?.parse().ok()
+/// The files one write made, recorded as it makes them, in a file it holds locked while it
+/// runs; removed when the write ends.
+#[derive(Debug)]
+struct Journal {
+    file: fs::File,
+    path: PathBuf,
 }
 
-/// Removes the temporary files of ours in `directory` whose process is gone: what a run
-/// killed outright (`SIGKILL`, power loss) left, possibly plaintext. Only regular files this
-/// user owns are touched; a file that cannot be removed is left for the next run.
-fn sweep_stale_temporaries(directory: &Path) {
-    use std::os::unix::fs::MetadataExt;
+impl Journal {
+    /// `None` when the state directory cannot hold a journal: a write killed outright then
+    /// leaves its temporary file for the user to remove.
+    fn open(directory: &Path) -> Option<Journal> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::io::AsRawFd;
 
-    let Ok(entries) = fs::read_dir(directory) else {
-        return;
-    };
-    // SAFETY: geteuid has no preconditions.
-    let user = unsafe { libc::geteuid() };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = temporary_owner(name.as_bytes()) else {
-            continue;
-        };
-        if pid == std::process::id() as libc::pid_t || process_alive(pid) {
-            continue;
+        let _ = fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory);
+        let mut attempt = 0_u64;
+        loop {
+            let name = format!("{}.{attempt}", std::process::id());
+            attempt += 1;
+            // Locked under a name sweeps ignore, then renamed: a sweep never sees it unlocked.
+            let staging = directory.join(format!("{name}.new"));
+            let file = match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&staging)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            };
+            // SAFETY: flock on a descriptor this function owns.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                let _ = fs::remove_file(&staging);
+                return None;
+            }
+            let path = directory.join(format!("{name}.journal"));
+            match rename_new(&staging, &path) {
+                Ok(()) => return Some(Journal { file, path }),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let _ = fs::remove_file(&staging);
+                }
+                Err(_) => {
+                    let _ = fs::remove_file(&staging);
+                    return None;
+                }
+            }
         }
-        let path = entry.path();
-        if fs::symlink_metadata(&path)
-            .is_ok_and(|meta| meta.file_type().is_file() && meta.uid() == user)
-        {
-            let _ = fs::remove_file(&path);
+    }
+
+    /// Records `path` with its device and inode, as an absolute path.
+    fn record(&mut self, path: &Path) {
+        use std::os::unix::fs::MetadataExt;
+
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            match std::env::current_dir() {
+                Ok(cwd) => cwd.join(path),
+                Err(_) => return,
+            }
+        };
+        let hex: String = path
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let _ = writeln!(self.file, "{} {} {hex}", meta.dev(), meta.ino());
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        // The last journal out takes the directory with it; another write's keeps it.
+        if let Some(directory) = self.path.parent() {
+            let _ = fs::remove_dir(directory);
         }
     }
 }
 
-fn process_alive(pid: libc::pid_t) -> bool {
-    // SAFETY: signal 0 only checks that the process exists and may be signalled.
-    let signalled = unsafe { libc::kill(pid, 0) };
-    signalled == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+/// Removes what writes killed outright left: for each journal in `directory` that no live
+/// write holds, the files it records that are still the files that write made (a regular file
+/// with the recorded device and inode), then the journal.
+fn sweep(directory: &Path) {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let journal = path.extension() == Some(std::ffi::OsStr::new("journal"));
+        let staging = path.extension() == Some(std::ffi::OsStr::new("new"));
+        if !journal && !staging {
+            continue;
+        }
+        let Ok(mut file) = fs::OpenOptions::new().read(true).open(&path) else {
+            continue;
+        };
+        // SAFETY: flock on a descriptor this function owns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            continue;
+        }
+        let mut text = String::new();
+        if journal && file.read_to_string(&mut text).is_ok() {
+            for line in text.lines() {
+                let mut fields = line.split(' ');
+                let (Some(dev), Some(ino), Some(hex), None) =
+                    (fields.next(), fields.next(), fields.next(), fields.next())
+                else {
+                    continue;
+                };
+                let (Ok(dev), Ok(ino)) = (dev.parse::<u64>(), ino.parse::<u64>()) else {
+                    continue;
+                };
+                let Some(bytes) = (0..hex.len())
+                    .step_by(2)
+                    .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+                    .collect::<Option<Vec<u8>>>()
+                else {
+                    continue;
+                };
+                let recorded = PathBuf::from(OsString::from_vec(bytes));
+                if fs::symlink_metadata(&recorded).is_ok_and(|meta| {
+                    meta.file_type().is_file() && meta.dev() == dev && meta.ino() == ino
+                }) {
+                    let _ = fs::remove_file(&recorded);
+                }
+            }
+        }
+        let _ = fs::remove_file(&path);
+    }
 }
 
-/// While a temporary file exists, the signals that end a process remove it first.
+/// While a write runs, the signals that end a process first remove the files it made.
 mod cleanup {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
@@ -573,18 +689,24 @@ mod cleanup {
     ];
     /// The longest path the system calls accept, terminator included.
     const CAPACITY: usize = libc::PATH_MAX as usize;
-    static PATH: [AtomicU8; CAPACITY] = [const { AtomicU8::new(0) }; CAPACITY];
-    static ARMED: AtomicBool = AtomicBool::new(false);
+    /// A write makes at most three files: its journal, its temporary file and an empty file
+    /// holding the output's name.
+    const SLOTS: usize = 3;
+    static PATHS: [[AtomicU8; CAPACITY]; SLOTS] =
+        [const { [const { AtomicU8::new(0) }; CAPACITY] }; SLOTS];
+    static ARMED: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
 
     extern "C" fn remove_and_end(signal: libc::c_int) {
-        if ARMED.swap(false, Ordering::SeqCst) {
-            let mut path = [0u8; CAPACITY];
-            for (byte, slot) in path.iter_mut().zip(&PATH) {
-                *byte = slot.load(Ordering::Relaxed);
+        for (armed, stored) in ARMED.iter().zip(&PATHS) {
+            if armed.swap(false, Ordering::SeqCst) {
+                let mut path = [0u8; CAPACITY];
+                for (byte, slot) in path.iter_mut().zip(stored) {
+                    *byte = slot.load(Ordering::Relaxed);
+                }
+                // SAFETY: `path` is NUL-terminated (`add` writes the terminator), and unlink
+                // is async-signal-safe.
+                unsafe { libc::unlink(path.as_ptr().cast()) };
             }
-            // SAFETY: `path` is NUL-terminated (`point_at` writes the terminator), and unlink
-            // is async-signal-safe.
-            unsafe { libc::unlink(path.as_ptr().cast()) };
         }
         // SAFETY: restoring the default action and raising again are async-signal-safe; the
         // process then ends the way the signal would have ended it.
@@ -595,17 +717,21 @@ mod cleanup {
     }
 
     /// The handlers it replaced, restored when it drops. One write at a time: a second
-    /// guard would point the handlers at its own file.
+    /// guard would take over the slots.
     pub(super) struct Guard {
         previous: Vec<(libc::c_int, libc::sigaction)>,
+        used: usize,
     }
 
     impl Guard {
-        pub(super) fn arm(path: &Path) -> Guard {
+        pub(super) fn arm() -> Guard {
+            for armed in &ARMED {
+                armed.store(false, Ordering::SeqCst);
+            }
             let mut guard = Guard {
                 previous: Vec::new(),
+                used: 0,
             };
-            guard.point_at(path);
             for signal in SIGNALS {
                 // SAFETY: zeroed is a valid sigaction; sigaction reads `action` and writes `old`.
                 unsafe {
@@ -627,24 +753,31 @@ mod cleanup {
             guard
         }
 
-        /// Makes `path` the file a signal removes.
-        pub(super) fn point_at(&mut self, path: &Path) {
-            ARMED.store(false, Ordering::SeqCst);
+        /// Adds `path`, a file this write made, to those a signal removes.
+        pub(super) fn add(&mut self, path: &Path) {
             let bytes = path.as_os_str().as_bytes();
             // Longer paths, or ones with a NUL, cannot reach unlink at all.
-            if bytes.len() >= CAPACITY || bytes.contains(&0) {
+            if self.used == SLOTS || bytes.len() >= CAPACITY || bytes.contains(&0) {
                 return;
             }
-            for (slot, byte) in PATH.iter().zip(bytes.iter().chain([&0])) {
+            for (slot, byte) in PATHS[self.used].iter().zip(bytes.iter().chain([&0])) {
                 slot.store(*byte, Ordering::Relaxed);
             }
-            ARMED.store(true, Ordering::SeqCst);
+            ARMED[self.used].store(true, Ordering::SeqCst);
+            self.used += 1;
+        }
+
+        /// The output is in place: a signal now removes nothing.
+        pub(super) fn clear(&mut self) {
+            for armed in &ARMED {
+                armed.store(false, Ordering::SeqCst);
+            }
         }
     }
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            ARMED.store(false, Ordering::SeqCst);
+            self.clear();
             for (signal, old) in &self.previous {
                 // SAFETY: `old` is the action sigaction returned for this signal.
                 unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
@@ -685,24 +818,41 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// `AtomicOutput`: write the sibling `{path}.part`, then [`commit`](Self::commit) renames it
-/// over `path`. The partial file is removed whether or not the write succeeded.
+/// `AtomicOutput`: write a new temporary file beside the output, then
+/// [`commit`](Self::commit) renames it over `path`. The temporary file is created only if no
+/// file has its name, so the one it removes, whether or not the write succeeded, is its own;
+/// a journal in the state directory records it, so a later write removes it when this one is
+/// killed before it can.
 #[derive(Debug)]
 pub struct AtomicOutput {
     path: PathBuf,
     partial: PathBuf,
+    /// Held while the write lasts: dropping it ends the record.
+    _journal: Option<Journal>,
 }
 
 impl AtomicOutput {
-    /// Plans a write of `path` through `{path}.part`.
-    pub fn new(path: impl Into<PathBuf>) -> Self {
+    /// Plans a write of `path` through a new temporary file beside it, with the permissions a
+    /// newly created file gets.
+    pub fn new(ctx: &Ctx, path: impl Into<PathBuf>) -> Result<Self, GoatError> {
         let path = path.into();
-        let mut partial = path.clone().into_os_string();
-        partial.push(".part");
-        Self {
-            path,
-            partial: PathBuf::from(partial),
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf();
+        let journals = ctx.home().join(JOURNALS);
+        sweep(&journals);
+        let mut journal = Journal::open(&journals);
+        let (partial, _) = temporary_in(&directory, &path, 0o666)?;
+        if let Some(journal) = &mut journal {
+            journal.record(&partial);
         }
+        Ok(Self {
+            path,
+            partial,
+            _journal: journal,
+        })
     }
 
     /// The file to write.
@@ -724,8 +874,49 @@ impl AtomicOutput {
 
 impl Drop for AtomicOutput {
     fn drop(&mut self) {
-        // `unlink(missing_ok=True)`: after a commit there is nothing left to remove, and a
-        // failed cleanup must not hide the verb's own result.
+        // After a commit there is nothing left to remove, and a failed cleanup must not hide
+        // the verb's own result.
         let _ = fs::remove_file(&self.partial);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_write_removes_only_the_files_a_write_killed_outright_recorded() {
+        let home = tempfile::tempdir().expect("state directory");
+        let out = tempfile::tempdir().expect("output directory");
+        let ctx = Ctx::new(home.path());
+        // What a write killed outright leaves: its temporary file, and its journal unlocked.
+        let journals = home.path().join(JOURNALS);
+        let mut journal = Journal::open(&journals).expect("journal");
+        let (left, _) =
+            temporary_in(out.path(), &out.path().join("a.pdf"), 0o600).expect("temporary");
+        journal.record(&left);
+        // A recorded name that now holds another file: the user's, which stays.
+        let (replaced, _) =
+            temporary_in(out.path(), &out.path().join("b.pdf"), 0o600).expect("temporary");
+        journal.record(&replaced);
+        let record = fs::read(&journal.path).expect("journal bytes");
+        let journal_path = journal.path.clone();
+        drop(journal);
+        fs::create_dir_all(&journals).expect("journal directory");
+        fs::write(&journal_path, record).expect("unlocked journal");
+        fs::remove_file(&replaced).expect("remove");
+        fs::write(&replaced, b"the user's own file").expect("another file");
+        // Files that look like temporaries but no journal names: the user's.
+        let lookalikes = [".notes.2024-01-02.part", ".pdf-goat.99999999.0.part"];
+        for name in lookalikes {
+            fs::write(out.path().join(name), b"user data").expect("lookalike");
+        }
+        write_new(&ctx, &out.path().join("candidate.pdf"), b"complete").expect("publish");
+        assert!(!left.exists(), "the killed write's temporary file stays");
+        assert_eq!(fs::read(&replaced).expect("kept"), b"the user's own file");
+        for name in lookalikes {
+            assert!(out.path().join(name).exists(), "{name} was removed");
+        }
+        assert!(!journals.exists(), "journals left behind");
     }
 }

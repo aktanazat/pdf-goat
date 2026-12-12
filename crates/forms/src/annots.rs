@@ -665,16 +665,16 @@ fn stamp(matches: &ArgMatches, _: &Ctx) -> ResultMap {
     Ok(result)
 }
 
-fn highlight(matches: &ArgMatches, _: &Ctx) -> ResultMap {
-    markup(matches, "highlight")
+fn highlight(matches: &ArgMatches, ctx: &Ctx) -> ResultMap {
+    markup(matches, ctx, "highlight")
 }
-fn underline(matches: &ArgMatches, _: &Ctx) -> ResultMap {
-    markup(matches, "underline")
+fn underline(matches: &ArgMatches, ctx: &Ctx) -> ResultMap {
+    markup(matches, ctx, "underline")
 }
-fn strikeout(matches: &ArgMatches, _: &Ctx) -> ResultMap {
-    markup(matches, "strikeout")
+fn strikeout(matches: &ArgMatches, ctx: &Ctx) -> ResultMap {
+    markup(matches, ctx, "strikeout")
 }
-fn markup(matches: &ArgMatches, kind: &str) -> ResultMap {
+fn markup(matches: &ArgMatches, ctx: &Ctx, kind: &str) -> ResultMap {
     let (mut doc, source) = open(required::<String>(matches, "file")?, "pymupdf")?;
     let find = optional::<String>(matches, "find")?;
     let ink = color_arg(
@@ -783,7 +783,7 @@ fn markup(matches: &ArgMatches, kind: &str) -> ResultMap {
                 "annotated candidate lost pages when reopened",
             ));
         }
-        published = goat_common::paths::write_new(&path, reopened.source_bytes())?.warning();
+        published = goat_common::paths::write_new(ctx, &path, reopened.source_bytes())?.warning();
     } else {
         save(&doc, &path, true)?;
     }

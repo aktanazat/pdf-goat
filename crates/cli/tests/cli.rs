@@ -449,11 +449,12 @@ fn a_redaction_cut_short_leaves_nothing_at_the_output_and_can_run_again() {
 }
 
 /// A volume that can neither rename without replacing nor link (exFAT) still takes the
-/// output, written at its name, and the receipt says a write cut short there could leave a
-/// partial file; an existing output is still refused.
+/// output whole: an empty file of the write's own holds the name until the finished file is
+/// renamed over it, so no partial file ever has the output's name; an existing output is
+/// still refused.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_volume_without_exclusive_rename_or_links_takes_the_output_in_place() {
+fn a_volume_without_exclusive_rename_or_links_takes_the_output_whole() {
     struct Mounted<'a>(&'a Path);
     impl Drop for Mounted<'_> {
         fn drop(&mut self) {
@@ -508,14 +509,20 @@ fn a_volume_without_exclusive_rename_or_links_takes_the_output_in_place() {
     ];
     let (code, body) = run(home.path(), &args);
     assert_eq!(code, 0, "{body}");
+    let warnings: Vec<&str> = body["warnings"]
+        .as_array()
+        .expect("warnings")
+        .iter()
+        .filter_map(|warning| warning.as_str())
+        .collect();
     assert!(
-        body["warnings"]
-            .as_array()
-            .expect("warnings")
+        warnings
             .iter()
-            .any(|warning| warning
-                .as_str()
-                .is_some_and(|warning| warning.contains("written at its name directly"))),
+            .any(|warning| warning.contains("held the output's name")),
+        "{body}"
+    );
+    assert!(
+        !warnings.iter().any(|warning| warning.contains("partial")),
         "{body}"
     );
     let (code, opened) = run(home.path(), &["preflight", out.to_str().expect("path")]);

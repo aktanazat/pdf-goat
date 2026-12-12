@@ -202,14 +202,14 @@ fn read_source(path: &Path) -> Result<Vec<u8>, GoatError> {
     fs::read(path).map_err(|error| GoatError::os(&error, path))
 }
 
-/// Writes `data` through a `.part` sibling, as `AtomicOutput` does.
-fn write_output(out: &Path, data: &[u8]) -> Result<(), GoatError> {
-    let atomic = AtomicOutput::new(out);
+/// Writes `data` through a new temporary file beside `out`, as `AtomicOutput` does.
+fn write_output(ctx: &Ctx, out: &Path, data: &[u8]) -> Result<(), GoatError> {
+    let atomic = AtomicOutput::new(ctx, out)?;
     fs::write(atomic.partial(), data).map_err(|error| GoatError::os(&error, atomic.partial()))?;
     atomic.commit()
 }
 
-fn sec_sign(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn sec_sign(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let src = resolve(required::<String>(matches, "file")?)?;
     let src_text = src.to_string_lossy().into_owned();
     let out = match optional::<String>(matches, "output")? {
@@ -296,7 +296,7 @@ fn sec_sign(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, Goat
         ltv: http.as_ref().filter(|_| ltv),
     };
     let signed = sign::sign_document(read_source(&src)?, &request).map_err(GoatError::message)?;
-    write_output(&out, &signed.data)?;
+    write_output(ctx, &out, &signed.data)?;
     let pades_level = match (&signer, request.tsa.is_some(), signed.lta) {
         (Signer::Demo(_), _, _) => Value::Null,
         (Signer::Pades(_), false, _) => "B-B".into(),
@@ -409,7 +409,7 @@ fn sec_verify(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, Go
     Ok(result)
 }
 
-fn convert_ocr(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn convert_ocr(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let src = resolve(required::<String>(matches, "file")?)?;
     let src_text = src.to_string_lossy().into_owned();
     let out = match optional::<String>(matches, "output")? {
@@ -418,7 +418,7 @@ fn convert_ocr(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, G
     };
     let force = flag(matches, "force")?;
     let ocr = ocr::ocr_document(read_source(&src)?, force).map_err(GoatError::message)?;
-    write_output(&out, &ocr.data)?;
+    write_output(ctx, &out, &ocr.data)?;
     let mut result = Map::new();
     result.insert("verb".into(), "convert-ocr".into());
     result.insert("inputs".into(), Value::Array(vec![path_text(&src)]));
@@ -434,7 +434,7 @@ fn convert_ocr(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, G
     Ok(result)
 }
 
-fn convert_from_office(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn convert_from_office(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let src = resolve(required::<String>(matches, "file")?)?;
     let Some(office2pdf) = find_on_path("office2pdf") else {
         return Err(GoatError::message(
@@ -445,7 +445,7 @@ fn convert_from_office(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, V
         Some(output) => ensure_parent(output)?,
         None => ensure_parent(&src.with_extension("pdf").to_string_lossy())?,
     };
-    let atomic = AtomicOutput::new(&out);
+    let atomic = AtomicOutput::new(ctx, &out)?;
     let mut child = Process::new(&office2pdf)
         .arg(&src)
         .arg("-o")

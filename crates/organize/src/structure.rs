@@ -118,7 +118,7 @@ fn merge(matches: &ArgMatches, _ctx: &Ctx) -> Output {
 
 /// `split`: chunks of `--every` pages (at least one) as `{stem}_{NNN}.pdf` in
 /// `--outdir`, `{stem}_split` under the working directory by default.
-fn split(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn split(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let every = (*required::<i64>(matches, "every")?).max(1);
     let requested = optional::<String>(matches, "outdir")?.map(String::as_str);
@@ -133,7 +133,7 @@ fn split(matches: &ArgMatches, _ctx: &Ctx) -> Output {
         let mut chunk = Document::new();
         chunk.import_pages(&pdf, &pages, 0).map_err(pdf_error)?;
         let out = outdir.join(format!("{stem}_{:03}.pdf", part + 1));
-        save_atomic(&out, |partial| open::save_qpdf_new(&chunk, partial))?;
+        save_atomic(ctx, &out, |partial| open::save_qpdf_new(&chunk, partial))?;
         outputs.push(display(&out));
     }
     let parts = outputs.len();
@@ -145,7 +145,7 @@ fn split(matches: &ArgMatches, _ctx: &Ctx) -> Output {
 
 /// `extract`: the `--pages` selection, in the order and with the repeats given, as a
 /// new document.
-fn extract(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn extract(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let out = out_path(matches, &src, "extract")?;
     let pdf = open::load(&src, Lib::PikePdf)?;
@@ -153,14 +153,16 @@ fn extract(matches: &ArgMatches, _ctx: &Ctx) -> Output {
     let pages = parse_pages(required::<String>(matches, "pages")?, count)?;
     let mut extracted = Document::new();
     extracted.import_pages(&pdf, &pages, 0).map_err(pdf_error)?;
-    save_atomic(&out, |partial| open::save_qpdf_new(&extracted, partial))?;
+    save_atomic(ctx, &out, |partial| {
+        open::save_qpdf_new(&extracted, partial)
+    })?;
     let mut map = result("extract", vec![display(&src)], vec![display(&out)]);
     map.insert("pages".to_owned(), one_based(&pages));
     Ok(map)
 }
 
 /// `delete`: remove the `--pages` selection; removing every page is refused.
-fn delete(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn delete(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let out = out_path(matches, &src, "deleted")?;
     let mut doc = open::load(&src, Lib::PyMuPdf)?;
@@ -177,7 +179,7 @@ fn delete(matches: &ArgMatches, _ctx: &Ctx) -> Output {
         }
         delete_pages(&mut doc, &dropped)?;
     }
-    save_atomic(&out, |partial| open::save_mupdf(&doc, partial))?;
+    save_atomic(ctx, &out, |partial| open::save_mupdf(&doc, partial))?;
     let mut map = result("delete", vec![display(&src)], vec![display(&out)]);
     map.insert("deleted_pages".to_owned(), one_based(&dropped));
     map.insert(
@@ -275,7 +277,7 @@ fn link_page(doc: &Document, annot: &Object) -> Result<Option<i64>, GoatError> {
 }
 
 /// `reorder`: the `--order` pages first, then every other page in its original order.
-fn reorder(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn reorder(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let out = out_path(matches, &src, "reordered")?;
     let mut doc = open::load(&src, Lib::PyMuPdf)?;
@@ -297,7 +299,7 @@ fn reorder(matches: &ArgMatches, _ctx: &Ctx) -> Output {
     }
     permute(&mut doc, &order)?;
     crate::select::cleanup(&mut doc)?;
-    save_atomic(&out, |partial| open::save_mupdf(&doc, partial))?;
+    save_atomic(ctx, &out, |partial| open::save_mupdf(&doc, partial))?;
     let mut map = result("reorder", vec![display(&src)], vec![display(&out)]);
     map.insert("order".to_owned(), one_based(&order));
     Ok(map)
