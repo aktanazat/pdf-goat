@@ -119,18 +119,22 @@ pub(crate) fn subset_type1(program: &[u8], names: &[&str]) -> Result<Type1Progra
     plain.push(b'\n');
     plain.extend_from_slice(&private[end..]);
     plain.push(b'\n');
-    let encrypted = eexec(&plain);
-    let mut trailer = Vec::with_capacity(8 * 65 + 12);
+    Ok(assemble(clear, &eexec(&plain)))
+}
+
+/// A Type 1 program from its clear-text part and its encrypted private part, closed by the 512
+/// zeros and `cleartomark` the format ends with.
+fn assemble(mut data: Vec<u8>, encrypted: &[u8]) -> Type1Program {
+    let clear = data.len();
+    data.reserve(encrypted.len() + 8 * 65 + 12);
+    data.extend_from_slice(encrypted);
     for _ in 0..8 {
-        trailer.extend_from_slice(&[b'0'; 64]);
-        trailer.push(b'\n');
+        data.extend_from_slice(&[b'0'; 64]);
+        data.push(b'\n');
     }
-    trailer.extend_from_slice(b"cleartomark\n");
-    let lengths = [clear.len(), encrypted.len(), trailer.len()];
-    let mut data = clear;
-    data.extend(encrypted);
-    data.extend(trailer);
-    Ok(Type1Program { data, lengths })
+    data.extend_from_slice(b"cleartomark\n");
+    let lengths = [clear, encrypted.len(), data.len() - clear - encrypted.len()];
+    Type1Program { data, lengths }
 }
 
 /// `program` without the `dup <code> /<name> put` entries of its cleartext encoding that
@@ -574,23 +578,9 @@ pub(crate) fn renumber_type1(
         clear.extend_from_slice(b" eexec");
     }
     clear.push(b'\n');
-    let assemble = |clear: &[u8]| {
-        let encrypted = eexec(&plain);
-        let mut trailer = Vec::with_capacity(8 * 65 + 12);
-        for _ in 0..8 {
-            trailer.extend_from_slice(&[b'0'; 64]);
-            trailer.push(b'\n');
-        }
-        trailer.extend_from_slice(b"cleartomark\n");
-        let lengths = [clear.len(), encrypted.len(), trailer.len()];
-        let mut data = clear.to_vec();
-        data.extend(encrypted);
-        data.extend(trailer);
-        Type1Program { data, lengths }
-    };
-    let built = assemble(&clear);
+    let encrypted = eexec(&plain);
     // The bounding box over the glyphs the program now has.
-    let font = Font::parse(built.data.clone())?;
+    let font = Font::parse(assemble(clear.clone(), &encrypted).data)?;
     let mut bbox: Option<[f32; 4]> = None;
     for gid in 0..font.num_glyphs() {
         if let Some(b) = font.glyph_bounds(gid)? {
@@ -617,7 +607,7 @@ pub(crate) fn renumber_type1(
         .iter()
         .map(|entry| String::from_utf8_lossy(entry.name).into_owned())
         .collect();
-    Ok((assemble(&clear), names))
+    Ok((assemble(clear, &encrypted), names))
 }
 
 /// `names` and the base and accent glyphs their `seac` composites name.
