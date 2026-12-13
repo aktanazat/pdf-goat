@@ -670,7 +670,10 @@ impl Document {
 
     /// An object changed: where a chain of references ends may have changed with it.
     fn forget_chains(&mut self) {
-        let chains = self.chains.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let chains = self
+            .chains
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
         if !chains.is_empty() {
             *chains = HashMap::new();
         }

@@ -122,7 +122,7 @@ fn audio(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatErro
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(voice) = voice.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(voice) = voice.filter(|s| !s.is_empty()) {
         command.arg("-v").arg(voice);
     }
     let mut child = command.spawn().map_err(|e| GoatError::os_unnamed(&e))?;
