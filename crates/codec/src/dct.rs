@@ -256,11 +256,22 @@ pub fn decode_dct(data: &[u8], params: &DctParams) -> Result<DctImage> {
         _ => ColorTransform::CMYK,
     };
 
+    // jpeg-decoder's buffers, claimed while it decodes: the samples it returns, one plane per
+    // component padded to whole 16-pixel blocks, and a progressive JPEG's 16-bit coefficients
+    // for each of those.
+    let samples = u64::from(info.width) * u64::from(info.height) * u64::from(info.components);
+    let padded = u64::from(info.width.next_multiple_of(16))
+        * u64::from(info.height.next_multiple_of(16))
+        * u64::from(info.components);
+    let coefficients = if info.progressive { 2 * padded } else { 0 };
+    let _claim = pdf_host::memory::claim(samples + padded + coefficients).map_err(|shortfall| {
+        CodecError::limit(
+            CODEC,
+            format!("a {}x{} image {shortfall}", info.width, info.height),
+        )
+    })?;
     let mut decoder = jpeg_decoder::Decoder::new(data);
-    // jpeg-decoder's own buffers may take what memory is available now.
-    decoder.set_max_decoding_buffer_size(
-        usize::try_from(pdf_host::memory::available()).unwrap_or(usize::MAX),
-    );
+    decoder.set_max_decoding_buffer_size(usize::try_from(samples).unwrap_or(usize::MAX));
     if info.components > 1 {
         decoder.set_color_transform(transform);
     }

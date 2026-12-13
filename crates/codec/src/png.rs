@@ -180,14 +180,7 @@ fn parse(data: &[u8], want_idat: bool) -> Result<Parsed> {
                     && body.len() > nul + 2
                     && body[nul + 1] == 0
                 {
-                    let compressed = &body[nul + 2..];
-                    // A profile may inflate to as much as the memory available holds.
-                    let room = usize::try_from(pdf_host::memory::available()).unwrap_or(usize::MAX);
-                    if let Ok(profile) =
-                        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed, room)
-                    {
-                        info.icc_profile = Some(profile);
-                    }
+                    info.icc_profile = inflate_profile(&body[nul + 2..]);
                 }
             }
             b"IDAT" => {
@@ -726,6 +719,34 @@ impl Crc32 {
 
     fn finish(self) -> u32 {
         self.0 ^ 0xFFFF_FFFF
+    }
+}
+
+/// An iCCP chunk's zlib-compressed profile, inflated while the memory available holds each
+/// doubling of it; `None` when it is damaged or memory runs short, as for a missing profile.
+fn inflate_profile(compressed: &[u8]) -> Option<Vec<u8>> {
+    use miniz_oxide::inflate::stream::{InflateState, inflate};
+    use miniz_oxide::{DataFormat, MZFlush, MZStatus};
+
+    let mut state = InflateState::new_boxed(DataFormat::Zlib);
+    let mut profile = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut input = compressed;
+    loop {
+        let result = inflate(&mut state, input, &mut chunk, MZFlush::None);
+        input = input.get(result.bytes_consumed..).unwrap_or(&[]);
+        let needed = profile.len() + result.bytes_written;
+        if needed > profile.capacity() {
+            let target = needed.max(profile.capacity().saturating_mul(2));
+            pdf_host::memory::check((target - profile.capacity()) as u64).ok()?;
+            profile.reserve_exact(target - profile.len());
+        }
+        profile.extend_from_slice(&chunk[..result.bytes_written]);
+        match result.status {
+            Ok(MZStatus::StreamEnd) => return Some(profile),
+            Ok(MZStatus::Ok) if result.bytes_consumed > 0 || result.bytes_written > 0 => {}
+            _ => return None,
+        }
     }
 }
 
