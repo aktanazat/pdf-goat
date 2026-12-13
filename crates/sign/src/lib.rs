@@ -585,44 +585,141 @@ fn converted(mut child: Child, output: &Path, stall: Duration) -> io::Result<Opt
     let Some(status) = status else {
         return Ok(None);
     };
-    let mut warnings = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut last_err = None;
-    for line in io::BufRead::split(io::BufReader::new(stderr), b'\n') {
-        let line = String::from_utf8_lossy(&line?).into_owned();
-        if let Some(warning) = line.strip_prefix("Warning: ")
-            && seen.insert(warning.to_owned())
-        {
-            if seen.len().is_power_of_two() {
-                pdf_host::memory::check_items(seen.len() as u64, (2 * warning.len()) as u64)
-                    .map_err(|shortfall| {
-                        io::Error::other(format!("office2pdf's warnings {shortfall}"))
-                    })?;
-            }
-            warnings.push(warning.to_owned());
-        }
-        if !line.trim().is_empty() {
-            last_err = Some(line);
-        }
-    }
-    let last_line = match last_err {
+    let warnings = distinct_warnings(&stderr)?;
+    let last_line = match last_line(&stderr)? {
         Some(line) => line,
-        None => {
-            let mut last_out = String::new();
-            for line in io::BufRead::split(io::BufReader::new(stdout), b'\n') {
-                let line = String::from_utf8_lossy(&line?).into_owned();
-                if !line.trim().is_empty() {
-                    last_out = line;
-                }
-            }
-            last_out
-        }
+        None => last_line(&stdout)?.unwrap_or_default(),
     };
     Ok(Some(Converted {
         status,
         last_line,
         warnings,
     }))
+}
+
+/// Each distinct `Warning: ` line of the spool `file`, in order, read a chunk at a time: only
+/// the warnings are kept, each as it grows while the memory available holds it.
+fn distinct_warnings(mut file: &fs::File) -> io::Result<Vec<String>> {
+    const PREFIX: &[u8] = b"Warning: ";
+    let short = |shortfall| io::Error::other(format!("office2pdf's warnings {shortfall}"));
+    file.seek(io::SeekFrom::Start(0))?;
+    let mut warnings = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // The line's first bytes, until they tell whether it is a warning, and the warning's text.
+    let mut head = Vec::with_capacity(PREFIX.len());
+    let mut text: Option<Vec<u8>> = None;
+    let mut finish = |text: Option<Vec<u8>>| -> io::Result<()> {
+        let Some(text) = text else { return Ok(()) };
+        let warning = String::from_utf8(text)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        if seen.contains(&warning) {
+            return Ok(());
+        }
+        if (seen.len() + 1).is_power_of_two() {
+            pdf_host::memory::check_items(seen.len() as u64 + 1, (2 * warning.len()) as u64)
+                .map_err(short)?;
+        }
+        seen.insert(warning.clone());
+        warnings.push(warning);
+        Ok(())
+    };
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        for piece in chunk[..read].split_inclusive(|&byte| byte == b'\n') {
+            let (body, ends) = match piece.split_last() {
+                Some((b'\n', body)) => (body, true),
+                _ => (piece, false),
+            };
+            match &mut text {
+                Some(text) => {
+                    let grown = (text.len() + body.len()) as u64;
+                    if grown.ilog2() != (text.len() as u64).max(1).ilog2() {
+                        pdf_host::memory::check(grown).map_err(short)?;
+                    }
+                    text.extend_from_slice(body);
+                }
+                None if head.len() < PREFIX.len() => {
+                    let take = body.len().min(PREFIX.len() - head.len());
+                    head.extend_from_slice(&body[..take]);
+                    if head == PREFIX {
+                        text = Some(body[take..].to_vec());
+                    }
+                }
+                None => {}
+            }
+            if ends {
+                finish(text.take())?;
+                head.clear();
+            }
+        }
+    }
+    finish(text)?;
+    Ok(warnings)
+}
+
+/// The last line of the spool `file` that is not blank, found by reading back from its end and
+/// read whole when the memory available holds it, or `None`.
+fn last_line(mut file: &fs::File) -> io::Result<Option<String>> {
+    let mut end = file.seek(io::SeekFrom::End(0))?;
+    let mut chunk = vec![0u8; 64 * 1024];
+    // Back from the end: past blank lines to the last line with something on it, then to the
+    // line break before it.
+    let mut line_end = None;
+    let mut start = 0;
+    'back: while end > 0 {
+        let from = end.saturating_sub(chunk.len() as u64);
+        let bytes = &mut chunk[..(end - from) as usize];
+        file.seek(io::SeekFrom::Start(from))?;
+        file.read_exact(bytes)?;
+        for (at, &byte) in bytes.iter().enumerate().rev() {
+            let position = from + at as u64;
+            match (line_end, byte) {
+                (Some(_), b'\n') => {
+                    start = position + 1;
+                    break 'back;
+                }
+                (None, b'\n') => {}
+                (None, byte) if !byte.is_ascii_whitespace() => {
+                    // The line runs to its line break, or to the end of the file.
+                    line_end = Some(next_break(file, position)?);
+                }
+                _ => {}
+            }
+        }
+        end = from;
+    }
+    let Some(line_end) = line_end else {
+        return Ok(None);
+    };
+    pdf_host::memory::check(line_end - start)
+        .map_err(|shortfall| io::Error::other(format!("office2pdf's last message {shortfall}")))?;
+    let mut line = vec![0u8; (line_end - start) as usize];
+    file.seek(io::SeekFrom::Start(start))?;
+    file.read_exact(&mut line)?;
+    Ok(Some(String::from_utf8(line).unwrap_or_else(|error| {
+        String::from_utf8_lossy(error.as_bytes()).into_owned()
+    })))
+}
+
+/// Where the line holding byte `at` of `file` ends: at its line break, or the end of the file.
+fn next_break(mut file: &fs::File, at: u64) -> io::Result<u64> {
+    file.seek(io::SeekFrom::Start(at))?;
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut position = at;
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(position);
+        }
+        if let Some(found) = chunk[..read].iter().position(|&byte| byte == b'\n') {
+            return Ok(position + found as u64);
+        }
+        position += read as u64;
+    }
 }
 
 /// The first of `path`'s siblings `<stem>-2.<ext>`, `<stem>-3.<ext>`, … that nothing has the
@@ -782,6 +879,39 @@ mod tests {
         .expect("finishes");
         assert_eq!(done.warnings, ["font substituted", "image skipped"]);
         assert_eq!(done.last_line, "Warning: image skipped");
+    }
+
+    #[test]
+    fn a_converters_messages_are_read_in_pieces_whatever_their_length() {
+        // A line longer than any piece read, a warning that starts at the end of one piece and
+        // ends in the next (the spool is read 64 KiB at a time), the same warning again, then
+        // blank lines: the warning once, and the last line with something on it.
+        let directory = tempfile::tempdir().expect("directory");
+        let done = finished(
+            "head -c 200000 /dev/zero | tr '\\0' x >&2; echo >&2; \
+             head -c 62138 /dev/zero | tr '\\0' y >&2; echo >&2; \
+             echo 'Warning: font substituted' >&2; echo 'Warning: font substituted' >&2; \
+             printf 'last words\\r\\n\\n  \\n' >&2; exit 1",
+            &directory.path().join("out.pdf"),
+            Duration::from_secs(30),
+        )
+        .expect("finishes");
+        assert_eq!(done.warnings, ["font substituted"]);
+        assert_eq!(done.last_line, "last words\r");
+        assert!(!done.status.success());
+    }
+
+    #[test]
+    fn a_converter_silent_on_stderr_is_quoted_from_stdout() {
+        let directory = tempfile::tempdir().expect("directory");
+        let done = finished(
+            "head -c 100000 /dev/zero | tr '\\0' z; printf '\\nconverted 3 pages\\n\\n'",
+            &directory.path().join("out.pdf"),
+            Duration::from_secs(30),
+        )
+        .expect("finishes");
+        assert!(done.warnings.is_empty());
+        assert_eq!(done.last_line, "converted 3 pages");
     }
 
     #[test]
