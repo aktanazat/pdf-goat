@@ -94,12 +94,6 @@ fn preset(name: &str) -> Preset {
     }
 }
 
-fn file_size(path: &Path) -> Result<u64, GoatError> {
-    Ok(std::fs::metadata(path)
-        .map_err(|error| GoatError::os(&error, path))?
-        .len())
-}
-
 /// `round(new / orig, 3) if orig else None`.
 fn ratio(new: u64, orig: u64) -> Value {
     if orig == 0 {
@@ -236,36 +230,30 @@ fn shrink(opened: &mut doc::Opened, preset: Preset) -> Result<Option<Vec<u8>>, G
         .map_err(doc::pdf_error)
 }
 
-/// Publishes `smaller` at `out` when it is smaller than the source's `original` bytes, and a
-/// copy of the source otherwise. Returns the size published and whether it is the copy.
+/// Publishes `smaller` at `out` when it is smaller than the source, and the source's bytes,
+/// as they were read, otherwise. Returns the size published and whether it is the source.
 fn publish_smaller(
     ctx: &Ctx,
     opened: &doc::Opened,
     out: &str,
     smaller: Option<Vec<u8>>,
-    original: u64,
 ) -> Result<(u64, bool), GoatError> {
-    match smaller {
-        Some(bytes) if (bytes.len() as u64) < original => {
-            paths::write_new(ctx, Path::new(out), paths::Access::Default, &bytes)?;
-            Ok((bytes.len() as u64, false))
-        }
-        _ => {
-            let mut output = paths::Output::new(ctx, out, paths::Access::Default)?;
-            output.copy_from(&opened.path)?;
-            output.publish(ctx)?;
-            Ok((original, true))
-        }
-    }
+    let original = opened.doc.source_bytes();
+    let (bytes, kept) = match &smaller {
+        Some(bytes) if bytes.len() < original.len() => (bytes.as_slice(), false),
+        _ => (original, true),
+    };
+    paths::write_new(ctx, Path::new(out), paths::Access::Default, bytes)?;
+    Ok((bytes.len() as u64, kept))
 }
 
 fn compress(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let mut opened = doc::open(required::<String>(matches, "file")?, Lib::PikePdf)?;
     let out = doc::output_path(matches, &opened.display(), "compressed")?;
     let level = required::<String>(matches, "level")?;
-    let orig = file_size(&opened.path)?;
+    let orig = opened.doc.source_bytes().len() as u64;
     let smaller = shrink(&mut opened, preset(level))?;
-    let (new, kept_original) = publish_smaller(ctx, &opened, &out, smaller, orig)?;
+    let (new, kept_original) = publish_smaller(ctx, &opened, &out, smaller)?;
     let mut result = doc::result("compress", opened.inputs(), vec![out]);
     result.insert("original_bytes".to_owned(), json!(orig));
     result.insert("compressed_bytes".to_owned(), json!(new));
@@ -291,9 +279,9 @@ fn reduce(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatErr
     })?;
     let out = doc::output_path(matches, &opened.display(), "reduced")?;
     let name = required::<String>(matches, "preset")?.clone();
-    let orig = file_size(&opened.path)?;
+    let orig = opened.doc.source_bytes().len() as u64;
     let smaller = shrink(&mut opened, preset(&name))?;
-    let (new, _) = publish_smaller(ctx, &opened, &out, smaller, orig)?;
+    let (new, _) = publish_smaller(ctx, &opened, &out, smaller)?;
     let mut result = doc::result("optimize-reduce", opened.inputs(), vec![out]);
     result.insert("preset".to_owned(), Value::String(name));
     result.insert("original_bytes".to_owned(), json!(orig));
