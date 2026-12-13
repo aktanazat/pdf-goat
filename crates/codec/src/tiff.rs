@@ -4,6 +4,8 @@
 //! photometrics at 1–16 bits; horizontal predictor; FillOrder 2;
 //! multi-page files; resolution and ICC tags.
 
+use std::collections::HashSet;
+
 use crate::ccitt::{CcittParams, decode_ccitt};
 use crate::dct::{DctParams, decode_dct};
 use crate::error::{CodecError, Result, check_dimensions};
@@ -58,33 +60,78 @@ pub struct TiffPageInfo {
     pub icc_profile: Option<Vec<u8>>,
 }
 
-fn page_ifd(data: &[u8], page: u32) -> Result<Ifd> {
-    let (le, mut offset) = read_header(CODEC, data)?;
-    let mut ifd = read_ifd(CODEC, data, offset, le)?;
-    for _ in 0..page {
-        if ifd.next == 0 {
-            return Err(CodecError::invalid(
-                CODEC,
-                format!("page {page} does not exist"),
-            ));
-        }
-        offset = ifd.next;
-        ifd = read_ifd(CODEC, data, offset, le)?;
-    }
-    Ok(ifd)
+/// The pages of a TIFF file. Each page's IFD is read once, the first time a page at or
+/// past it is asked for, so reading every page walks the chain of IFDs once.
+pub struct TiffPages<'a> {
+    data: &'a [u8],
+    little_endian: bool,
+    /// The IFDs read so far, in chain order.
+    ifds: Vec<Ifd>,
+    /// Where the next unread IFD starts; 0 once the chain has ended.
+    next: u32,
+    /// Offsets already read: a chain that comes back to one ends there.
+    seen: HashSet<u32>,
 }
 
-/// Counts the pages (IFDs) in the file, stopping at loops.
-pub fn tiff_page_count(data: &[u8]) -> Result<u32> {
-    let (le, mut offset) = read_header(CODEC, data)?;
-    let mut count = 0u32;
-    let mut seen = std::collections::HashSet::new();
-    while offset != 0 && seen.insert(offset) {
-        let ifd = read_ifd(CODEC, data, offset, le)?;
-        count += 1;
-        offset = ifd.next;
+impl<'a> TiffPages<'a> {
+    /// Reads the header of `data`; no page is read yet.
+    pub fn new(data: &'a [u8]) -> Result<TiffPages<'a>> {
+        let (little_endian, first) = read_header(CODEC, data)?;
+        Ok(TiffPages {
+            data,
+            little_endian,
+            ifds: Vec::new(),
+            next: first,
+            seen: HashSet::new(),
+        })
     }
-    Ok(count)
+
+    /// The number of pages, stopping at a loop in the chain.
+    pub fn count(&mut self) -> Result<u32> {
+        self.read_to(usize::MAX)?;
+        Ok(u32::try_from(self.ifds.len()).unwrap_or(u32::MAX))
+    }
+
+    /// The tags of page `page` (0-based).
+    pub fn info(&mut self, page: u32) -> Result<TiffPageInfo> {
+        let data = self.data;
+        info_from(data, self.ifd(page)?)
+    }
+
+    /// The raw Group 4 strip of page `page` when the page is a single-strip,
+    /// uncompressed-layout CCITT T.6 bilevel image with photometric 0 or 1; `None` when it
+    /// is anything else.
+    pub fn group4_strip(&mut self, page: u32) -> Result<Option<Group4Strip>> {
+        let data = self.data;
+        group4_strip(data, self.ifd(page)?)
+    }
+
+    /// Decodes page `page` (0-based). Bilevel pages come back as 1-bit gray with 1 =
+    /// white regardless of photometric; palette pages as indexed with an 8-bit RGB
+    /// palette; gray and RGB keep 8 or 16 bits (sub-byte gray stays packed); CMYK pages
+    /// are 8-bit [`PixelLayout::Cmyk`]; an alpha extra sample makes gray+alpha or RGBA.
+    pub fn decode(&mut self, page: u32) -> Result<DecodedImage> {
+        let data = self.data;
+        decode(data, self.ifd(page)?)
+    }
+
+    fn ifd(&mut self, page: u32) -> Result<&Ifd> {
+        let index = usize::try_from(page).unwrap_or(usize::MAX);
+        self.read_to(index)?;
+        self.ifds
+            .get(index)
+            .ok_or_else(|| CodecError::invalid(CODEC, format!("page {page} does not exist")))
+    }
+
+    /// Reads IFDs until page `index` is read or the chain ends.
+    fn read_to(&mut self, index: usize) -> Result<()> {
+        while self.ifds.len() <= index && self.next != 0 && self.seen.insert(self.next) {
+            let ifd = read_ifd(CODEC, self.data, self.next, self.little_endian)?;
+            self.next = ifd.next;
+            self.ifds.push(ifd);
+        }
+        Ok(())
+    }
 }
 
 fn info_from(data: &[u8], ifd: &Ifd) -> Result<TiffPageInfo> {
@@ -135,12 +182,6 @@ fn info_from(data: &[u8], ifd: &Ifd) -> Result<TiffPageInfo> {
     })
 }
 
-/// Reads the tags of page `page` (0-based).
-pub fn tiff_page_info(data: &[u8], page: u32) -> Result<TiffPageInfo> {
-    let ifd = page_ifd(data, page)?;
-    info_from(data, &ifd)
-}
-
 /// A single-strip Group 4 page whose bytes can be embedded as-is with
 /// `CCITTFaxDecode` (`/K -1`), the way img2pdf does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,12 +195,8 @@ pub struct Group4Strip {
     pub white_is_zero: bool,
 }
 
-/// Returns the raw Group 4 strip of page `page` when the page is a
-/// single-strip, uncompressed-layout CCITT T.6 bilevel image with
-/// photometric 0 or 1; `None` when it is anything else.
-pub fn tiff_group4_strip(data: &[u8], page: u32) -> Result<Option<Group4Strip>> {
-    let ifd = page_ifd(data, page)?;
-    let info = info_from(data, &ifd)?;
+fn group4_strip(data: &[u8], ifd: &Ifd) -> Result<Option<Group4Strip>> {
+    let info = info_from(data, ifd)?;
     if info.compression != 4
         || info.bits_per_sample != 1
         || info.samples_per_pixel != 1
@@ -190,14 +227,8 @@ pub fn tiff_group4_strip(data: &[u8], page: u32) -> Result<Option<Group4Strip>> 
     }))
 }
 
-/// Decodes page `page` (0-based). Bilevel pages come back as 1-bit gray with
-/// 1 = white regardless of photometric; palette pages as indexed with an
-/// 8-bit RGB palette; gray and RGB keep 8 or 16 bits (sub-byte gray stays
-/// packed); CMYK pages are 8-bit [`PixelLayout::Cmyk`]; an alpha extra
-/// sample makes gray+alpha or RGBA.
-pub fn decode_tiff(data: &[u8], page: u32) -> Result<DecodedImage> {
-    let ifd = page_ifd(data, page)?;
-    let info = info_from(data, &ifd)?;
+fn decode(data: &[u8], ifd: &Ifd) -> Result<DecodedImage> {
+    let info = info_from(data, ifd)?;
     let (width, height) = (info.width, info.height);
     let spp = usize::from(info.samples_per_pixel);
     let bits = info.bits_per_sample;
@@ -802,6 +833,78 @@ mod tests {
     use super::test_encoder::{Tag, build_tiff, long, lzw_literal, packbits, short};
     use super::*;
     use crate::ccitt::encode_ccitt_g4;
+    use crate::ifd::IFD_READS;
+
+    fn decode_tiff(tiff: &[u8], page: u32) -> Result<DecodedImage> {
+        TiffPages::new(tiff)?.decode(page)
+    }
+
+    fn tiff_page_count(tiff: &[u8]) -> Result<u32> {
+        TiffPages::new(tiff)?.count()
+    }
+
+    fn tiff_page_info(tiff: &[u8], page: u32) -> Result<TiffPageInfo> {
+        TiffPages::new(tiff)?.info(page)
+    }
+
+    fn tiff_group4_strip(tiff: &[u8], page: u32) -> Result<Option<Group4Strip>> {
+        TiffPages::new(tiff)?.group4_strip(page)
+    }
+
+    /// `pages` one-pixel gray pages, each with its own IFD and all sharing one strip byte.
+    fn one_pixel_pages(pages: u32) -> Vec<u8> {
+        let entries = |next: u32| -> Vec<u8> {
+            let mut ifd = 9u16.to_le_bytes().to_vec();
+            for (tag, kind, value) in [
+                (TAG_WIDTH, 4u16, 1u32),
+                (TAG_HEIGHT, 4, 1),
+                (TAG_BITS_PER_SAMPLE, 3, 8),
+                (TAG_COMPRESSION, 3, 1),
+                (TAG_PHOTOMETRIC, 3, 1),
+                (TAG_STRIP_OFFSETS, 4, 8),
+                (TAG_SAMPLES_PER_PIXEL, 3, 1),
+                (TAG_ROWS_PER_STRIP, 4, 1),
+                (TAG_STRIP_BYTE_COUNTS, 4, 1),
+            ] {
+                ifd.extend_from_slice(&tag.to_le_bytes());
+                ifd.extend_from_slice(&kind.to_le_bytes());
+                ifd.extend_from_slice(&1u32.to_le_bytes());
+                ifd.extend_from_slice(&value.to_le_bytes());
+            }
+            ifd.extend_from_slice(&next.to_le_bytes());
+            ifd
+        };
+        let mut tiff = b"II*\0".to_vec();
+        tiff.extend_from_slice(&10u32.to_le_bytes());
+        tiff.extend_from_slice(&[0x80, 0]);
+        for page in 0..pages {
+            let next = if page + 1 == pages {
+                0
+            } else {
+                10 + 114 * (page + 1)
+            };
+            tiff.extend(entries(next));
+        }
+        tiff
+    }
+
+    #[test]
+    fn reading_every_page_reads_each_ifd_once() {
+        // Two hundred pages read the way from-images reads them: the count, then each
+        // page's tags, Group 4 strip and pixels. Each lookup used to walk the chain from
+        // the first IFD, 60,500 reads in all; now every IFD is read once.
+        let tiff = one_pixel_pages(200);
+        IFD_READS.with(|reads| reads.set(0));
+        let mut pages = TiffPages::new(&tiff).unwrap();
+        let count = pages.count().unwrap();
+        for page in 0..count {
+            assert_eq!(pages.info(page).unwrap().width, 1);
+            assert!(pages.group4_strip(page).unwrap().is_none());
+            assert_eq!(pages.decode(page).unwrap().data, [0x80]);
+        }
+        assert_eq!(count, 200);
+        assert_eq!(IFD_READS.with(std::cell::Cell::get), 200);
+    }
 
     fn base_tags(
         width: u32,

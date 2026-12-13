@@ -172,8 +172,9 @@ pub fn probe_image_file(data: &[u8]) -> Result<ImageProbe> {
             probe_from_decoded(format, &img, 1)
         }
         ImageFormat::Tiff => {
-            let info = tiff::tiff_page_info(data, 0)?;
-            let pages = tiff::tiff_page_count(data)?;
+            let mut tiff = tiff::TiffPages::new(data)?;
+            let info = tiff.info(0)?;
+            let pages = tiff.count()?;
             let channels = match info.photometric {
                 2 | 6 => 3,
                 5 => 4,
@@ -318,7 +319,7 @@ pub fn decode_image_file(data: &[u8], page: u32) -> Result<DecodedImage> {
         }
         ImageFormat::Gif => gif::decode_gif(data, page),
         ImageFormat::Bmp => bmp::decode_bmp(data),
-        ImageFormat::Tiff => tiff::decode_tiff(data, page),
+        ImageFormat::Tiff => tiff::TiffPages::new(data)?.decode(page),
         ImageFormat::WebP => webp::decode_webp(data),
         ImageFormat::Pnm => pnm::decode_pnm(data),
         ImageFormat::Jbig2 => {

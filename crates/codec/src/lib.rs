@@ -36,6 +36,4 @@ pub use jbig2::{decode_jbig2, decode_jbig2_file, is_jbig2_file};
 pub use jpeg_enc::{JpegColor, encode_jpeg};
 pub use jpx::{JpxColorSpace, JpxImage, JpxInfo, decode_jpx, is_jpx, jpx_info};
 pub use png::{PngColor, PngInfo, decode_png, encode_png, is_png, png_info};
-pub use tiff::{
-    Group4Strip, TiffPageInfo, decode_tiff, tiff_group4_strip, tiff_page_count, tiff_page_info,
-};
+pub use tiff::{Group4Strip, TiffPageInfo, TiffPages};

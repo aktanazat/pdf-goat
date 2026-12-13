@@ -77,8 +77,16 @@ pub(crate) fn read_u32(data: &[u8], at: usize, le: bool) -> Option<u32> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// IFDs read, for the tests that bound how often a file's directories are read.
+    pub(crate) static IFD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Reads the IFD at `offset`.
 pub(crate) fn read_ifd(codec: &'static str, data: &[u8], offset: u32, le: bool) -> Result<Ifd> {
+    #[cfg(test)]
+    IFD_READS.with(|reads| reads.set(reads.get() + 1));
     let at = offset as usize;
     let count = read_u16(data, at, le)
         .ok_or_else(|| CodecError::malformed(codec, format!("IFD offset {offset} out of range")))?;

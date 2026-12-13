@@ -6,10 +6,9 @@ use std::path::Path;
 use goat_common::GoatError;
 use goat_common::py::repr_str;
 use pdf_codec::{
-    CodecError, DecodedImage, ImageFormat, PdfColorSpace, PixelLayout, PngColor, decode_image_file,
-    decode_png, decode_tiff, detect_format, encode_ccitt_g4, encode_png, icc_color_space,
+    CodecError, DecodedImage, ImageFormat, PdfColorSpace, PixelLayout, PngColor, TiffPages,
+    decode_image_file, decode_png, detect_format, encode_ccitt_g4, encode_png, icc_color_space,
     jpeg_passthrough, jpx_info, jpx_passthrough, png_info, png_passthrough, round_dpi,
-    tiff_group4_strip, tiff_page_count, tiff_page_info,
 };
 use pdf_core::filters::flate_encode;
 use pdf_core::{Dict, Document, Object, PdfDate, PdfString, SaveOptions, Stream};
@@ -120,7 +119,9 @@ fn normalize(path: &Path) -> Result<Normalized, GoatError> {
         ImageFormat::Jpeg2000 => (jpx_info(&data).map_err(image_error)?.has_alpha, None),
         ImageFormat::Gif => (true, None),
         ImageFormat::Tiff => {
-            let info = tiff_page_info(&data, 0).map_err(image_error)?;
+            let info = TiffPages::new(&data)
+                .and_then(|mut pages| pages.info(0))
+                .map_err(image_error)?;
             let color = match info.photometric {
                 2 | 6 => 3,
                 5 => 4,
@@ -313,20 +314,17 @@ fn tiff_frames(
     mut first: Option<DecodedImage>,
     frames: &mut Vec<Frame>,
 ) -> Result<(), GoatError> {
-    if tiff_page_info(data, 0)
-        .map_err(image_error)?
-        .bits_per_sample
-        > 8
-    {
+    let mut tiff = TiffPages::new(data).map_err(image_error)?;
+    if tiff.info(0).map_err(image_error)?.bits_per_sample > 8 {
         return Err(GoatError::value_error(
             "PIL is unable to preserve more than 8 bits per sample",
         ));
     }
-    let pages = tiff_page_count(data).map_err(image_error)?;
+    let pages = tiff.count().map_err(image_error)?;
     for page in 0..pages {
-        let info = tiff_page_info(data, page).map_err(image_error)?;
+        let info = tiff.info(page).map_err(image_error)?;
         let dpi = round_dpi(info.dpi, DEFAULT_DPI);
-        if let Some(strip) = tiff_group4_strip(data, page).map_err(image_error)? {
+        if let Some(strip) = tiff.group4_strip(page).map_err(image_error)? {
             frames.push(Frame {
                 width: strip.width,
                 height: strip.height,
@@ -345,7 +343,7 @@ fn tiff_frames(
         }
         let image = match first.take() {
             Some(image) if page == 0 => image,
-            _ => decode_tiff(data, page).map_err(image_error)?,
+            _ => tiff.decode(page).map_err(image_error)?,
         };
         frames.push(pillow_frame(image, dpi, None, false)?);
     }
