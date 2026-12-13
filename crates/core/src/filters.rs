@@ -12,9 +12,6 @@ use crate::error::{Error, Result};
 use crate::lexer::is_whitespace;
 use crate::object::{Dict, Name, Object};
 
-/// Default bound on the decoded size of one stream: 512 MiB.
-pub const DEFAULT_DECODE_LIMIT: usize = 512 << 20;
-
 /// The result of running a stream's filter chain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedStream {
