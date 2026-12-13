@@ -3341,6 +3341,64 @@ fn find_fails_when_a_page_shows_text_in_a_font_it_cannot_read() {
     );
 }
 
+/// A page showing the secret and an unrelated line, with an image whose samples cannot be
+/// decoded placed at `place`, the lower left corner of a 100 pt square in page space (the
+/// secret's region, `1:90,240,400,290` from the top, spans 502 to 552 from the bottom).
+fn page_with_a_damaged_image(dir: &Path, place: &str) -> (String, String) {
+    let mut pdf = one_page();
+    let image = pdf.stream(
+        "/Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceGray \
+         /BitsPerComponent 8 /Filter /FlateDecode",
+        b"not a deflate stream",
+    );
+    let mut content = format!("q 100 0 0 100 {place} cm /Im Do Q ").into_bytes();
+    content.extend_from_slice(b"BT /F1 24 Tf 100 520 Td (SECRET-DEEP) Tj ET ");
+    content.extend_from_slice(UNRELATED);
+    let content = pdf.stream("", &content);
+    pdf.finish(
+        &dir.join("damaged-image.pdf"),
+        &format!(
+            "/Contents {content} 0 R /Resources << /Font << /F1 4 0 R >> \
+             /XObject << /Im {image} 0 R >> >>"
+        ),
+        "",
+    )
+}
+
+#[test]
+fn find_redacts_beside_an_image_it_cannot_read() {
+    // The image cannot hold words, so every word can still be found: the secret goes and the
+    // image stays as it was. A page with any unreadable image used to refuse.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (src, _) = page_with_a_damaged_image(dir.path(), "450 50");
+    let result = run(dir.path(), &["redact", &src, "--find", "SECRET-DEEP"]).expect("redact");
+    assert_eq!(hits(&result), 1);
+    let doc = Document::open(output(&result)).expect("redacted PDF");
+    assert_eq!(words(&doc), ["unrelated-visible-line"]);
+    assert_streams_omit(&doc, b"SECRET");
+}
+
+#[test]
+fn a_region_refuses_an_image_it_cannot_read_only_where_the_image_meets_it() {
+    // Away from the region the image cannot change what the region shows; over it, what the
+    // image draws there cannot be checked, so nothing is written.
+    let away = tempfile::tempdir().expect("tempdir");
+    let (src, digest) = page_with_a_damaged_image(away.path(), "450 50");
+    let result = redact_regions(away.path(), &src, &digest, &["1:90,240,400,290"]).expect("redact");
+    let doc = Document::open(output(&result)).expect("redacted PDF");
+    assert_eq!(words(&doc), ["unrelated-visible-line"]);
+    let over = tempfile::tempdir().expect("tempdir");
+    let (src, digest) = page_with_a_damaged_image(over.path(), "150 480");
+    let error = redact_regions(over.path(), &src, &digest, &["1:90,240,400,290"])
+        .expect_err("an image over the region that cannot be read");
+    assert!(error.to_string().contains("the image "), "{error}");
+    assert_eq!(
+        fs::read_dir(over.path()).expect("list").count(),
+        1,
+        "nothing written"
+    );
+}
+
 #[test]
 fn an_image_only_a_removed_type3_glyph_drew_leaves_the_file() {
     // Glyph a of a Type 3 font draws an image, glyph b a bar; the page shows both, and the

@@ -124,8 +124,12 @@ is named in `warnings`. `redact` refuses a document with XFA form data, with
 draws cannot be read whole: a damaged image, font, pattern, shading, soft mask or
 Type 3 glyph procedure, or content nested deeper than the stack or larger than
 the memory available holds, because what that part draws cannot be checked
-against the regions. `--find` refuses the same way when a page shows text in a
-font it cannot read, since then not every match can be found.
+against the regions. A damaged image, which fills the square its transform
+places, and a damaged shading painted with `sh`, which fills the clip, are
+refused only when that area meets a region; elsewhere they stay as they are.
+`--find` refuses the same way when a page shows text in a font or Type 3 glyph
+procedure it cannot read, since then not every match can be found; an image it
+cannot read holds no words and does not stop it.
 Region removal uses the glyph, image-sample, path, hidden-content, soft-mask and
 nested form rewriter; it is not a black-overlay substitute. The glyphs removed
 between two kept ones leave one displacement or move, written in the units in

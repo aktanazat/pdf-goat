@@ -13,7 +13,7 @@ use pdf_interp::{
     FormCall, FormEvent, Glyph, GlyphPos, GroupEvent, ImageEvent, ImageMaskEvent, InterpError,
     LineCap, LineJoin, Paint, Path, PdfImage, Provenance, RunOptions, Shading, ShadingEvent,
     SoftMask, StrokeEvent, StrokeStyle, TextRun, TilingPaint, Type3GlyphEvent, UnreadEvent,
-    unrotated_transform,
+    Unreadable, unrotated_transform,
 };
 
 use crate::path_redact::Pen;
@@ -296,6 +296,20 @@ impl Device for Probe {
     }
 }
 
+/// Whether content `event` reports it could not read may draw in `rect`: an image fills only the
+/// unit square its CTM places and a shading painted with `sh` only the clip, `clip`; where
+/// anything else would draw is not known.
+fn may_reach(event: &UnreadEvent<'_>, clip: Rect, rect: Rect) -> bool {
+    match event.what {
+        Unreadable::Image => image_redact::intersects(event.ctm, rect),
+        Unreadable::Shading => meets(clip, rect),
+        Unreadable::Pattern
+        | Unreadable::Font
+        | Unreadable::GlyphProcedure
+        | Unreadable::SoftMask => true,
+    }
+}
+
 /// Why a redaction stops at content `event` reports it could not read: what that content
 /// draws, where, cannot be checked.
 pub(crate) fn unreadable(event: &UnreadEvent<'_>) -> EditError {
@@ -523,7 +537,13 @@ impl Device for Collector<'_> {
     }
 
     fn unread(&mut self, event: &UnreadEvent<'_>) {
-        self.error.get_or_insert_with(|| unreadable(event));
+        if self
+            .rects
+            .iter()
+            .any(|&rect| may_reach(event, self.clips.current(), rect))
+        {
+            self.error.get_or_insert_with(|| unreadable(event));
+        }
     }
 }
 
@@ -2604,7 +2624,13 @@ impl Device for Checker<'_> {
     }
 
     fn unread(&mut self, event: &UnreadEvent<'_>) {
-        self.report(unreadable(event));
+        if self
+            .rects
+            .iter()
+            .any(|&rect| may_reach(event, self.clips.current(), rect))
+        {
+            self.report(unreadable(event));
+        }
     }
 }
 

@@ -553,7 +553,7 @@ impl<'r, 'd> Engine<'r, 'd> {
     fn unread(
         &self,
         device: &mut dyn Device,
-        what: &'static str,
+        what: Unreadable,
         object: Option<ObjRef>,
         reason: &str,
     ) {
@@ -561,6 +561,7 @@ impl<'r, 'd> Engine<'r, 'd> {
             what,
             object,
             reason,
+            ctm: self.state.ctm,
             source: &self.source,
         });
     }
@@ -1012,7 +1013,7 @@ impl<'r, 'd> Engine<'r, 'd> {
                     let o = self.resource(b"Font", name).unwrap_or(Object::Null);
                     let LoadedFont { font: f, unread } = self.run.font(&o, self.resources())?;
                     if let Some(reason) = unread {
-                        self.unread(device, "font", o.as_reference(), &reason);
+                        self.unread(device, Unreadable::Font, o.as_reference(), &reason);
                     }
                     self.state.text.font = Some(if self.type3_fonts.contains(&f.id()) {
                         Arc::new(font::fallback(FONT_ID.fetch_add(1, Ordering::Relaxed)))
@@ -1120,7 +1121,7 @@ impl<'r, 'd> Engine<'r, 'd> {
                         )? {
                             Read::Value(pattern) => Some(pattern),
                             Read::Unread(reason) => {
-                                self.unread(device, "pattern", o.as_reference(), reason);
+                                self.unread(device, Unreadable::Pattern, o.as_reference(), reason);
                                 None
                             }
                         },
@@ -1241,7 +1242,7 @@ impl<'r, 'd> Engine<'r, 'd> {
                         }),
                         None => self.unread(
                             device,
-                            "shading",
+                            Unreadable::Shading,
                             o.as_reference(),
                             "it is not a shading this reader can draw",
                         ),
@@ -1480,7 +1481,7 @@ impl<'r, 'd> Engine<'r, 'd> {
                     Some(stream) => self.type3_glyph(&font, glyph, proc.object, stream, device)?,
                     None => self.unread(
                         device,
-                        "glyph procedure",
+                        Unreadable::GlyphProcedure,
                         (proc.object.num != 0).then_some(proc.object),
                         "its /CharProcs entry is not a stream",
                     ),
@@ -1586,7 +1587,7 @@ impl<'r, 'd> Engine<'r, 'd> {
                 Ok(image) => image,
                 Err(error) if error.is_fatal() => return Err(error),
                 Err(error) => {
-                    self.unread(device, "image", id, &error.to_string());
+                    self.unread(device, Unreadable::Image, id, &error.to_string());
                     return Ok(());
                 }
             };
@@ -1819,7 +1820,7 @@ impl<'r, 'd> Engine<'r, 'd> {
                         Read::Unread(reason) => {
                             self.unread(
                                 device,
-                                "soft mask",
+                                Unreadable::SoftMask,
                                 d.get(b"SMask").and_then(Object::as_reference),
                                 reason,
                             );
@@ -1849,7 +1850,7 @@ impl<'r, 'd> Engine<'r, 'd> {
                     {
                         let LoadedFont { font, unread } = self.run.font(o, self.resources())?;
                         if let Some(reason) = unread {
-                            self.unread(device, "font", o.as_reference(), &reason);
+                            self.unread(device, Unreadable::Font, o.as_reference(), &reason);
                         }
                         self.state.text.font = Some(font);
                         self.state.text.size =

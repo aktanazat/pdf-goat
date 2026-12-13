@@ -565,7 +565,7 @@ impl<'a> StextDevice<'a> {
 
 impl Device for StextDevice<'_> {
     fn unread(&mut self, event: &UnreadEvent<'_>) {
-        if self.options.contains(TextFlags::ALL_CONTENT) {
+        if self.options.contains(TextFlags::ALL_CONTENT) && event.what.draws_text() {
             self.error.get_or_insert_with(|| {
                 crate::TextError::Interp(format!("the page's words cannot all be found: {event}"))
             });

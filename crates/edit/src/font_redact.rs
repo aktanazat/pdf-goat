@@ -45,7 +45,7 @@ use pdf_font::{BaseEncoding, Encoding, Font, FontKind, Selection, ToUnicodeMap};
 use pdf_interp::{
     Brush, ContentSource, Device, FillEvent, FontSubtype, GlyphPos, GroupEvent, ImageEvent,
     ImageMaskEvent, InterpError, Interpreter, Paint, Path, PathEl, RunOptions, ShadingEvent,
-    SoftMask, StrokeEvent, TextRun, UnreadEvent,
+    SoftMask, StrokeEvent, TextRun, UnreadEvent, Unreadable,
 };
 
 use crate::EditError;
@@ -201,8 +201,12 @@ impl Usage<'_> {
 }
 
 impl Device for Usage<'_> {
-    /// Content that cannot be read may show glyphs this reading would miss.
+    /// Content that cannot be read may show glyphs this reading would miss; an image or a
+    /// shading shows none.
     fn unread(&mut self, event: &UnreadEvent<'_>) {
+        if matches!(event.what, Unreadable::Image | Unreadable::Shading) {
+            return;
+        }
         self.error
             .get_or_insert_with(|| InterpError::Pdf(pdf_core::Error::Invalid(event.to_string())));
     }

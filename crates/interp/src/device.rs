@@ -77,15 +77,50 @@ pub trait Device {
     fn unread(&mut self, _event: &UnreadEvent<'_>) {}
 }
 
+/// What [`Device::unread`] reports could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unreadable {
+    Pattern,
+    /// A shading painted with `sh`, which fills the clip.
+    Shading,
+    /// An image, which fills the unit square the CTM places.
+    Image,
+    Font,
+    /// A Type 3 glyph procedure.
+    GlyphProcedure,
+    SoftMask,
+}
+
+impl Unreadable {
+    /// Whether it draws text: a font, or a Type 3 glyph's procedure.
+    pub fn draws_text(self) -> bool {
+        matches!(self, Unreadable::Font | Unreadable::GlyphProcedure)
+    }
+}
+
+impl fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Unreadable::Pattern => "pattern",
+            Unreadable::Shading => "shading",
+            Unreadable::Image => "image",
+            Unreadable::Font => "font",
+            Unreadable::GlyphProcedure => "glyph procedure",
+            Unreadable::SoftMask => "soft mask",
+        })
+    }
+}
+
 /// Content [`Device::unread`] reports.
 #[derive(Clone, Copy, Debug)]
 pub struct UnreadEvent<'a> {
-    /// What it is: `pattern`, `shading`, `image`, `font`, `glyph procedure` or `soft mask`.
-    pub what: &'static str,
+    pub what: Unreadable,
     /// Its object, when it has one.
     pub object: Option<ObjRef>,
     /// Why it could not be read.
     pub reason: &'a str,
+    /// The CTM in force where it was used.
+    pub ctm: Matrix,
     /// The operation that used it.
     pub source: &'a Provenance,
 }

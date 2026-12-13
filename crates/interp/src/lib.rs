@@ -33,7 +33,7 @@ pub use device::{
     AnnotationEvent, BlendMode, Brush, ClipEvent, ClipOrigin, ContentSource, Device, FillEvent,
     FormCall, FormEvent, Glyph, GlyphPos, GlyphText, GroupEvent, ImageEvent, ImageMaskEvent,
     MarkedContentEvent, Paint, Provenance, Quad, Rgb, ShadingEvent, StrokeEvent, TextRun,
-    Type3GlyphEvent, UnreadEvent,
+    Type3GlyphEvent, UnreadEvent, Unreadable,
 };
 pub use font::{FontFlags, FontSubtype, GlyphOutline, PdfFont};
 pub use image::{AlphaChannel, ColorFamily, ImagePixels, ImageSamples, PdfImage, StencilPixels};

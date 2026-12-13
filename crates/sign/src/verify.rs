@@ -795,7 +795,11 @@ fn unsigned_changes(
         .flat_map(|section| section.defined.iter().map(|id| id.num))
         .collect();
     let mut seen = HashSet::new();
-    let mut pending: Vec<Object> = signed.trailer().iter().map(|(_, value)| value.clone()).collect();
+    let mut pending: Vec<Object> = signed
+        .trailer()
+        .iter()
+        .map(|(_, value)| value.clone())
+        .collect();
     while let Some(object) = pending.pop() {
         match object {
             Object::Reference(id) => {
@@ -1502,11 +1506,7 @@ mod tests {
             + signature.find("/Contents <").expect("contents")
             + "/Contents ".len();
         let end = start + RESERVED + 2;
-        let range = format!(
-            "[{:010} {start:010} {end:010} {:010}]",
-            0,
-            out.len() - end
-        );
+        let range = format!("[{:010} {start:010} {end:010} {:010}]", 0, out.len() - end);
         let placeholder = b"[0000000000 0000000000 0000000000 0000000000]";
         let at = out
             .windows(placeholder.len())

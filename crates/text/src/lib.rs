@@ -66,9 +66,9 @@ impl TextFlags {
     pub const PRESERVE_SPANS: u32 = 32;
     pub const MEDIABOX_CLIP: u32 = 64;
     pub const CID_FOR_UNKNOWN_UNICODE: u32 = 128;
-    /// Fail when the page draws content that cannot be read (a damaged font, pattern, image,
-    /// glyph procedure or soft mask), so the words are every word the page can show. Not a
-    /// PyMuPDF flag.
+    /// Fail when the page draws text that cannot be read (a damaged font or Type 3 glyph
+    /// procedure), so the words are every word the page can show; an image or other content
+    /// that cannot be read shows no words. Not a PyMuPDF flag.
     pub const ALL_CONTENT: u32 = 1 << 16;
 
     /// PyMuPDF `TEXTFLAGS_TEXT`.
@@ -327,8 +327,8 @@ pub fn page_words(doc: &Document, index: usize) -> Result<WordColumns, TextError
     Ok(word_columns(&page.words()))
 }
 
-/// [`page_words`], failing instead when the page draws content that cannot be read: a
-/// caller that must find every word the page can show, as redaction must, cannot pass over it.
+/// [`page_words`], failing instead when the page draws text that cannot be read: a caller that
+/// must find every word the page can show, as redaction must, cannot pass over it.
 pub fn every_page_word(doc: &Document, index: usize) -> Result<WordColumns, TextError> {
     let flags = TextFlags::WORDS.without(TextFlags::PRESERVE_LIGATURES);
     let page = extract_page(doc, index, TextFlags(flags.0 | TextFlags::ALL_CONTENT))?;

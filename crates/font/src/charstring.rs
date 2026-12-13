@@ -386,7 +386,10 @@ impl Machine<'_, '_> {
                 + self.stack.len() * size_of::<f64>()
                 + size_of::<(Entry, usize)>()
                 + entry.stack.capacity() * size_of::<u64>()
-                + entry.transient.as_ref().map_or(0, |_| size_of::<[u64; 32]>()),
+                + entry
+                    .transient
+                    .as_ref()
+                    .map_or(0, |_| size_of::<[u64; 32]>()),
         )?;
         let id = self.effects.len();
         self.effects.push(Effect {
