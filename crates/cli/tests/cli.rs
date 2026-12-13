@@ -1347,6 +1347,58 @@ fn ocr_that_runs_long_reports_progress_and_sigterm_leaves_nothing() {
 }
 
 #[test]
+fn the_text_say_reads_aloud_never_sits_in_a_file() {
+    // `say` gets the text on its standard input: a file holding the document's text in the
+    // temporary directory outlived a kill. This `say` writes what its temporary directory
+    // held while it ran, then the text it was given.
+    let home = home();
+    let tools = home.path().join("tools");
+    let scratch = home.path().join("tmp");
+    std::fs::create_dir(&tools).expect("directory");
+    std::fs::create_dir(&scratch).expect("directory");
+    let script = tools.join("say");
+    std::fs::write(
+        &script,
+        "#!/bin/sh
+out=\nfrom=\nwhile [ $# -gt 0 ]; do case \"$1\" in -o) out=$2; shift 2;; \
+         -f) from=$2; shift 2;; *) shift;; esac; done
+\
+         { echo \"held: $(ls -A \"$TMPDIR\")\"; if [ \"$from\" = - ]; then cat; else cat \"$from\"; fi; } \
+         > \"$out\"
+",
+    )
+    .expect("script");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    }
+    let input = two_pages(home.path());
+    let out = home.path().join("spoken.aiff");
+    let path = format!(
+        "{}:{}",
+        tools.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_pdf-goat"))
+        .args(["--agent", "convert", "audio"])
+        .arg(&input)
+        .arg("-o")
+        .arg(&out)
+        .env("PDF_GOAT_HOME", home.path())
+        .env("PATH", path)
+        .env("TMPDIR", &scratch)
+        .output()
+        .expect("run pdf-goat");
+    let body: Value = serde_json::from_slice(&output.stdout).expect("JSON on stdout");
+    assert_eq!(body["ok"], true, "{body}");
+    let spoken = std::fs::read_to_string(&out).expect("output");
+    assert_eq!(
+        spoken,
+        "held: \nthe first page of the fixture\n\nthe second page of the fixture"
+    );
+}
+
+#[test]
 fn a_failing_say_is_quoted_whole() {
     // `say` fails with 300 characters of messages: the error used to keep the first 200.
     let home = home();

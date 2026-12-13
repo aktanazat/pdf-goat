@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command as Process;
+use std::process::{Command as Process, Stdio};
 
 use clap::{Arg, ArgMatches, Command};
 use goat_common::args::{optional, required};
@@ -109,28 +109,31 @@ fn audio(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatErro
     if text.is_empty() {
         return Err(GoatError::message("no extractable text to read aloud"));
     }
-    let mut input = tempfile::Builder::new()
-        .suffix(".txt")
-        .tempfile()
-        .map_err(|e| GoatError::os_unnamed(&e))?;
-    input
-        .write_all(text.as_bytes())
-        .map_err(|e| GoatError::os(&e, input.path()))?;
-    input.flush().map_err(|e| GoatError::os(&e, input.path()))?;
     let voice = optional::<String>(matches, "voice")?;
     // `say` picks the audio format from the name it writes to.
     let output = Output::named_like(ctx, &out, Access::Default)?;
+    // The text goes to `say` through a pipe: a file holding it would outlive a kill.
     let mut command = Process::new(say);
     command
         .arg("-o")
         .arg(output.temporary())
         .arg("-f")
-        .arg(input.path());
-    if let Some(voice) = voice.filter(|s| !s.is_empty()) {
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(voice) = voice.as_deref().filter(|s| !s.is_empty()) {
         command.arg("-v").arg(voice);
     }
-    let result = command.output().map_err(|e| GoatError::os_unnamed(&e))?;
-    drop(input);
+    let mut child = command.spawn().map_err(|e| GoatError::os_unnamed(&e))?;
+    let stdin = child.stdin.take();
+    let (result, fed) = std::thread::scope(|scope| {
+        let feeding =
+            scope.spawn(|| stdin.map_or(Ok(()), |mut stdin| stdin.write_all(text.as_bytes())));
+        let result = child.wait_with_output();
+        (result, feeding.join())
+    });
+    let result = result.map_err(|e| GoatError::os_unnamed(&e))?;
     let written = fs::metadata(output.temporary()).is_ok_and(|meta| meta.len() > 0);
     if !result.status.success() || !written {
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -138,6 +141,12 @@ fn audio(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatErro
             "say failed: {}",
             goat_common::py::strip(&stderr)
         )));
+    }
+    // `say` succeeded on part of the text only if the pipe broke before all of it went in.
+    match fed {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(GoatError::os_unnamed(&error)),
+        Err(_) => return Err(GoatError::message("the text could not be passed to say")),
     }
     let mut duration = None;
     if let Some(afinfo) = on_path("afinfo") {

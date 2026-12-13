@@ -23,9 +23,9 @@ pdf-meaning = { workspace = true }
 # Python dicts keep insertion order; every JSON object the CLI prints must too.
 serde_json = { version = "1.0.151", features = ["preserve_order"] }
 sha2 = "0.10.9"
-tempfile = "3.27.0"
 unicode-ident = "1.0.24"
 unicode_names2 = "4.0.0"
 
 [dev-dependencies]
 goat-fixtures = { workspace = true }
+tempfile = "3.27.0"

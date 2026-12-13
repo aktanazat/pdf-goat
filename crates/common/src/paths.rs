@@ -762,19 +762,79 @@ enum Record {
     Made,
     /// The empty file the write is about to create at an output's own name.
     Reserve,
+    /// A [`WorkDir`] about to be created, at a name no one else's directory has.
+    Folder,
     /// A name the write's create found taken, or could not create: not the write's file.
     Taken,
 }
 
 impl Record {
-    const ALL: [Record; 3] = [Record::Made, Record::Reserve, Record::Taken];
+    const ALL: [Record; 4] = [Record::Made, Record::Reserve, Record::Folder, Record::Taken];
 
     fn word(self) -> &'static str {
         match self {
             Record::Made => "made",
             Record::Reserve => "reserve",
+            Record::Folder => "folder",
             Record::Taken => "taken",
         }
+    }
+}
+
+/// A directory a command works in, at `{prefix}{token}` in a parent directory, `token` sixteen
+/// random hex digits: removed with what it holds when dropped, and recorded in a journal like
+/// an [`Output`]'s temporary file, so a command killed outright (SIGKILL) leaves it to the
+/// next command to remove.
+#[derive(Debug)]
+pub struct WorkDir {
+    path: PathBuf,
+    /// Held while the directory lasts; dropped after it is removed.
+    _journal: Option<Journal>,
+}
+
+impl WorkDir {
+    pub fn new(ctx: &Ctx, parent: &Path, prefix: &str) -> Result<WorkDir, GoatError> {
+        use std::hash::{BuildHasher, Hasher};
+        use std::os::unix::fs::DirBuilderExt;
+
+        let journals = ctx.home().join(JOURNALS);
+        sweep(&journals);
+        let mut journal = Journal::open(&journals);
+        loop {
+            let token = std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish();
+            let path = parent.join(format!("{prefix}{token:016x}"));
+            if let Some(journal) = journal.as_mut() {
+                journal.record(Record::Folder, &path);
+            }
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    return Ok(WorkDir {
+                        path,
+                        _journal: journal,
+                    });
+                }
+                Err(error) => {
+                    if let Some(journal) = journal.as_mut() {
+                        journal.record(Record::Taken, &path);
+                    }
+                    if error.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(GoatError::os(&error, parent));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -915,6 +975,13 @@ fn sweep(directory: &Path) {
                     Record::Made => !taken,
                     Record::Reserve => {
                         !taken && fs::symlink_metadata(recorded).is_ok_and(|meta| meta.len() == 0)
+                    }
+                    Record::Folder => {
+                        if !taken && fs::symlink_metadata(recorded).is_ok_and(|meta| meta.is_dir())
+                        {
+                            let _ = fs::remove_dir_all(recorded);
+                        }
+                        false
                     }
                     Record::Taken => false,
                 };
@@ -1233,6 +1300,41 @@ mod tests {
         for name in lookalikes {
             assert!(out.path().join(name).exists(), "{name} was removed");
         }
+        assert!(!journals.exists(), "journals left behind");
+    }
+
+    #[test]
+    fn a_work_directory_a_kill_left_goes_with_the_next_command() {
+        let home = tempfile::tempdir().expect("state directory");
+        let parent = tempfile::tempdir().expect("parent directory");
+        let ctx = Ctx::new(home.path());
+        let journals = home.path().join(JOURNALS);
+        // Dropped, a work directory goes with what it holds.
+        let done = WorkDir::new(&ctx, parent.path(), ".pdf-goat-office-").expect("work");
+        fs::write(done.path().join("input.docx"), b"the user's document").expect("input");
+        let done_path = done.path().to_path_buf();
+        drop(done);
+        assert!(!done_path.exists(), "a dropped work directory stays");
+        // Killed outright, it stays until the next command; a directory of the user's that
+        // looks like one stays for good.
+        let work = WorkDir::new(&ctx, parent.path(), ".pdf-goat-office-").expect("work");
+        fs::create_dir(work.path().join("profile")).expect("profile");
+        fs::write(work.path().join("input.docx"), b"the user's document").expect("input");
+        let left = work.path().to_path_buf();
+        let lookalike = parent.path().join(".pdf-goat-office-0123456789abcdef");
+        fs::create_dir(&lookalike).expect("lookalike");
+        let mut work = std::mem::ManuallyDrop::new(work);
+        killed(work._journal.take().expect("journal"), &journals);
+        assert!(left.exists());
+        write_new(
+            &ctx,
+            &parent.path().join("next.pdf"),
+            Access::Owner,
+            b"next",
+        )
+        .expect("the next command");
+        assert!(!left.exists(), "the killed command's work directory stays");
+        assert!(lookalike.exists(), "the user's directory was removed");
         assert!(!journals.exists(), "journals left behind");
     }
 

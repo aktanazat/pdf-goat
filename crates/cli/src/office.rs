@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 
 use clap::{Arg, ArgGroup, ArgMatches, Command};
 use goat_common::args::{int_value, optional, required};
-use goat_common::paths::{Access, Output, exists, mkdir_parents, new_output, resolve, suffix};
+use goat_common::paths::{
+    Access, Output, WorkDir, exists, mkdir_parents, new_output, resolve, suffix,
+};
 use goat_common::py::{json_compact, str_value, strip};
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use serde_json::{Map, Value};
 use signal_hook::SigId;
 use signal_hook::consts::SIGTERM;
-use tempfile::TempDir;
 
 const SOFFICE: &str = "/Applications/LibreOffice.app/Contents/MacOS/soffice";
 const WORKER: &str = include_str!("../resources/office_worker.py");
@@ -211,7 +212,7 @@ fn run_office(ctx: &Ctx, job: &Job<'_>) -> Result<Map<String, Value>, Stopped> {
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let _signal = SignalGuard::register(&cancelled)?;
-    let work = temp_dir("pdf-goat-office-", Path::new("/private/var/tmp"))?;
+    let work = WorkDir::new(ctx, Path::new("/private/var/tmp"), "pdf-goat-office-")?;
     let url = match (job.source, job.kind) {
         (Some(source), _) => {
             let snapshot = work
@@ -233,7 +234,7 @@ fn run_office(ctx: &Ctx, job: &Job<'_>) -> Result<Map<String, Value>, Stopped> {
     let staging = match job.output {
         Some(output) => {
             let parent = output.parent().unwrap_or(Path::new("/"));
-            let staging = temp_dir(".pdf-goat-office-", parent)?;
+            let staging = WorkDir::new(ctx, parent, ".pdf-goat-office-")?;
             let staged = staging.path().join(output.file_name().unwrap_or_default());
             Some((staging, staged))
         }
@@ -336,15 +337,6 @@ fn run_office(ctx: &Ctx, job: &Job<'_>) -> Result<Map<String, Value>, Stopped> {
         published.publish(ctx)?;
     }
     Ok(receipt)
-}
-
-/// `tempfile.TemporaryDirectory(prefix=..., dir=...)`.
-fn temp_dir(prefix: &str, parent: &Path) -> Result<TempDir, GoatError> {
-    tempfile::Builder::new()
-        .prefix(prefix)
-        .rand_bytes(8)
-        .tempdir_in(parent)
-        .map_err(|error| GoatError::os(&error, parent))
 }
 
 /// `os.path.samefile`: the same device and inode.

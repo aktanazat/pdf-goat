@@ -238,6 +238,10 @@ running at that moment, such as the pages `render` writes at once. The next
 command, whatever it is, removes what a run killed outright left: its temporary
 files, whose random names no other file has, and an empty file holding a
 destination's name while it is still empty, so the same command can run again.
+The `office` jobs' working directory (a copy of the input, LibreOffice's profile
+and log) and the directory LibreOffice writes the output into are recorded the
+same way and removed whole. `convert audio` passes the text to `say` through a
+pipe, so no file holds it.
 Names, not inodes, identify the files, because exFAT gives a file a new inode when
 it is written. A journal an earlier version wrote names files by device and inode;
 such a file is removed only while it is still that file. Nothing else is ever
