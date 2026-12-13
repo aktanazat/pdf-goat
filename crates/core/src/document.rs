@@ -91,6 +91,10 @@ pub struct Document {
     /// Object streams found while reconstructing, indexed once decryptable.
     pending_objstms: Vec<u32>,
     cache: RwLock<HashMap<u32, Arc<Object>>>,
+    /// For each object holding a reference on a chain of references followed before, the
+    /// object the chain ends at: following it again goes there at once, so a chain named many
+    /// times is walked once.
+    chains: RwLock<HashMap<u32, u32>>,
     pub(crate) changes: BTreeMap<u32, Change>,
     pub(crate) next_num: u32,
     pub(crate) security: Option<Security>,
@@ -129,6 +133,7 @@ impl Document {
             repaired: false,
             pending_objstms: Vec::new(),
             cache: RwLock::new(HashMap::new()),
+            chains: RwLock::new(HashMap::new()),
             changes: BTreeMap::new(),
             next_num: 1,
             security: None,
@@ -273,6 +278,7 @@ impl Document {
             cache.remove(&num);
             self.xref.insert(num, entry);
         }
+        self.forget_chains();
         for (key, value) in section.trailer {
             if is_trailer_key(&key) {
                 self.trailer.insert(key, value);
@@ -650,7 +656,24 @@ impl Document {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.forget_chains();
         self.invalidate_pages();
+    }
+
+    fn chains_read(&self) -> RwLockReadGuard<'_, HashMap<u32, u32>> {
+        self.chains.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn chains_write(&self) -> RwLockWriteGuard<'_, HashMap<u32, u32>> {
+        self.chains.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// An object changed: where a chain of references ends may have changed with it.
+    fn forget_chains(&mut self) {
+        let chains = self.chains.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if !chains.is_empty() {
+            *chains = HashMap::new();
+        }
     }
 
     pub(crate) fn invalidate_pages(&mut self) {
@@ -667,6 +690,8 @@ impl Document {
         num: u32,
         outer: Option<&Loading<'_>>,
     ) -> Result<Option<Arc<Object>>> {
+        #[cfg(test)]
+        OBJECTS_FETCHED.with(|fetched| fetched.set(fetched.get() + 1));
         if Loading::includes(outer, num) {
             return Err(Error::invalid(format!(
                 "object {num} cannot be loaded: loading it needs itself"
@@ -869,19 +894,31 @@ impl Document {
         let Object::Reference(start) = object else {
             return Ok(object.clone());
         };
-        let mut id = *start;
+        let mut num = start.num;
         let mut followed = HashSet::new();
-        while followed.insert(id.num) {
-            match self.fetch(id.num, outer)? {
-                None => return Ok(Object::Null),
-                Some(found) => match found.as_ref() {
-                    Object::Reference(next) => id = *next,
-                    other => return Ok(other.clone()),
-                },
+        // The objects holding references on the way, which then end where this chain does.
+        let mut walked = Vec::new();
+        while followed.insert(num) {
+            let found = self.fetch(num, outer)?;
+            match found.as_deref() {
+                Some(Object::Reference(next)) => {
+                    let end = self.chains_read().get(&num).copied();
+                    walked.push(num);
+                    num = end.unwrap_or(next.num);
+                }
+                value => {
+                    if !walked.is_empty() {
+                        let mut chains = self.chains_write();
+                        for on_the_way in walked {
+                            chains.insert(on_the_way, num);
+                        }
+                    }
+                    return Ok(value.cloned().unwrap_or(Object::Null));
+                }
             }
         }
         Err(Error::invalid(format!(
-            "the references from {start} lead back to {id}"
+            "the references from {start} lead back to object {num}"
         )))
     }
 
@@ -1071,6 +1108,7 @@ impl Document {
         );
         self.next_num = self.next_num.max(id.num.saturating_add(1));
         self.modified = true;
+        self.forget_chains();
         self.invalidate_pages();
     }
 
@@ -1098,6 +1136,7 @@ impl Document {
         };
         self.changes.insert(id.num, Change::Deleted { generation });
         self.modified = true;
+        self.forget_chains();
         self.invalidate_pages();
     }
 
@@ -1325,6 +1364,8 @@ fn read_chain_from(data: &Arc<Vec<u8>>, header_offset: usize, startxref: usize) 
 thread_local! {
     /// Cross-reference sections read on this thread.
     static SECTIONS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Objects looked up on this thread.
+    static OBJECTS_FETCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn read_section(data: &Arc<Vec<u8>>, offset: usize, header_offset: usize) -> Result<Section> {
@@ -1677,5 +1718,40 @@ mod revisions {
             );
         }
         assert_eq!(SECTIONS_READ.with(std::cell::Cell::get), sections.len());
+    }
+}
+
+#[cfg(test)]
+mod chains {
+    use super::{Document, OBJECTS_FETCHED};
+    use crate::{ObjRef, Object};
+
+    #[test]
+    fn a_long_chain_of_references_named_many_times_is_walked_once() {
+        // Twenty thousand objects, each a reference to the next and the last a number, named
+        // twenty thousand times: walking the chain each time took 400 million lookups.
+        const LENGTH: u32 = 20_000;
+        let mut doc = Document::new();
+        let ids: Vec<ObjRef> = (0..LENGTH).map(|_| doc.reserve()).collect();
+        for pair in ids.windows(2) {
+            doc.set(pair[0], Object::Reference(pair[1]));
+        }
+        doc.set(ids[ids.len() - 1], Object::Integer(7));
+        let first = Object::Reference(ids[0]);
+        OBJECTS_FETCHED.with(|fetched| fetched.set(0));
+        for _ in 0..LENGTH {
+            assert_eq!(doc.resolve(&first).expect("resolves"), Object::Integer(7));
+        }
+        let fetched = OBJECTS_FETCHED.with(std::cell::Cell::get);
+        assert!(
+            fetched <= 3 * LENGTH as usize,
+            "{fetched} lookups for a chain of {LENGTH} named {LENGTH} times"
+        );
+        // A change anywhere on the chain is followed.
+        doc.set(ids[LENGTH as usize / 2], Object::Integer(8));
+        assert_eq!(doc.resolve(&first).expect("resolves"), Object::Integer(8));
+        // A chain that comes back to itself is still an error.
+        doc.set(ids[LENGTH as usize / 2], Object::Reference(ids[0]));
+        assert!(doc.resolve(&first).is_err());
     }
 }
