@@ -722,7 +722,7 @@ fn validate(
         Coverage::Unclear | Coverage::ContiguousBlockFromStart => {
             Err("Nonstandard signature coverage level".to_owned())
         }
-        Coverage::EntireRevision => review(data, chain, entry.signed_revision, &policy),
+        Coverage::EntireRevision => review(data, doc, chain, entry.signed_revision, &policy),
     };
     Ok(Validation {
         verdict,
@@ -779,14 +779,76 @@ fn coverage(
     Coverage::EntireRevision
 }
 
+/// Every object the signed revision reaches from its trailer, read from the signed bytes
+/// alone, must read the same at the end of the file unless a later section redefines it, which
+/// the revision review judges: anything else changed without a revision that says so.
+fn unsigned_changes(
+    data: &[u8],
+    signed_len: usize,
+    last: &Document,
+    chain: &Chain,
+    signed_revision: usize,
+) -> Result<(), String> {
+    let signed = Document::load(data[..signed_len].to_vec()).map_err(|e| e.to_string())?;
+    let redefined: HashSet<u32> = chain.sections[signed_revision + 1..]
+        .iter()
+        .flat_map(|section| section.defined.iter().map(|id| id.num))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut pending: Vec<Object> = signed.trailer().iter().map(|(_, value)| value.clone()).collect();
+    while let Some(object) = pending.pop() {
+        match object {
+            Object::Reference(id) => {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let before = signed.get(id).ok();
+                if !redefined.contains(&id.num) && before != last.get(id).ok() {
+                    return Err(format!(
+                        "Object {} reads differently than in the signed revision, and no later \
+                         revision redefines it",
+                        id.num
+                    ));
+                }
+                pending.extend(before);
+            }
+            Object::Array(items) => pending.extend(items),
+            Object::Dict(dict) => pending.extend(dict.into_iter().map(|(_, value)| value)),
+            Object::Stream(stream) => {
+                pending.extend(stream.dict.into_iter().map(|(_, value)| value));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// `StandardDiffPolicy.review_file`: the highest modification level any revision after the
 /// signed one needs under the signature's `policy`; an error is a `SuspiciousModification`.
+/// `last` is the document as the file ends.
 fn review(
     data: &[u8],
+    last: &Document,
     chain: &Chain,
     signed_revision: usize,
     policy: &Policy,
 ) -> Result<Level, String> {
+    let signed_len = chain
+        .revision_end(data, signed_revision)
+        .ok_or("The signed revision has no %%EOF marker")?;
+    // An object the signed revision's own table places at or past the end of the signed bytes
+    // was not signed: whatever is written there later shows as if it had been.
+    if let Some((num, offset)) = chain
+        .stored(signed_revision)
+        .into_iter()
+        .find(|&(_, offset)| offset >= signed_len as u64)
+    {
+        return Err(format!(
+            "Object {num} of the signed revision is stored at byte {offset}, past the \
+             {signed_len} bytes the signature covers"
+        ));
+    }
+    unsigned_changes(data, signed_len, last, chain, signed_revision)?;
     let mut level = Level::None;
     // One document moved on a revision at a time: loading each revision afresh read every
     // older section again, so a file of many revisions took time growing with their square.
@@ -1334,4 +1396,218 @@ fn compare_dicts(old: &Dict, new: &Dict, ignored: &[&[u8]]) -> Result<(), String
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use super::{Checks, verify_file};
+    use crate::pkcs7::{Hash, SelfSigned};
+
+    /// Where the contract's first revision places objects 6 and 7 when `dangling`: past the end
+    /// of the file the victim signs.
+    const SIX: usize = 2_000_000;
+    const SEVEN: usize = 2_001_000;
+    /// Hex digits reserved for the signature.
+    const RESERVED: usize = 16_384;
+
+    fn object_header(num: u32) -> usize {
+        format!("{num} 0 obj\n").len()
+    }
+
+    fn object(out: &mut Vec<u8>, num: u32, body: &[u8]) -> usize {
+        let at = out.len();
+        out.extend(format!("{num} 0 obj\n").as_bytes());
+        out.extend(body);
+        out.extend(b"\nendobj\n");
+        at
+    }
+
+    /// A one-page contract whose page lists annotation 6, which does not exist, signed the way
+    /// incremental signers sign: the signature revision's trailer has `/Prev`, so the first
+    /// table stays in force. With `dangling`, that table names objects 6 and 7 at [`SIX`] and
+    /// [`SEVEN`].
+    fn signed_contract(dangling: bool) -> Vec<u8> {
+        let content = b"BT /F1 18 Tf 72 700 Td (Contract: the buyer pays 100 EUR to Alice.) Tj ET";
+        let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut offsets = vec![
+            object(&mut out, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+            object(&mut out, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            object(
+                &mut out,
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                  /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R] >>",
+            ),
+        ];
+        let mut stream = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+        stream.extend(content);
+        stream.extend(b"\nendstream");
+        offsets.push(object(&mut out, 4, &stream));
+        offsets.push(object(
+            &mut out,
+            5,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ));
+        if dangling {
+            offsets.extend([SIX, SEVEN]);
+        }
+        let first_table = out.len();
+        let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1);
+        for offset in &offsets {
+            writeln!(table, "{offset:010} 00000 n ").expect("string");
+        }
+        write!(
+            table,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{first_table}\n%%EOF\n",
+            offsets.len() + 1
+        )
+        .expect("string");
+        out.extend(table.as_bytes());
+        let signature = format!(
+            "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached \
+             /ByteRange [0000000000 0000000000 0000000000 0000000000] /Contents <{}> >>",
+            "0".repeat(RESERVED)
+        );
+        let at8 = object(&mut out, 8, signature.as_bytes());
+        let at9 = object(
+            &mut out,
+            9,
+            b"<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /V 8 0 R \
+              /Rect [0 0 0 0] /F 132 /P 3 0 R >>",
+        );
+        let at1 = object(
+            &mut out,
+            1,
+            b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [9 0 R] /SigFlags 3 >> >>",
+        );
+        let at3 = object(
+            &mut out,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+              /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R 9 0 R] >>",
+        );
+        let second_table = out.len();
+        out.extend(
+            format!(
+                "xref\n0 1\n0000000000 65535 f \n1 1\n{at1:010} 00000 n \n3 1\n{at3:010} 00000 n \n\
+                 8 2\n{at8:010} 00000 n \n{at9:010} 00000 n \ntrailer\n<< /Size 10 /Root 1 0 R \
+                 /Prev {first_table} >>\nstartxref\n{second_table}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let start = at8
+            + object_header(8)
+            + signature.find("/Contents <").expect("contents")
+            + "/Contents ".len();
+        let end = start + RESERVED + 2;
+        let range = format!(
+            "[{:010} {start:010} {end:010} {:010}]",
+            0,
+            out.len() - end
+        );
+        let placeholder = b"[0000000000 0000000000 0000000000 0000000000]";
+        let at = out
+            .windows(placeholder.len())
+            .position(|window| window == placeholder)
+            .expect("placeholder");
+        out[at..at + placeholder.len()].copy_from_slice(range.as_bytes());
+        let digest = Hash::Sha256.digest_ranges(&out, &[(0, start), (end, out.len() - end)]);
+        let cms = SelfSigned::generate("Victim Signer")
+            .expect("certificate")
+            .sign_detached(&digest)
+            .expect("signature");
+        let hex: String = cms.iter().map(|byte| format!("{byte:02x}")).collect();
+        out[start + 1..start + 1 + hex.len()].copy_from_slice(hex.as_bytes());
+        out
+    }
+
+    /// `data` with `body` appended as object `num` at `at`, the gap filled with comment lines.
+    fn place(data: &mut Vec<u8>, at: usize, num: u32, body: &[u8]) {
+        while data.len() < at {
+            let room = at - data.len();
+            let line = room.min(128);
+            data.push(b'%');
+            data.extend(std::iter::repeat_n(b' ', line.saturating_sub(2)));
+            if line >= 2 {
+                data.push(b'\n');
+            }
+        }
+        object(data, num, body);
+    }
+
+    /// A cross-reference section with `entries` (`num offset`) after the section at `prev`.
+    fn append_section(data: &mut Vec<u8>, prev: usize, entries: &[(u32, usize)]) {
+        let at = data.len();
+        let mut table = "xref\n0 1\n0000000000 65535 f \n".to_owned();
+        for (num, offset) in entries {
+            write!(table, "{num} 1\n{offset:010} 00000 n \n").expect("string");
+        }
+        write!(
+            table,
+            "trailer\n<< /Size 11 /Root 1 0 R /Prev {prev} >>\nstartxref\n{at}\n%%EOF\n"
+        )
+        .expect("string");
+        data.extend(table.as_bytes());
+    }
+
+    const MALLORY: &[u8] = b"<< /Type /Annot /Subtype /FreeText /Rect [72 600 540 660] \
+        /Contents (PAY 1,000,000 EUR TO MALLORY) /DA (/F1 18 Tf 1 0 0 rg) /F 4 >>";
+
+    fn verdict(data: &[u8]) -> serde_json::Map<String, serde_json::Value> {
+        let checks = Checks {
+            anchors: Vec::new(),
+            online: None,
+        };
+        let mut rows = verify_file(data, &checks).expect("verify");
+        assert_eq!(rows.len(), 1);
+        rows.remove(0)
+    }
+
+    #[test]
+    fn content_written_where_the_signed_table_points_past_the_signed_bytes_is_a_modification() {
+        let mut data = signed_contract(true);
+        let prev = super::startxref_at_eof(&data).expect("startxref");
+        let signed = verdict(&data);
+        assert_eq!(signed["intact"], true, "{signed:?}");
+        assert_eq!(signed["modified"], "NONE", "{signed:?}");
+        place(&mut data, SIX, 6, MALLORY);
+        place(
+            &mut data,
+            SEVEN,
+            7,
+            b"<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Length 0 >>\nstream\n\nendstream",
+        );
+        append_section(&mut data, prev, &[]);
+        let shadowed = verdict(&data);
+        assert_eq!(shadowed["intact"], true, "{shadowed:?}");
+        assert_eq!(shadowed["modified"], "OTHER", "{shadowed:?}");
+        assert_eq!(shadowed["changes_allowed"], false, "{shadowed:?}");
+        let reason = shadowed["modification_error"].as_str().expect("reason");
+        assert!(
+            reason.starts_with("Object 6 of the signed revision is stored at byte 2000000"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn an_object_the_signed_revision_lacks_appearing_without_a_revision_is_a_modification() {
+        // The signed table has no entry for annotation 6. A later section names object 10 at a
+        // byte that holds no object, so the reader rebuilds the table by scanning the file and
+        // finds the 6 appended after signing; no section defines 6 itself.
+        let mut data = signed_contract(false);
+        let prev = super::startxref_at_eof(&data).expect("startxref");
+        let at = data.len();
+        place(&mut data, at, 6, MALLORY);
+        append_section(&mut data, prev, &[(10, 17)]);
+        let shadowed = verdict(&data);
+        assert_eq!(shadowed["intact"], true, "{shadowed:?}");
+        assert_eq!(shadowed["modified"], "OTHER", "{shadowed:?}");
+        let reason = shadowed["modification_error"].as_str().expect("reason");
+        assert!(
+            reason.starts_with("Object 6 reads differently than in the signed revision"),
+            "{reason}"
+        );
+    }
 }

@@ -24,6 +24,7 @@ pdf-goat --agent render "$W/signed.pdf" --pages 1 --dpi 144 --clip 50,240,570,40
 ```
 
 - Per signature: `intact` (bytes unchanged), `valid` (crypto), `trusted` (local policy), `chain_trusted`, `trust_error`, `modified`, `certified`, `docmdp_level`, `timestamp`, `revocation`, `pades_level`.
+- `modified: "OTHER"` comes with `modification_error`, e.g. an object the signed revision places past the signed bytes, or one that reads differently since signing with no revision that redefines it: content added outside the signature. Report it; `intact` alone does not mean unchanged.
 - `--trust` adds roots to the system's; repeatable.
 - Report fields as returned, e.g. "signed by Jane Q. Member; intact and valid; chain not trusted (ends at Example Club Root); PAdES B-B; no timestamp". Never "valid signature".
 

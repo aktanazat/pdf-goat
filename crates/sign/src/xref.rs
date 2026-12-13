@@ -21,6 +21,8 @@ pub struct Section {
     pub trailer: Dict,
     /// In-use and compressed entries other than object 0, in table order.
     pub defined: Vec<ObjRef>,
+    /// The in-use entries of `defined` that place their object at a byte offset, with it.
+    pub stored: Vec<(u32, u64)>,
     /// Free entries for objects other than 0.
     pub freed: Vec<u32>,
     /// The cross-reference stream object, for a stream section.
@@ -63,6 +65,22 @@ impl Chain {
         self.sections
             .iter()
             .rposition(|section| section.defined.iter().any(|id| id.num == num))
+    }
+
+    /// The objects revision `index` places at a byte offset, with the offset: for each object,
+    /// the entry of the newest section up to `index` that lists it, if that entry is one.
+    pub fn stored(&self, index: usize) -> std::collections::BTreeMap<u32, u64> {
+        let mut stored = std::collections::BTreeMap::new();
+        for section in self.sections.iter().take(index + 1) {
+            for id in &section.defined {
+                stored.remove(&id.num);
+            }
+            for num in &section.freed {
+                stored.remove(num);
+            }
+            stored.extend(section.stored.iter().copied());
+        }
+        stored
     }
 
     /// The length of the file prefix that ends with revision `index`: just past its
@@ -113,6 +131,7 @@ fn read_table(data: &[u8], declared_offset: usize, start: usize) -> Result<Secti
         pos: start + 4,
     };
     let mut defined = Vec::new();
+    let mut stored = Vec::new();
     let mut freed = Vec::new();
     let mut end = cursor.pos;
     let trailer = loop {
@@ -149,12 +168,15 @@ fn read_table(data: &[u8], declared_offset: usize, start: usize) -> Result<Secti
             if num == 0 {
                 continue;
             }
-            match kind {
-                b'n' if offset >= 0 => defined.push(ObjRef::new(
-                    num,
-                    u16::try_from(generation).unwrap_or(u16::MAX),
-                )),
-                b'f' => freed.push(num),
+            match (kind, u64::try_from(offset)) {
+                (b'n', Ok(offset)) => {
+                    defined.push(ObjRef::new(
+                        num,
+                        u16::try_from(generation).unwrap_or(u16::MAX),
+                    ));
+                    stored.push((num, offset));
+                }
+                (b'f', _) => freed.push(num),
                 _ => return Err("malformed cross-reference entry".to_owned()),
             }
         }
@@ -164,6 +186,7 @@ fn read_table(data: &[u8], declared_offset: usize, start: usize) -> Result<Secti
         end,
         trailer,
         defined,
+        stored,
         freed,
         stream_ref: None,
         hybrid: false,
@@ -172,6 +195,7 @@ fn read_table(data: &[u8], declared_offset: usize, start: usize) -> Result<Secti
         let at = usize::try_from(*at).map_err(|_| "negative /XRefStm offset")?;
         let hybrid = read_stream_section(data, at, at)?;
         section.defined.extend(hybrid.defined);
+        section.stored.extend(hybrid.stored);
         section.freed.extend(hybrid.freed);
         section.hybrid = true;
     }
@@ -217,6 +241,7 @@ fn read_stream_section(
         None => vec![0, size],
     };
     let mut defined = Vec::new();
+    let mut stored = Vec::new();
     let mut freed = Vec::new();
     let mut rows = decoded.chunks_exact(row_len.max(1));
     for &[first, count] in index.as_chunks::<2>().0 {
@@ -242,10 +267,13 @@ fn read_stream_section(
                 continue;
             }
             match fields[0] {
-                1 => defined.push(ObjRef::new(
-                    num,
-                    u16::try_from(fields[2]).unwrap_or(u16::MAX),
-                )),
+                1 => {
+                    defined.push(ObjRef::new(
+                        num,
+                        u16::try_from(fields[2]).unwrap_or(u16::MAX),
+                    ));
+                    stored.push((num, fields[1]));
+                }
                 2 => defined.push(ObjRef::new(num, 0)),
                 0 => freed.push(num),
                 _ => {}
@@ -257,6 +285,7 @@ fn read_stream_section(
         end,
         trailer: dict,
         defined,
+        stored,
         freed,
         stream_ref: Some(id),
         hybrid: false,
