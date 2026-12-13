@@ -7,21 +7,17 @@ private struct Passage: Decodable {
 }
 
 private enum SearchResponse: Decodable {
-    case results([Passage], candidates: Int?, truncated: Bool)
+    case results([Passage])
     case failure(String)
 
     private enum CodingKeys: String, CodingKey {
-        case ok, hits, candidates, truncated, error
+        case ok, hits, error
     }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         if try values.decode(Bool.self, forKey: .ok) {
-            self = .results(
-                try values.decode([Passage].self, forKey: .hits),
-                candidates: try values.decodeIfPresent(Int.self, forKey: .candidates),
-                truncated: try values.decode(Bool.self, forKey: .truncated)
-            )
+            self = .results(try values.decode([Passage].self, forKey: .hits))
         } else {
             self = .failure(try values.decode(String.self, forKey: .error))
         }
@@ -31,23 +27,30 @@ private enum SearchResponse: Decodable {
 @MainActor
 final class DocumentSearch: NSObject, NSSearchFieldDelegate {
     let view = NSView()
+    /// What the bar says: the result shown and how many there are, or why there are none.
+    let status = NSTextField(labelWithString: "")
     private let pdfView: PDFView
+    /// The pdf-goat command line a search runs.
+    private let executable: URL
     private let field = NSSearchField()
-    private let status = NSTextField(labelWithString: "")
     private let mode = NSSegmentedControl()
     private let previous = NSButton()
     private let next = NSButton()
     private var height: NSLayoutConstraint?
     private var process: Process?
-    private var selections: [PDFSelection] = []
+    /// Every result, in the order pdf-goat returned them. A result's selection is made only
+    /// when it is shown, so a search with many thousands of results stays fast.
+    private var passages: [Passage] = []
     private var active = 0
-    private var total: Int?
-    private var truncated = false
 
-    var hasResults: Bool { !selections.isEmpty }
+    var hasResults: Bool { !passages.isEmpty }
 
-    init(pdfView: PDFView) {
+    init(
+        pdfView: PDFView,
+        executable: URL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/bin/pdf-goat")
+    ) {
         self.pdfView = pdfView
+        self.executable = executable
         super.init()
         configure()
     }
@@ -79,7 +82,7 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
 
     func move(by offset: Int) {
         guard hasResults else { return }
-        active = (active + offset + selections.count) % selections.count
+        active = (active + offset + passages.count) % passages.count
         reveal()
     }
 
@@ -176,10 +179,8 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
             process.terminate()
         }
         process = nil
-        selections = []
+        passages = []
         active = 0
-        total = nil
-        truncated = false
         previous.isEnabled = false
         next.isEnabled = false
         pdfView.highlightedSelections = nil
@@ -198,8 +199,13 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
     }
 
     @objc private func search() {
+        run(query: field.stringValue)
+    }
+
+    /// Searches the document for `query` with pdf-goat and shows the first of every result.
+    func run(query: String) {
         clear()
-        let query = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else {
             prompt()
             return
@@ -208,7 +214,6 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
             message("Save this document before searching it.", error: true)
             return
         }
-        let executable = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/bin/pdf-goat")
         guard FileManager.default.isExecutableFile(atPath: executable.path) else {
             message("Install the pdf-goat command-line tool to search this document.", error: true)
             return
@@ -218,7 +223,7 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
         let output = Pipe()
         let errors = Pipe()
         child.executableURL = executable
-        child.arguments = ["--agent", "search", "--limit", "50"]
+        child.arguments = ["--agent", "search"]
             + (mode.selectedSegment == 1 ? ["--meaning"] : [])
             + ["--", url.path, query]
         // A find must not spawn the CLI's parallel extraction pool. Cancelling
@@ -255,19 +260,16 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
             switch response {
             case .failure(let error):
                 message(error, error: true)
-            case .results(let passages, let candidates, let limited):
+            case .results(let found):
                 guard child.terminationStatus == 0 else {
                     message("Search exited before it finished. Try again.", error: true)
                     return
                 }
-                total = candidates
-                truncated = limited
-                selections = passages.compactMap(selection)
-                guard selections.count == passages.count else {
-                    selections = []
-                    message("The document changed or a result could not be located. Reopen it and search again.", error: true)
+                guard found.allSatisfy(placeable) else {
+                    message(Self.unplaceable, error: true)
                     return
                 }
+                passages = found
                 previous.isEnabled = hasResults
                 next.isEnabled = hasResults
                 reveal()
@@ -278,12 +280,22 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
         }
     }
 
-    private func selection(for passage: Passage) -> PDFSelection? {
-        guard passage.page > 0,
-              let document = pdfView.document, passage.page <= document.pageCount,
-              let page = document.page(at: passage.page - 1),
-              let crop = page.pageRef?.getBoxRect(.cropBox),
+    private static let unplaceable = "The document changed or a result could not be located. Reopen it and search again."
+
+    /// Whether `passage` names a page of the document and a rectangle with area, checked for
+    /// every result before any is shown, without making a selection.
+    private func placeable(_ passage: Passage) -> Bool {
+        guard passage.page > 0, let document = pdfView.document, passage.page <= document.pageCount,
               passage.rect.count == 4, passage.rect.allSatisfy(\.isFinite) else {
+            return false
+        }
+        return passage.rect[2] > passage.rect[0] && passage.rect[3] > passage.rect[1]
+    }
+
+    private func selection(for passage: Passage) -> PDFSelection? {
+        guard placeable(passage),
+              let page = pdfView.document?.page(at: passage.page - 1),
+              let crop = page.pageRef?.getBoxRect(.cropBox) else {
             return nil
         }
         let rect = passage.rect
@@ -291,7 +303,6 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
         // PDFKit selections use raw PDF coordinates, even on rotated pages.
         let bounds = CGRect(x: crop.minX + rect[0], y: crop.maxY - rect[3],
                             width: rect[2] - rect[0], height: rect[3] - rect[1])
-        guard bounds.width > 0, bounds.height > 0 else { return nil }
         return page.selection(for: bounds)
     }
 
@@ -300,13 +311,14 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
             message(mode.selectedSegment == 1 ? "No readable passages. Scanned pages need OCR first." : "No matches.")
             return
         }
-        let selection = selections[active]
+        guard let selection = selection(for: passages[active]) else {
+            message(Self.unplaceable, error: true)
+            return
+        }
         selection.color = .systemYellow.withAlphaComponent(0.45)
         pdfView.highlightedSelections = [selection]
         pdfView.go(to: selection)
-        let count = total.map(String.init) ?? "\(selections.count)\(truncated ? "+" : "")"
         let kind = mode.selectedSegment == 1 ? "related passages, ranked" : "matches"
-        let limit = truncated ? " · showing the first \(selections.count)" : ""
-        message("\(active + 1) of \(count) \(kind)\(limit)")
+        message("\(active + 1) of \(passages.count) \(kind)")
     }
 }

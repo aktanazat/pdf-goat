@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import Foundation
 import PDFKit
 import Testing
@@ -7,6 +8,34 @@ import Testing
 @Suite("PDF Goat document behavior", .serialized)
 @MainActor
 struct PDFGoatDocumentTests {
+    @Test("Find counts every result and steps past the fiftieth")
+    func findCountsEveryResult() async throws {
+        let fixture = try findFixture(pages: 3, linesPerPage: 40)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let document = try #require(PDFDocument(url: fixture.document))
+        let pdfView = PDFView()
+        pdfView.document = document
+        let search = DocumentSearch(pdfView: pdfView, executable: fixture.cli)
+
+        search.run(query: "goat")
+
+        // The results come back on the main actor, so the wait yields it rather than spinning
+        // the run loop inside it.
+        let deadline = Date().addingTimeInterval(10)
+        while !search.hasResults, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(search.hasResults, "\(search.status.stringValue)")
+        #expect(search.status.stringValue == "1 of 120 matches")
+        for _ in 0..<55 {
+            search.move(by: 1)
+        }
+        #expect(search.status.stringValue == "56 of 120 matches")
+        let shown = try #require(pdfView.highlightedSelections?.first)
+        #expect(shown.string == "goat")
+        #expect(shown.pages.first == document.page(at: 1))
+    }
+
     @Test("A local PDF opens with its content and normalized source URL")
     func localPDFOpens() throws {
         let url = FileManager.default.temporaryDirectory
@@ -658,6 +687,48 @@ struct PDFGoatDocumentTests {
 
     private func currentPageIndex(of pdfView: PDFView, in document: PDFDocument) -> Int {
         pdfView.currentPage.map(document.index(for:)) ?? -1
+    }
+
+    /// A document of `pages` pages with `linesPerPage` lines reading "goat", and a stand-in
+    /// for pdf-goat that answers a search the way pdf-goat does: every line's rectangle,
+    /// or only the first N when the search passes `--limit N`.
+    private func findFixture(pages: Int, linesPerPage: Int) throws -> (directory: URL, document: URL, cli: URL) {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let document = directory.appendingPathComponent("goats.pdf")
+        var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let context = try #require(CGContext(document as CFURL, mediaBox: &box, nil))
+        let font = CTFontCreateWithName("Helvetica" as CFString, 12, nil)
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: "goat", attributes: [.font: font]))
+        var hits: [String] = []
+        for page in 0..<pages {
+            context.beginPDFPage(nil)
+            for row in 0..<linesPerPage {
+                let top = 72 + 16 * row
+                context.textPosition = CGPoint(x: 72, y: 792 - top - 12)
+                CTLineDraw(line, context)
+                hits.append("{\"page\":\(page + 1),\"rect\":[70,\(top - 2),110,\(top + 16)]}")
+            }
+            context.endPDFPage()
+        }
+        context.closePDF()
+        let answer = { (hits: [String], truncated: Bool) in
+            "{\"ok\":true,\"hits\":[\(hits.joined(separator: ","))],\"truncated\":\(truncated)}"
+        }
+        let all = directory.appendingPathComponent("all.json")
+        let first = directory.appendingPathComponent("first.json")
+        try answer(hits, false).write(to: all, atomically: true, encoding: .utf8)
+        try answer(Array(hits.prefix(50)), true).write(to: first, atomically: true, encoding: .utf8)
+        let cli = directory.appendingPathComponent("pdf-goat")
+        try """
+        #!/bin/sh
+        case " $* " in
+        *" --limit "*) cat '\(first.path)' ;;
+        *) cat '\(all.path)' ;;
+        esac
+        """.write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        return (directory, document, cli)
     }
 
     private func waitFor<T: Equatable>(_ expected: T, until observe: () -> T) -> T {
