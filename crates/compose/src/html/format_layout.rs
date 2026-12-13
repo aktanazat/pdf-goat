@@ -8,7 +8,7 @@ use taffy::{
 };
 
 use super::boxes::{Block, Kind};
-use super::layout::{Cursor, Deco, Engine, SubLayout, mark_items};
+use super::layout::{Cursor, Deco, Engine, Measured, SubLayout, mark_items};
 use super::position::Positioned;
 use super::style::{Display, Len, Position, Style};
 
@@ -171,18 +171,30 @@ impl<'a> Engine<'a> {
                             AvailableSpace::MaxContent => context.intrinsic.1,
                         }
                         .max(0.0);
-                        let sub = context
-                            .laid
-                            .entry(width.to_bits())
-                            .or_insert_with(|| self.sub_content(context.block, width));
+                        let key = (std::ptr::from_ref(context.block), width.to_bits());
+                        let measured = if let Some(&known) = self.measured.get(&key) {
+                            known
+                        } else {
+                            let sub = context
+                                .laid
+                                .entry(width.to_bits())
+                                .or_insert_with(|| self.sub_content(context.block, width));
+                            let known = Measured {
+                                height: sub.height,
+                                first_baseline: sub.first_baseline,
+                                last_baseline: sub.last_baseline,
+                            };
+                            self.measured.insert(key, known);
+                            known
+                        };
                         let inset = context.block.style.padding[0]
                             .or_zero(inputs.parent_size.width.unwrap_or(0.0))
                             + context.block.style.border_width[0];
-                        first = Some(sub.first_baseline + inset);
-                        last = Some(sub.last_baseline + inset);
+                        first = Some(measured.first_baseline + inset);
+                        last = Some(measured.last_baseline + inset);
                         Size {
                             width,
-                            height: sub.height,
+                            height: measured.height,
                         }
                     },
                 );
@@ -243,5 +255,39 @@ impl<'a> Engine<'a> {
         self.merge_units(units);
         cursor.y = top + height;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::layout::SUB_LAYOUTS;
+
+    /// Content layouts made for `depth` containers of `display` nested one in another
+    /// around a paragraph of `text`.
+    fn layouts(depth: usize, display: &str, text: &str) -> usize {
+        SUB_LAYOUTS.with(|count| count.set(0));
+        let html = format!(
+            "{}<p>{text}</p>{}",
+            format!("<div style=\"display:{display}\">").repeat(depth),
+            "</div>".repeat(depth)
+        );
+        super::super::render(&html, std::path::Path::new("/private/var/tmp"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        SUB_LAYOUTS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn nested_grids_measure_each_item_once_a_width() {
+        // "shown-paragraph" can break at its hyphen, so its min-content width is narrower
+        // than its max-content width, and every grid around it measures its item at both.
+        // Each container used to measure from scratch, doubling the layouts with each level
+        // (262,124 for sixteen); measured once a width, they grow with the square of the
+        // depth.
+        let eight = layouts(8, "grid", "shown-paragraph");
+        let sixteen = layouts(16, "grid", "shown-paragraph");
+        assert!(
+            sixteen <= 4 * eight && sixteen <= 16 * 16,
+            "{eight} layouts for 8 nested grids, {sixteen} for 16"
+        );
     }
 }

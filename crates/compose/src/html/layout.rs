@@ -1,6 +1,7 @@
 //! Continuous CSS layout with line-safe pagination and table-header repetition.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -303,12 +304,32 @@ pub(super) struct Cursor {
     pub margin: Margin,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times a block's content was laid out, for the tests that bound it.
+    pub(super) static SUB_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What laying out a block's content at one width found, for measuring it.
+#[derive(Clone, Copy)]
+pub(super) struct Measured {
+    pub height: f32,
+    pub first_baseline: f32,
+    pub last_baseline: f32,
+}
+
 pub(super) struct Engine<'a> {
     pub fonts: &'a mut Fonts,
     pub images: &'a Images,
     pub state: State<'a>,
     pub page: PageStyle,
     pub error: Option<GoatError>,
+    /// Flex and grid items measured, by block and width. Every container around an item
+    /// asks for its min-content and max-content widths again; measured afresh each time,
+    /// nested containers laid out their innermost content twice more for each level.
+    pub measured: HashMap<(*const Block, u32), Measured>,
+    /// Min-content and max-content widths, by block.
+    pub intrinsics: HashMap<*const Block, (f32, f32)>,
 }
 
 pub fn layout<'a>(
@@ -324,6 +345,8 @@ pub fn layout<'a>(
         state: State::default(),
         page,
         error: None,
+        measured: HashMap::new(),
+        intrinsics: HashMap::new(),
     };
     let mut cursor = Cursor::default();
     let width = (page.width - page.margin[1] - page.margin[3]).max(1.0);
@@ -717,6 +740,8 @@ impl<'a> Engine<'a> {
     }
 
     pub fn sub_content(&mut self, block: &'a Block, width: f32) -> SubLayout<'a> {
+        #[cfg(test)]
+        SUB_LAYOUTS.with(|count| count.set(count.get() + 1));
         let saved = std::mem::take(&mut self.state);
         let mut cursor = Cursor::default();
         if !self.deeper() {
@@ -928,6 +953,16 @@ impl<'a> Engine<'a> {
     }
 
     pub fn intrinsic_content(&mut self, block: &Block) -> (f32, f32) {
+        let key = std::ptr::from_ref(block);
+        if let Some(&known) = self.intrinsics.get(&key) {
+            return known;
+        }
+        let sizes = self.measure_intrinsic(block);
+        self.intrinsics.insert(key, sizes);
+        sizes
+    }
+
+    fn measure_intrinsic(&mut self, block: &Block) -> (f32, f32) {
         if !self.deeper() {
             return (0.0, 0.0);
         }
