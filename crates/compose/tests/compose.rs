@@ -857,3 +857,28 @@ fn an_svg_clip_path_clipped_seventy_times_over_keeps_its_label() {
     );
     assert_eq!(words(&doc), ["clipped"]);
 }
+
+#[test]
+fn an_svg_mask_masked_seventy_times_over_keeps_its_label() {
+    // Each mask is itself masked by the next, seventy deep: past the 64 a chain was followed
+    // to, after which the whole picture was left out.
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let masks: String = (0..70)
+        .map(|level| {
+            let next = if level < 69 {
+                format!(" mask=\"url(#m{})\"", level + 1)
+            } else {
+                String::new()
+            };
+            format!(
+                "<mask id=\"m{level}\"{next}><rect width=\"100\" height=\"50\" fill=\"white\"/></mask>"
+            )
+        })
+        .collect();
+    let svg = format!(
+        "<svg {SVG}><defs>{masks}</defs><g mask=\"url(#m0)\"><text x=\"5\" y=\"30\">masked</text></g></svg>"
+    );
+    std::fs::write(home.path().join("masks.svg"), svg).unwrap_or_else(|e| panic!("{e}"));
+    let doc = html_document(home.path(), "<img src='masks.svg' width='100' height='50'>");
+    assert_eq!(words(&doc), ["masked"]);
+}
