@@ -132,10 +132,8 @@ impl Ifd {
         if !matches!(e.kind, TYPE_BYTE | TYPE_SHORT | TYPE_LONG) {
             return None;
         }
+        // The values are read from the file, so it bounds how many there are.
         let count = e.count as usize;
-        if count > 1 << 20 {
-            return None;
-        }
         let inline;
         let bytes: &[u8] = if size * count <= 4 {
             inline = e.raw;

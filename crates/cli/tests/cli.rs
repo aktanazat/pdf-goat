@@ -1345,3 +1345,42 @@ fn ocr_that_runs_long_reports_progress_and_sigterm_leaves_nothing() {
     assert!(!out.exists(), "an output was left");
     assert_eq!(temporaries(home.path()), Vec::<String>::new());
 }
+
+#[test]
+fn a_failing_say_is_quoted_whole() {
+    // `say` fails with 300 characters of messages: the error used to keep the first 200.
+    let home = home();
+    let tools = home.path().join("tools");
+    std::fs::create_dir(&tools).expect("directory");
+    let script = tools.join("say");
+    let message = format!("{}the-end", "x".repeat(293));
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho '{message}' >&2\nexit 1\n"),
+    )
+    .expect("script");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    }
+    let input = two_pages(home.path());
+    let out = home.path().join("spoken.aiff");
+    let path = format!(
+        "{}:{}",
+        tools.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_pdf-goat"))
+        .args(["--agent", "convert", "audio"])
+        .arg(&input)
+        .arg("-o")
+        .arg(&out)
+        .env("PDF_GOAT_HOME", home.path())
+        .env("PATH", path)
+        .output()
+        .expect("run pdf-goat");
+    let body: Value = serde_json::from_slice(&output.stdout).expect("JSON on stdout");
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["error"], format!("say failed: {message}"), "{body}");
+    assert!(!out.exists());
+}

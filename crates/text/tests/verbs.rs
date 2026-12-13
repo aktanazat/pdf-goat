@@ -553,3 +553,30 @@ fn a_cache_miss_reconciles_the_actual_page_count_before_returning_results() {
         expected
     );
 }
+
+#[test]
+fn text_blocks_come_back_past_a_thousand_when_asked() {
+    // `--max-blocks 1001` used to be refused: at most 1,000 blocks a call.
+    let work = work();
+    let dir = work.path();
+    let labels: Vec<String> = (0..1001).map(|page| format!("block {page}")).collect();
+    let pages: Vec<[&str; 1]> = labels.iter().map(|label| [label.as_str()]).collect();
+    let pages: Vec<&[&str]> = pages.iter().map(|page| page.as_slice()).collect();
+    let source = document(dir, "blocks.pdf", &pages);
+    let blocks = run(
+        dir,
+        &[
+            "get",
+            "text-blocks",
+            &source,
+            "--pages",
+            "1-1001",
+            "--max-blocks",
+            "1001",
+        ],
+    )
+    .expect("every block");
+    assert_eq!(blocks["count"], 1001);
+    assert_eq!(blocks["block_truncated"], false);
+    assert_eq!(blocks["blocks"][1000]["text"], "block 1000");
+}

@@ -638,3 +638,136 @@ fn a_mesh_of_seventy_thousand_patches_is_painted() {
     );
     assert_eq!(shadings(&doc).len(), 1);
 }
+
+#[test]
+fn an_image_masked_twenty_deep_is_drawn() {
+    // Each soft mask has a soft mask of its own, twenty deep: past the 16 levels an image's
+    // masks were loaded through, after which the image was not drawn.
+    let mut extra = vec![stream(
+        "/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R",
+        &[255, 0, 0],
+    )];
+    for level in 0..20 {
+        let mask = if level < 19 {
+            format!(" /SMask {} 0 R", 7 + level)
+        } else {
+            String::new()
+        };
+        extra.push(stream(
+            &format!(
+                "/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8{mask}"
+            ),
+            &[255],
+        ));
+    }
+    let doc = page_of(
+        "/XObject << /Im 5 0 R >>",
+        b"q 10 0 0 10 0 0 cm /Im Do Q",
+        extra,
+    );
+    let drawn = events(&doc).images;
+    assert_eq!(drawn.len(), 1);
+    assert_eq!(drawn[0].rgb, vec![255, 0, 0]);
+}
+
+#[test]
+fn an_image_whose_mask_comes_back_to_it_is_skipped() {
+    // The soft mask's soft mask is the image itself: the chain stops there instead of
+    // running until the stack runs out.
+    let doc = page_of(
+        "/XObject << /Im 5 0 R >>",
+        b"q 10 0 0 10 0 0 cm /Im Do Q",
+        vec![
+            stream(
+                "/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /SMask 6 0 R",
+                &[255],
+            ),
+            stream(
+                "/Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /SMask 5 0 R",
+                &[255],
+            ),
+        ],
+    );
+    assert!(events(&doc).images.is_empty());
+}
+
+#[test]
+fn a_widget_whose_field_type_is_seventy_parents_up_is_drawn() {
+    // The widget's /FT and /T sit on its seventieth ancestor: past the 64 parents the
+    // inheritance was followed, after which the widget counted as no field and was skipped.
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Annots [5 0 R] >>"
+            .to_vec(),
+        stream("", b""),
+        b"<< /Type /Annot /Subtype /Widget /Rect [0 0 10 10] /F 4 /Parent 7 0 R /AP << /N 6 0 R >> >>"
+            .to_vec(),
+        stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 10 10]",
+            b"1 0 0 rg 0 0 10 10 re f",
+        ),
+    ];
+    for level in 0..70 {
+        objects.push(if level == 69 {
+            format!("<< /FT /Tx /T (top) /Kids [{} 0 R] >>", 6 + level).into_bytes()
+        } else {
+            format!("<< /Parent {} 0 R /Kids [{} 0 R] >>", 8 + level, 6 + level).into_bytes()
+        });
+    }
+    let doc = file_of(&objects);
+    let mut drawn = Events::default();
+    pdf_interp::run_annotations(
+        &doc,
+        &doc.page(0).expect("page"),
+        &mut drawn,
+        &RunOptions::default(),
+    )
+    .expect("interpret fixture");
+    assert_eq!(
+        drawn.fills,
+        vec![([1.0, 0.0, 0.0], Rect::new(0.0, 90.0, 10.0, 100.0))]
+    );
+}
+
+#[test]
+fn a_tint_of_thirteen_inputs_is_interpolated() {
+    // Thirteen colorants feed a sampled tint transform whose red follows the first one.
+    // Past 12 inputs the nearest lower sample was taken: tint 0.5 painted black.
+    let samples: Vec<u8> = (0..1 << 13)
+        .flat_map(|index: u32| [if index & 1 == 1 { 255 } else { 0 }, 0, 0])
+        .collect();
+    let names: Vec<String> = (0..13).map(|i| format!("/C{i}")).collect();
+    let doc = page_of(
+        &format!(
+            "/ColorSpace << /CS [/DeviceN [{}] /DeviceRGB 5 0 R] >>",
+            names.join(" ")
+        ),
+        b"/CS cs 0.5 0 0 0 0 0 0 0 0 0 0 0 0 scn 0 0 5 5 re f",
+        vec![stream(
+            &format!(
+                "/FunctionType 0 /Domain [{}] /Range [0 1 0 1 0 1] /Size [{}] /BitsPerSample 8",
+                ["0 1"; 13].join(" "),
+                ["2"; 13].join(" ")
+            ),
+            &samples,
+        )],
+    );
+    assert_eq!(
+        events(&doc).fills,
+        vec![([0.5, 0.0, 0.0], Rect::new(0.0, 95.0, 5.0, 100.0))]
+    );
+}
+
+#[test]
+fn a_fill_after_a_hundred_unknown_operators_is_painted() {
+    // A hundred and one unknown operators come before the fill; the rest of the stream used
+    // to be dropped after the hundredth.
+    let mut content = "foo ".repeat(101).into_bytes();
+    content.extend_from_slice(b"1 0 0 rg 0 0 5 5 re f");
+    let doc = page_of("", &content, Vec::new());
+    assert_eq!(
+        events(&doc).fills,
+        vec![([1.0, 0.0, 0.0], Rect::new(0.0, 95.0, 5.0, 100.0))]
+    );
+}

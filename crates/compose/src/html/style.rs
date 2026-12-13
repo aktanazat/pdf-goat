@@ -636,7 +636,7 @@ impl Stylist {
         pseudo: Option<PseudoElement>,
         inline: &'s [Declaration],
     ) -> Vec<&'s Declaration> {
-        let mut matched: Vec<(u8, u32, usize, &Declaration)> = Vec::new();
+        let mut matched: Vec<(u8, css::Specificity, usize, &Declaration)> = Vec::new();
         for rule in &self.rules {
             if rule.selector.pseudo != pseudo || !css::matches(dom, &rule.selector, node) {
                 continue;
@@ -653,7 +653,7 @@ impl Stylist {
         }
         for (index, declaration) in inline.iter().enumerate() {
             let level = if declaration.important { 4 } else { 2 };
-            matched.push((level, u32::MAX, index, declaration));
+            matched.push((level, (u32::MAX, u32::MAX, u32::MAX), index, declaration));
         }
         matched.sort_by_key(|&(level, specificity, order, _)| (level, specificity, order));
         matched

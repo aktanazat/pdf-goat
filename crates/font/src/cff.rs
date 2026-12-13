@@ -139,9 +139,6 @@ fn parse_real(data: &[u8], pos: &mut usize) -> Result<f64> {
                 _ => {}
             }
         }
-        if s.len() > 64 {
-            return Err(FontError::Malformed("CFF real number"));
-        }
     }
     Ok(s.parse::<f64>()
         .ok()

@@ -642,17 +642,20 @@ pub enum PseudoElement {
     Unsupported,
 }
 
+/// IDs, then classes, attributes and pseudo-classes, then types, each counted in full.
+pub type Specificity = (u32, u32, u32);
+
 #[derive(Clone, Debug)]
 pub struct Selector {
     /// Compounds from the subject leftwards.
     pub compounds: Vec<Compound>,
     /// `combinators[i]` joins `compounds[i]` to `compounds[i + 1]` on its left.
     pub combinators: Vec<Combinator>,
-    pub specificity: u32,
+    pub specificity: Specificity,
     pub pseudo: Option<PseudoElement>,
 }
 
-fn specificity(compound: &Compound) -> (u32, u32, u32) {
+fn specificity(compound: &Compound) -> Specificity {
     let mut total = (0, 0, u32::from(compound.tag.is_some()));
     for simple in &compound.simple {
         let (a, b, c) = match simple {
@@ -728,7 +731,7 @@ fn parse_selector(values: &[Cv]) -> Option<Selector> {
     Some(Selector {
         compounds,
         combinators,
-        specificity: (a.min(1023) << 20) | (b.min(1023) << 10) | c.min(1023),
+        specificity: (a, b, c),
         pseudo,
     })
 }

@@ -78,9 +78,8 @@ fn page_ifd(data: &[u8], page: u32) -> Result<Ifd> {
 pub fn tiff_page_count(data: &[u8]) -> Result<u32> {
     let (le, mut offset) = read_header(CODEC, data)?;
     let mut count = 0u32;
-    let mut seen = Vec::new();
-    while offset != 0 && !seen.contains(&offset) && count < 1 << 16 {
-        seen.push(offset);
+    let mut seen = std::collections::HashSet::new();
+    while offset != 0 && seen.insert(offset) {
         let ifd = read_ifd(CODEC, data, offset, le)?;
         count += 1;
         offset = ifd.next;
@@ -828,6 +827,65 @@ mod tests {
             long(TAG_ROWS_PER_STRIP, height),
             long(TAG_STRIP_BYTE_COUNTS, strip_len as u32),
         ]
+    }
+
+    #[test]
+    fn a_tiff_of_seventy_thousand_pages_counts_every_page() {
+        // Seventy thousand empty IFDs in a chain: past the 65,536 pages a file was counted to.
+        let pages = 70_000u32;
+        let mut tiff = b"II*\0".to_vec();
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        for page in 0..pages {
+            let next = if page + 1 == pages {
+                0
+            } else {
+                8 + 6 * (page + 1)
+            };
+            tiff.extend_from_slice(&0u16.to_le_bytes());
+            tiff.extend_from_slice(&next.to_le_bytes());
+        }
+        assert_eq!(tiff_page_count(&tiff).unwrap(), pages);
+    }
+
+    #[test]
+    fn a_page_of_more_than_a_million_strips_decodes() {
+        // One row a strip, 1,048,577 rows: past the 1,048,576 values an entry was read to,
+        // after which the strips went missing.
+        let rows = (1u32 << 20) + 1;
+        let entries: [(u16, u16, u32, u32); 9] = [
+            (TAG_WIDTH, 4, 1, 1),
+            (TAG_HEIGHT, 4, 1, rows),
+            (TAG_BITS_PER_SAMPLE, 3, 1, 8),
+            (TAG_COMPRESSION, 3, 1, 1),
+            (TAG_PHOTOMETRIC, 3, 1, 1),
+            (TAG_STRIP_OFFSETS, 4, rows, 122),
+            (TAG_SAMPLES_PER_PIXEL, 3, 1, 1),
+            (TAG_ROWS_PER_STRIP, 4, 1, 1),
+            (TAG_STRIP_BYTE_COUNTS, 4, rows, 122 + 4 * rows),
+        ];
+        let mut tiff = b"II*\0".to_vec();
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, kind, count, value) in entries {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&kind.to_le_bytes());
+            tiff.extend_from_slice(&count.to_le_bytes());
+            tiff.extend_from_slice(&value.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), 122);
+        let strips = 122 + 8 * rows;
+        for row in 0..rows {
+            tiff.extend_from_slice(&(strips + row).to_le_bytes());
+        }
+        for _ in 0..rows {
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+        }
+        tiff.extend((0..rows).map(|row| (row % 251) as u8));
+        assert_eq!(tiff_page_info(&tiff, 0).unwrap().segments, rows as usize);
+        let image = decode_tiff(&tiff, 0).unwrap();
+        assert_eq!(image.data.len(), rows as usize);
+        assert_eq!(image.data[rows as usize - 1], ((rows - 1) % 251) as u8);
     }
 
     #[test]

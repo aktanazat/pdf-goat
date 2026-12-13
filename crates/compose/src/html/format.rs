@@ -223,9 +223,12 @@ fn areas(value: &[Cv]) -> Option<Option<taffy::GridTemplateAreas<String>>> {
         rows.push(row.split_whitespace().collect::<Vec<_>>());
     }
     let width = rows.first()?.len();
-    if width == 0 || width * rows.len() > 4096 || rows.iter().any(|row| row.len() != width) {
+    if width == 0 || rows.iter().any(|row| row.len() != width) {
         return None;
     }
+    // Taffy numbers grid lines in 16 bits: a template has at most 65,534 rows and columns.
+    let row_count = u16::try_from(rows.len()).ok().filter(|&n| n < u16::MAX)?;
+    let column_count = u16::try_from(width).ok().filter(|&n| n < u16::MAX)?;
     let mut named: HashMap<&str, [usize; 4]> = HashMap::new();
     for (r, row) in rows.iter().enumerate() {
         for (c, &name) in row.iter().enumerate() {
@@ -255,8 +258,8 @@ fn areas(value: &[Cv]) -> Option<Option<taffy::GridTemplateAreas<String>>> {
     }
     Some(Some(taffy::GridTemplateAreas {
         areas,
-        row_count: rows.len() as u16,
-        column_count: width as u16,
+        row_count,
+        column_count,
     }))
 }
 

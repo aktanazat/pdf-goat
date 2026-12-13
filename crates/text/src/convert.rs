@@ -137,9 +137,6 @@ fn audio(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatErro
         return Err(GoatError::message(format!(
             "say failed: {}",
             goat_common::py::strip(&stderr)
-                .chars()
-                .take(200)
-                .collect::<String>()
         )));
     }
     let mut duration = None;

@@ -32,8 +32,6 @@ const TOP_STRINGS: [u16; 8] = [0, 1, 2, 3, 4, 0x0C00, 0x0C15, 0x0C16];
 
 const ENDCHAR: &[u8] = &[14];
 const RETURN: &[u8] = &[11];
-/// Type 2 subroutine nesting limit.
-const MAX_SUBR_DEPTH: usize = 10;
 
 /// A DICT entry: operator, the operands' bytes as stored, and their integer values
 /// (`None` for a real).
@@ -444,12 +442,11 @@ struct Walker<'a, 'u> {
 }
 
 impl Walker<'_, '_> {
-    /// `None` when the charstring computes operands (arithmetic or storage operators) or
-    /// cannot be read, so the calls it makes are unknown.
-    fn run(&mut self, code: &[u8], depth: usize) -> Option<Flow> {
-        if depth > MAX_SUBR_DEPTH {
-            return None;
-        }
+    /// `None` when the charstring computes operands (arithmetic or storage operators),
+    /// cannot be read, or calls subroutines deeper than the stack holds, so the calls it
+    /// makes are unknown.
+    fn run(&mut self, code: &[u8]) -> Option<Flow> {
+        pdf_host::stack::check().ok()?;
         let mut pos = 0;
         while pos < code.len() {
             let b0 = code[pos];
@@ -517,7 +514,7 @@ impl Walker<'_, '_> {
                         }
                         None => {
                             let from = self.seac.len();
-                            let flow = self.run(body, depth + 1);
+                            let flow = self.run(body);
                             let outcome = flow.map(|flow| Outcome {
                                 flow,
                                 stack: self.stack.clone(),
@@ -694,7 +691,7 @@ impl<'a> Source<'a> {
                 stack: Vec::new(),
                 stems: 0,
             };
-            let known = walker.run(code, 0).is_some();
+            let known = walker.run(code).is_some();
             let seac = std::mem::take(&mut walker.seac);
             used.known &= known;
             for code in seac {

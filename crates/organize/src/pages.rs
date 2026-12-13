@@ -113,8 +113,8 @@ pub(crate) fn register_after_layout(registry: &mut Registry) {
 
 fn blank(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let count = *required::<i64>(matches, "count")?;
-    if !(1..=100).contains(&count) {
-        return Err(GoatError::message("--count must be between 1 and 100"));
+    if count < 1 {
+        return Err(GoatError::message("--count must be 1 or more"));
     }
     let src = source(matches)?;
     let out = out_path(matches, &src, "blank-pages")?;

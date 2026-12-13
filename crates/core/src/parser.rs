@@ -349,7 +349,7 @@ fn stream_data_end(data: &[u8], start: usize, declared: Option<usize>) -> (usize
         .filter(|&end| end <= data.len())
     {
         let mut q = end;
-        while q < data.len() && q - end < 64 && is_whitespace(data[q]) {
+        while q < data.len() && is_whitespace(data[q]) {
             q += 1;
         }
         if data[q..].starts_with(b"endstream") {

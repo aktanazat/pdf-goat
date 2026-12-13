@@ -78,13 +78,16 @@ impl Scratch {
 }
 
 /// Stands in for `pdf-goat` to show how the server stops a child, which `pdf-goat`
-/// cannot show because it never outlives SIGTERM. Run as `--agent ignore-term` it logs
+/// cannot show because it never outlives SIGTERM, and to write more stderr than comes back
+/// inline: as `--agent chatty` it writes 5,000 bytes to stderr and prints `{"ok": true}`.
+/// Run as `--agent ignore-term` it logs
 /// `term PID` on SIGTERM and keeps running; as `--agent finish-on-term` it logs
 /// `term PID`, takes a moment, logs `done PID` and exits. It logs `start PID` once its
 /// trap is set, and ends by itself once the server that started it is gone.
 const STAND_IN: &str = r#"#!/bin/sh
 log="${0%/*}/log"
 case "$2" in
+chatty) yes 'a line on stderr' | head -c 5000 >&2; echo '{"ok": true}'; exit 0 ;;
 ignore-term) trap 'echo "term $$" >> "$log"' TERM ;;
 finish-on-term) trap 'echo "term $$" >> "$log"; sleep 0.2; echo "done $$" >> "$log"; exit 0' TERM ;;
 *) exit 2 ;;
@@ -831,4 +834,24 @@ fn capabilities_resources_read_what_pdf_goat_lists() {
             None => assert!(response.get("error").is_some(), "{uri}: {response}"),
         }
     }
+}
+
+#[test]
+fn stderr_longer_than_comes_back_inline_is_saved_whole() {
+    // 5,000 bytes of stderr: the last 4,000 characters come back, and the rest used to be
+    // lost; now all of it is saved and its path given.
+    let scratch = Scratch::new();
+    let stand_in = scratch.stand_in("chatty");
+    let mut client = Client::start_binary(&stand_in.server, &scratch.home());
+    let result = client.call("run", json!({ "command": "chatty" }));
+    assert!(!result.is_error(), "{}", result.0);
+    let texts = result.texts();
+    let note = texts
+        .iter()
+        .find(|text| text.contains("all of it is kept"))
+        .unwrap_or_else(|| panic!("no note of the saved stderr: {}", result.0));
+    let path = note.rsplit(": ").next().expect("a path");
+    let saved = fs::read(path).expect("the saved stderr");
+    assert_eq!(saved.len(), 5000);
+    assert!(saved.starts_with(b"a line on stderr\n"));
 }

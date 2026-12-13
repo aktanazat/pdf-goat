@@ -333,7 +333,7 @@ pub(crate) fn parse_cmap(data: &[u8], rec: TableRecord) -> Vec<CmapSubtable> {
     let Some(count) = read_u16(data, base + 2) else {
         return out;
     };
-    for i in 0..usize::from(count).min(256) {
+    for i in 0..usize::from(count) {
         let r = base + 4 + 8 * i;
         let (Some(platform), Some(encoding), Some(off)) = (
             read_u16(data, r),

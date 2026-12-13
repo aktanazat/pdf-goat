@@ -260,3 +260,33 @@ fn asserted_dates_follow_calendar_and_iso_week_boundaries() {
         assert_eq!(parsed["freshness"]["asserted_conferral_date"], expected);
     }
 }
+
+#[test]
+fn every_unparsed_line_is_named_in_the_warnings() {
+    // Twelve lines in the term that the reader cannot place: the warnings name each of them,
+    // where they used to stop at ten.
+    let work = work();
+    let remarks: Vec<String> = (1..=12)
+        .map(|n| format!("remark {n} see the registrar"))
+        .collect();
+    let lines: Vec<&str> = std::iter::once("CS 101 Intro to Computing A 4.00 16.00")
+        .chain(remarks.iter().map(String::as_str))
+        .collect();
+    let source = work.path().join("remarks.pdf");
+    fs::write(
+        &source,
+        goat_fixtures::transcript("2026-04-03", &[("Fall 2025", &lines)]),
+    )
+    .expect("transcript fixture");
+    let parsed = pdf_text::transcript::parse_transcript(&source, None).expect("transcript parsing");
+    let quality = &parsed["parse_quality"];
+    let count = quality["unparsed_line_count"].as_u64().expect("count");
+    assert!(count >= 12, "{quality}");
+    assert_eq!(
+        quality["warnings"]
+            .as_array()
+            .map(|warnings| warnings.len() as u64),
+        Some(count),
+        "{quality}"
+    );
+}

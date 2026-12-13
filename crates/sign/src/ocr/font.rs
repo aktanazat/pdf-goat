@@ -136,7 +136,7 @@ impl Fonts {
                 let Ok(mut data) = std::fs::read(path) else {
                     continue;
                 };
-                let count = Font::face_count(&data).unwrap_or(0).min(256);
+                let count = Font::face_count(&data).unwrap_or(0);
                 for index in 0..count {
                     if preferred
                         .as_ref()

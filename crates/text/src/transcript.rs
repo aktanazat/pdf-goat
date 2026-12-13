@@ -410,7 +410,7 @@ pub fn parse_transcript(path: &Path, conferred: Option<&str>) -> Result<Value, G
         .chain(&transfer)
         .map(|v| v["courses"].as_array().map_or(0, Vec::len))
         .sum::<usize>();
-    let quality = json!({"confidence":if ratio>=0.8 {"high"} else if ratio>=0.5 {"medium"} else {"low"},"matched_line_count":matched,"unparsed_line_count":unmatched.len(),"unparsed_lines":unmatched.len(),"course_count":courses,"term_count":terms.len(),"warnings":unmatched.iter().take(10).collect::<Vec<_>>()});
+    let quality = json!({"confidence":if ratio>=0.8 {"high"} else if ratio>=0.5 {"medium"} else {"low"},"matched_line_count":matched,"unparsed_line_count":unmatched.len(),"unparsed_lines":unmatched.len(),"course_count":courses,"term_count":terms.len(),"warnings":unmatched});
     let freshness = freshness(issue, asserted, &terms);
     let provenance = crate::transcript_io::provenance(&source, doc.count, &metadata)?;
     Ok(

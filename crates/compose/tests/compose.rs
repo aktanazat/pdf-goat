@@ -631,3 +631,229 @@ fn a_dotted_border_of_twelve_thousand_dots_reaches_the_end_of_its_box() {
         reach(&solid)
     );
 }
+
+/// Runs `work` on a thread with the 8 MiB stack the command line's main thread has.
+fn on_a_full_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, work)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .join()
+            .unwrap_or_else(|_| panic!("the work panicked"))
+    })
+}
+
+#[test]
+fn a_style_a_hundred_and_fifty_elements_deep_applies() {
+    // Past 128 levels the elements below were flattened into their text, their styles lost:
+    // the hidden paragraph showed.
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let html = format!(
+        "<style>.gone {{ display: none }}</style>{}{HIDDEN}{}",
+        "<div>".repeat(150),
+        "</div>".repeat(150)
+    );
+    let text = on_a_full_stack(|| all_text(&html_document(home.path(), &html)));
+    assert!(
+        text.contains("shown-paragraph") && !text.contains("hidden-paragraph"),
+        "{text}"
+    );
+}
+
+#[test]
+fn flex_containers_nested_past_the_stack_fail_saying_so() {
+    // Five thousand flex containers, each laid out inside the one around it: the run stops
+    // with an error where the stack runs out, and writes nothing.
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let input = home.path().join("deep.html");
+    let output = home.path().join("deep.pdf");
+    std::fs::write(
+        &input,
+        format!(
+            "{}<p>inside</p>{}",
+            "<div style=\"display:flex\">".repeat(5000),
+            "</div>".repeat(5000)
+        ),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let result = on_a_full_stack(|| {
+        run(
+            home.path(),
+            &[
+                "from-html",
+                &input.to_string_lossy(),
+                "-o",
+                &output.to_string_lossy(),
+            ],
+        )
+    });
+    let error = result.expect_err("nesting past the stack fails");
+    assert!(
+        error
+            .to_string()
+            .contains("nest deeper than the stack holds"),
+        "{error}"
+    );
+    assert!(!output.exists());
+}
+
+#[test]
+fn a_grid_template_of_more_than_four_thousand_cells_places_its_areas() {
+    // Two rows of 2,049 columns: past the 4,096 cells a template was read to, after which
+    // its areas were ignored and the items fell in document order.
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let row = |name: &str| vec![name; 2049].join(" ");
+    let html = format!(
+        "<style>.g {{ display: grid; grid-template-areas: \"{}\" \"{}\" }} .x {{ grid-area: a }} .y {{ grid-area: b }}</style><div class=g><div class=y>second</div><div class=x>first</div></div>",
+        row("a"),
+        row("b")
+    );
+    let text = all_text(&html_document(home.path(), &html));
+    let (first, second) = (text.find("first"), text.find("second"));
+    assert!(first.is_some() && first < second, "{text}");
+}
+
+#[test]
+fn a_selector_of_more_classes_wins_past_a_thousand_and_twenty_three() {
+    // 1,024 classes outrank 1,023 classes and a type. The counts used to stop at 1,023 each,
+    // so the type decided and the paragraph showed.
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let classes: Vec<String> = (0..1024).map(|i| format!("c{i}")).collect();
+    let all: String = classes.iter().map(|c| format!(".{c}")).collect();
+    let fewer: String = classes[..1023].iter().map(|c| format!(".{c}")).collect();
+    let html = format!(
+        "<style>{all} {{ display: none }} p{fewer} {{ display: block }}</style><p class=\"{}\">hidden-paragraph</p><p>shown-paragraph</p>",
+        classes.join(" ")
+    );
+    let text = all_text(&html_document(home.path(), &html));
+    assert!(
+        text.contains("shown-paragraph") && !text.contains("hidden-paragraph"),
+        "{text}"
+    );
+}
+
+/// The words of every page of `doc`, as `extract_page` reads them.
+fn words(doc: &Document) -> Vec<String> {
+    let pages = doc.pages().unwrap_or_else(|e| panic!("{e}"));
+    (0..pages.len())
+        .flat_map(|index| {
+            pdf_text::extract_page(doc, index, pdf_text::TextFlags::WORDS)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .words()
+                .iter()
+                .map(|word| word.text.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+const SVG: &str = "xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"50\" font-family=\"Arial\" font-size=\"16\"";
+
+#[test]
+fn an_svg_image_twenty_images_deep_keeps_its_label() {
+    // Each SVG shows the next as an image, twenty deep: past the 16 levels nested SVG images
+    // were opened to, after which the innermost was left out with its label.
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    for level in 0..20 {
+        let body = if level == 19 {
+            "<text x=\"5\" y=\"30\">innermost</text>".to_owned()
+        } else {
+            format!(
+                "<image href=\"n{}.svg\" width=\"100\" height=\"50\"/>",
+                level + 1
+            )
+        };
+        std::fs::write(
+            home.path().join(format!("n{level}.svg")),
+            format!("<svg {SVG}>{body}</svg>"),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+    let doc = html_document(home.path(), "<img src='n0.svg' width='100' height='50'>");
+    assert_eq!(words(&doc), ["innermost"]);
+}
+
+#[test]
+fn svg_images_that_show_each_other_are_opened_once() {
+    // a.svg shows b.svg, which shows a.svg again: the loop is left out, the labels kept.
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(
+        home.path().join("a.svg"),
+        format!("<svg {SVG}><text x=\"5\" y=\"20\">outer</text><image href=\"b.svg\" width=\"100\" height=\"50\"/></svg>"),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(
+        home.path().join("b.svg"),
+        format!("<svg {SVG}><text x=\"5\" y=\"45\">inner</text><image href=\"a.svg\" width=\"100\" height=\"50\"/></svg>"),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let doc = html_document(home.path(), "<img src='a.svg' width='100' height='50'>");
+    assert_eq!(words(&doc), ["outer", "inner"]);
+}
+
+#[test]
+fn an_svg_label_three_hundred_groups_deep_is_kept() {
+    // Past 256 nested groups the whole picture was left out.
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let svg = format!(
+        "<svg {SVG}>{}<text x=\"5\" y=\"30\">grouped</text>{}</svg>",
+        "<g>".repeat(300),
+        "</g>".repeat(300)
+    );
+    std::fs::write(home.path().join("groups.svg"), svg).unwrap_or_else(|e| panic!("{e}"));
+    let doc = on_a_full_stack(|| {
+        html_document(
+            home.path(),
+            "<img src='groups.svg' width='100' height='50'>",
+        )
+    });
+    assert_eq!(words(&doc), ["grouped"]);
+}
+
+#[test]
+fn an_svg_label_under_masks_past_thirty_two_mebibytes_is_kept() {
+    // Nine clipped groups nest in a 1,000 by 1,000 picture, each holding a 2,000 by 2,000
+    // mask: 36 million bytes, past the 32 MiB of masks a picture was allowed before it was
+    // left out whole.
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"1000\" font-family=\"Arial\" font-size=\"40\"><defs><clipPath id=\"all\"><rect width=\"1000\" height=\"1000\"/></clipPath></defs>{}<text x=\"50\" y=\"100\">masked</text>{}</svg>",
+        "<g clip-path=\"url(#all)\">".repeat(9),
+        "</g>".repeat(9)
+    );
+    std::fs::write(home.path().join("masked.svg"), svg).unwrap_or_else(|e| panic!("{e}"));
+    let doc = html_document(
+        home.path(),
+        "<style>@page { size: 800pt 800pt; margin: 0 }</style><img src='masked.svg' width='500' height='500'>",
+    );
+    assert_eq!(words(&doc), ["masked"]);
+}
+
+#[test]
+fn an_svg_clip_path_clipped_seventy_times_over_keeps_its_label() {
+    // Each clip path is itself clipped by the next, seventy deep: past the 64 a chain was
+    // followed to, after which the whole picture was left out.
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let clips: String = (0..70)
+        .map(|level| {
+            let next = if level < 69 {
+                format!(" clip-path=\"url(#c{})\"", level + 1)
+            } else {
+                String::new()
+            };
+            format!(
+                "<clipPath id=\"c{level}\"{next}><rect width=\"100\" height=\"50\"/></clipPath>"
+            )
+        })
+        .collect();
+    let svg = format!(
+        "<svg {SVG}><defs>{clips}</defs><g clip-path=\"url(#c0)\"><text x=\"5\" y=\"30\">clipped</text></g></svg>"
+    );
+    std::fs::write(home.path().join("clipped.svg"), svg).unwrap_or_else(|e| panic!("{e}"));
+    let doc = html_document(
+        home.path(),
+        "<img src='clipped.svg' width='100' height='50'>",
+    );
+    assert_eq!(words(&doc), ["clipped"]);
+}

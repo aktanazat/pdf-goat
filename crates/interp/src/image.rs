@@ -251,7 +251,7 @@ impl PdfImage {
         object: Option<ObjRef>,
         stream: Stream,
     ) -> Result<PdfImage, InterpError> {
-        load(context, object, stream, 0)
+        load(context, object, stream, &[])
     }
 }
 
@@ -266,11 +266,12 @@ pub(crate) struct ImageContext<'a> {
     pub(crate) defaults: &'a Arc<DefaultSpaces>,
 }
 
+/// `masking`: the images this one is loaded as a mask of, nearest last.
 fn load(
     context: ImageContext<'_>,
     object: Option<ObjRef>,
     stream: Stream,
-    depth: usize,
+    masking: &[ObjRef],
 ) -> Result<PdfImage, InterpError> {
     let ImageContext {
         doc,
@@ -279,9 +280,14 @@ fn load(
         params,
         defaults,
     } = context;
-    if depth >= 16 {
-        return Err(InterpError::Limit("image mask recursion exceeds 16".into()));
+    if object.is_some_and(|id| masking.contains(&id)) {
+        return Err(InterpError::Limit(
+            "an image's masks come back to the image".into(),
+        ));
     }
+    pdf_host::stack::check()
+        .map_err(|_| InterpError::Limit("image masks nested deeper than the stack holds".into()))?;
+    let masked: Vec<ObjRef> = masking.iter().copied().chain(object).collect();
     let d = &stream.dict;
     let get = |long: &[u8], short: &[u8]| {
         d.get(long)
@@ -453,7 +459,7 @@ fn load(
     let mask = doc.resolve_key(d, b"Mask")?;
     let mut matte = Vec::new();
     if let Some(s) = smask.as_stream() {
-        let image = load(context, d.get_ref(b"SMask"), s.clone(), depth + 1)?;
+        let image = load(context, d.get_ref(b"SMask"), s.clone(), &masked)?;
         let max = f64::from((1u32 << image.sample_bits) - 1);
         let [lo, hi] = image.decode[0];
         alpha = Some(AlphaChannel {
@@ -470,7 +476,7 @@ fn load(
             matte = a.iter().map(|o| o.as_f64().unwrap_or(0.0) as f32).collect();
         }
     } else if let Some(s) = mask.as_stream() {
-        let image = load(context, d.get_ref(b"Mask"), s.clone(), depth + 1)?.decode_stencil()?;
+        let image = load(context, d.get_ref(b"Mask"), s.clone(), &masked)?.decode_stencil()?;
         alpha = Some(AlphaChannel {
             width: image.width,
             height: image.height,

@@ -425,7 +425,7 @@ fn read_number_array(lx: &mut Lexer<'_>) -> Vec<f64> {
         match tok {
             Token::CloseArray | Token::CloseProc => break,
             t => match number(&t) {
-                Some(v) if out.len() < 16 => out.push(v),
+                Some(v) => out.push(v),
                 _ => break,
             },
         }

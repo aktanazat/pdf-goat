@@ -315,10 +315,8 @@ fn count(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatErro
 fn text_blocks(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let max = *required::<i64>(matches, "max_blocks")?;
     let start = *required::<i64>(matches, "start_block")?;
-    if !(1..=1000).contains(&max) {
-        return Err(GoatError::message(
-            "--max-blocks must be between 1 and 1000",
-        ));
+    if max < 1 {
+        return Err(GoatError::message("--max-blocks must be 1 or more"));
     }
     if start < 0 {
         return Err(GoatError::message("--start-block must be zero or greater"));

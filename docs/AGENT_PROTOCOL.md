@@ -711,8 +711,8 @@ A tool result holds, in order:
 
 - The command's JSON, compact, with the keys in `pdf-goat`'s order. Output that is not JSON, such as `--help`, comes back as text.
 - For a successful command, the PNG and JPEG files in `outputs` as images: the first four of at most 5 MiB each.
-- A note when the JSON was shortened, an image was left out, or a failed command printed no JSON.
-- The last 4,000 characters of stderr, when it is not empty.
+- A note when the JSON was shortened, an image was left out, stderr was longer than comes back, or a failed command printed no JSON.
+- The last 4,000 characters of stderr, when it is not empty. A longer stderr is saved byte for byte as `stderr-N.txt` in the session directory, and the note names that file.
 
 Compact JSON over 24,000 bytes comes back shortened: the same top-level keys in the same order, with each value over 1,000 bytes replaced by a marker such as `"[omitted: array of 312 items, 1180342 bytes]"` (`array of N items`, `object of N keys`, or `string of N characters`). The command's stdout is saved byte for byte as `result-N.json` in the session directory, and the note names that file.
 

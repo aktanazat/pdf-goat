@@ -20,10 +20,11 @@ pub struct Glyph {
     pub transform: Transform,
 }
 
-fn tree(bytes: &[u8], assets: &Assets, base: &Url, depth: u8) -> Option<usvg::Tree> {
-    if depth >= 16 {
-        return None;
-    }
+/// `within`: the SVG documents this one is an image of, outermost first; one that comes
+/// back to a document already open is left out.
+fn tree(bytes: &[u8], assets: &Assets, base: &Url, within: &[Url]) -> Option<usvg::Tree> {
+    pdf_host::stack::check().ok()?;
+    let chain: Vec<Url> = within.iter().cloned().chain([base.clone()]).collect();
     let resolver = usvg::ImageHrefResolver {
         resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
         resolve_string: Box::new(move |href, _options| {
@@ -42,7 +43,8 @@ fn tree(bytes: &[u8], assets: &Assets, base: &Url, depth: u8) -> Option<usvg::Tr
                 _ if bytes.starts_with(b"GIF8") => {
                     Some(usvg::ImageKind::GIF(Arc::new(bytes.clone())))
                 }
-                _ => tree(bytes, assets, &asset.url, depth + 1).map(usvg::ImageKind::SVG),
+                _ if chain.contains(&asset.url) => None,
+                _ => tree(bytes, assets, &asset.url, &chain).map(usvg::ImageKind::SVG),
             }
         }),
     };
@@ -55,7 +57,7 @@ fn tree(bytes: &[u8], assets: &Assets, base: &Url, depth: u8) -> Option<usvg::Tr
 }
 
 pub fn rasterize(bytes: &[u8], assets: &Assets, base: &Url, fonts: &mut Fonts) -> Option<Image> {
-    let tree = tree(bytes, assets, base, 0)?;
+    let tree = tree(bytes, assets, base, &[])?;
     let size = tree.size();
     let width = (size.width() * 2.0).ceil() as u32;
     let height = (size.height() * 2.0).ceil() as u32;
@@ -81,7 +83,7 @@ pub fn rasterize(bytes: &[u8], assets: &Assets, base: &Url, fonts: &mut Fonts) -
         mask: None,
         mask_bytes: 0,
     };
-    labels.group(tree.root(), scope, 0)?;
+    labels.group(tree.root(), scope)?;
     let mut samples = Vec::with_capacity(count as usize * 3);
     let mut alpha = Vec::with_capacity(count as usize);
     for pixel in pixmap.pixels() {
@@ -122,10 +124,8 @@ struct Scope<'a> {
 }
 
 impl Labels<'_> {
-    fn group(&mut self, group: &usvg::Group, scope: Scope<'_>, depth: u16) -> Option<()> {
-        if depth >= 256 {
-            return None;
-        }
+    fn group(&mut self, group: &usvg::Group, scope: Scope<'_>) -> Option<()> {
+        pdf_host::stack::check().ok()?;
         if group.opacity().get() == 0.0 {
             return Some(());
         }
@@ -136,9 +136,8 @@ impl Labels<'_> {
             } else {
                 0
             };
-        if mask_bytes > 32 * 1024 * 1024 {
-            return None;
-        }
+        // Each masked group nesting holds a mask the size of the raster.
+        pdf_host::memory::check(mask_bytes as u64).ok()?;
         let transform = self
             .raster
             .pre_concat(scope.outer)
@@ -171,7 +170,7 @@ impl Labels<'_> {
         };
         for node in group.children() {
             match node {
-                usvg::Node::Group(child) => self.group(child, scope, depth + 1)?,
+                usvg::Node::Group(child) => self.group(child, scope)?,
                 usvg::Node::Text(text) => self.text(text, scope.database, scope.outer, scope.mask),
                 usvg::Node::Image(image) if image.is_visible() => {
                     if let usvg::ImageKind::SVG(tree) = image.kind() {
@@ -180,7 +179,7 @@ impl Labels<'_> {
                             outer: scope.outer.pre_concat(image.abs_transform()),
                             ..scope
                         };
-                        self.group(tree.root(), nested, depth + 1)?;
+                        self.group(tree.root(), nested)?;
                     }
                 }
                 _ => {}
@@ -391,7 +390,8 @@ fn clip_mask(
 ) -> Option<Mask> {
     let mut combined = Mask::new(width, height)?;
     combined.data_mut().fill(255);
-    for _ in 0..64 {
+    // A clip path's own clip paths: usvg builds them as a tree, so the chain ends.
+    loop {
         let mut pixels = tiny_skia::Pixmap::new(width, height)?;
         render_children(
             clip.root(),
@@ -407,7 +407,6 @@ fn clip_mask(
         };
         clip = next;
     }
-    None
 }
 
 fn image_mask(
@@ -418,7 +417,8 @@ fn image_mask(
 ) -> Option<Mask> {
     let mut combined = Mask::new(width, height)?;
     combined.data_mut().fill(255);
-    for _ in 0..64 {
+    // A mask's own masks: usvg builds them as a tree, so the chain ends.
+    loop {
         let mut pixels = tiny_skia::Pixmap::new(width, height)?;
         render_children(mask.root(), transform, &mut pixels);
         let kind = match mask.kind() {
@@ -438,5 +438,4 @@ fn image_mask(
         };
         mask = next;
     }
-    None
 }

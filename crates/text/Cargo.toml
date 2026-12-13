@@ -17,6 +17,7 @@ fancy-regex = "0.19.2"
 goat-common = { workspace = true }
 pdf-codec = { workspace = true }
 pdf-core = { workspace = true }
+pdf-host = { workspace = true }
 pdf-interp = { workspace = true }
 pdf-meaning = { workspace = true }
 # Python dicts keep insertion order; every JSON object the CLI prints must too.

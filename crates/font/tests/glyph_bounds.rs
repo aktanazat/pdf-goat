@@ -366,9 +366,19 @@ fn cff_int(value: usize) -> Vec<u8> {
 /// A bare CFF font: glyph 0 an empty `.notdef`, glyph 1 `glyph`, and `subrs` as its local
 /// subroutines.
 fn cff_with_subrs(glyph: Vec<u8>, subrs: &[Vec<u8>]) -> Font {
+    Font::parse(cff_program(glyph, subrs)).expect("valid CFF fixture")
+}
+
+/// The program of [`cff_with_subrs`].
+fn cff_program(glyph: Vec<u8>, subrs: &[Vec<u8>]) -> Vec<u8> {
+    cff_program_with_top(glyph, subrs, &[])
+}
+
+/// [`cff_program`] with `extra` entries at the start of its Top DICT.
+fn cff_program_with_top(glyph: Vec<u8>, subrs: &[Vec<u8>], extra: &[u8]) -> Vec<u8> {
     let header = [1u8, 0, 4, 4];
     let name = cff_index(&[b"B".to_vec()]);
-    let top_size = cff_index(&[vec![0; 17]]).len();
+    let top_size = cff_index(&[vec![0; 17 + extra.len()]]).len();
     let strings = cff_index(&[]);
     let global = cff_index(&[]);
     let charstrings = cff_index(&[vec![14], glyph]);
@@ -377,6 +387,7 @@ fn cff_with_subrs(glyph: Vec<u8>, subrs: &[Vec<u8>]) -> Font {
     // The private dictionary is six bytes, so the local subroutines start right after it.
     let private = [cff_int(6), vec![19]].concat();
     let top = [
+        extra.to_vec(),
         cff_int(charstrings_at),
         vec![17],
         cff_int(private.len()),
@@ -384,7 +395,7 @@ fn cff_with_subrs(glyph: Vec<u8>, subrs: &[Vec<u8>]) -> Font {
         vec![18],
     ]
     .concat();
-    let data = [
+    [
         header.to_vec(),
         name,
         cff_index(&[top]),
@@ -394,8 +405,7 @@ fn cff_with_subrs(glyph: Vec<u8>, subrs: &[Vec<u8>]) -> Font {
         private,
         cff_index(subrs),
     ]
-    .concat();
-    Font::parse(data).expect("valid CFF fixture")
+    .concat()
 }
 
 /// A local subroutine drawing the square from (100, 200) to (150, 300), then returning.
@@ -451,4 +461,82 @@ fn a_cff_glyph_calling_a_subroutine_four_hundred_thousand_times_draws() {
     glyph.extend_from_slice(&[10, 14]);
     let font = cff_with_subrs(glyph, &[vec![11], cff_square()]);
     assert_eq!(font.glyph_bounds(1), Ok(Some(SQUARE)));
+}
+
+#[test]
+fn subsetting_follows_subroutines_twenty_deep_and_drops_the_unused_one() {
+    // Glyph 1 reaches its outline through twenty nested subroutines; a twenty-first, 5,000
+    // bytes long, is called by nothing. Past ten levels the subsetter stopped following the
+    // calls and kept every subroutine.
+    let mut subrs: Vec<Vec<u8>> = (0..20)
+        .map(|level| {
+            if level == 19 {
+                cff_square()
+            } else {
+                [cff_number(level + 1 - 107), vec![10, 11]].concat()
+            }
+        })
+        .collect();
+    subrs.push([vec![139; 5000], vec![11]].concat());
+    let program = cff_program([cff_number(-107), vec![10, 14]].concat(), &subrs);
+    let keep: std::collections::BTreeSet<u16> = [0, 1].into_iter().collect();
+    let forgotten = pdf_font::forget_glyphs(program, &keep).expect("subset");
+    assert!(
+        forgotten.data.len() < 5000,
+        "{} bytes",
+        forgotten.data.len()
+    );
+    let font = Font::parse(forgotten.data).expect("the subset parses");
+    assert_eq!(font.glyph_bounds(1), Ok(Some(SQUARE)));
+}
+
+#[test]
+fn a_cff_real_number_of_seventy_characters_parses() {
+    // The italic angle is written with sixty-eight digits after the point: past the 64
+    // characters a real number was read to before the font was refused as malformed.
+    let mut nibbles = vec![0, 0xa];
+    nibbles.extend([1; 68]);
+    nibbles.extend([0xf, 0xf]);
+    let mut angle = vec![30];
+    angle.extend(nibbles.chunks(2).map(|pair| pair[0] << 4 | pair[1]));
+    angle.extend([12, 2]);
+    let program = cff_program_with_top(
+        [cff_number(-107), vec![10, 14]].concat(),
+        &[cff_square()],
+        &angle,
+    );
+    let font = Font::parse(program).expect("the font parses");
+    assert_eq!(font.glyph_bounds(1), Ok(Some(SQUARE)));
+}
+
+#[test]
+fn a_cmap_of_three_hundred_encodings_maps_through_its_last() {
+    // The only usable encoding record is the three hundredth: past the 256 records a cmap was
+    // read to, after which the font mapped no character.
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes());
+    cmap.extend_from_slice(&300u16.to_be_bytes());
+    let unknown_at = 4 + 300 * 8_u32;
+    let format4_at = unknown_at + 4;
+    for index in 0..300u16 {
+        let (platform, encoding, offset) = if index == 299 {
+            (3u16, 1u16, format4_at)
+        } else {
+            (1, 0, unknown_at)
+        };
+        cmap.extend_from_slice(&platform.to_be_bytes());
+        cmap.extend_from_slice(&encoding.to_be_bytes());
+        cmap.extend_from_slice(&offset.to_be_bytes());
+    }
+    // A subtable of a format no reader knows, then format 4 mapping 'A' to glyph 1.
+    cmap.extend_from_slice(&[0, 99, 0, 4]);
+    for value in [
+        4u16, 32, 0, 4, 4, 1, 0, 0x41, 0xFFFF, 0, 0x41, 0xFFFF, 0xFFC0, 1, 0, 0,
+    ] {
+        cmap.extend_from_slice(&value.to_be_bytes());
+    }
+    let mut tables = font_tables(&[Vec::new(), rectangle()], &[0, 0]);
+    tables.push((*b"cmap", cmap));
+    let font = Font::parse(sfnt(tables)).expect("valid sfnt fixture");
+    assert_eq!(font.glyph_for_char('A'), Some(1));
 }

@@ -413,3 +413,23 @@ fn a_file_of_five_thousand_updates_loads() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn a_stream_whose_endstream_follows_a_hundred_spaces_keeps_its_declared_length() -> TestResult {
+    // The five declared bytes are followed by a hundred spaces before `endstream`. Past 64
+    // whitespace bytes the declared length was dropped and the spaces read as data.
+    let objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Data 3 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [] /Count 0 >>".to_owned(),
+        format!(
+            "<< /Length 5 >>\nstream\nhello{}\nendstream",
+            " ".repeat(100)
+        ),
+    ];
+    let doc = Document::load(file_of(&objects))?;
+    let Object::Stream(stream) = doc.get(ObjRef::new(3, 0))? else {
+        return Err("object 3 is a stream".into());
+    };
+    assert_eq!(doc.decode_stream(&stream)?.data, b"hello");
+    Ok(())
+}

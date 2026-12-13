@@ -156,38 +156,37 @@ fn is_condensed(name: &str) -> bool {
         .any(|word| name.contains(word))
 }
 
-/// Reads the usable faces of a font file: TrueType outlines, normal width.
+/// Reads the usable faces of a font file: TrueType outlines, normal width. Faces are read
+/// one at a time, so a collection of any size holds one face beside the file.
 fn scan_faces(path: &str) -> Vec<FaceInfo> {
     let Ok(data) = std::fs::read(path) else {
         return Vec::new();
     };
-    let count = Font::face_count(&data).unwrap_or(0).min(64);
-    let fonts: Vec<(u32, Font)> = if count == 1 {
-        Font::parse(data)
-            .map(|font| vec![(0, font)])
-            .unwrap_or_default()
-    } else {
-        (0..count)
-            .filter_map(|index| {
-                Font::parse_face(data.clone(), index)
-                    .ok()
-                    .map(|font| (index, font))
-            })
-            .collect()
-    };
-    fonts
-        .into_iter()
-        .filter(|(_, font)| {
-            font.kind() == FontKind::TrueType
-                && !is_condensed(&font.postscript_name().unwrap_or_default())
-        })
-        .map(|(index, font)| {
+    let usable = |index: u32, font: Font| {
+        (font.kind() == FontKind::TrueType
+            && !is_condensed(&font.postscript_name().unwrap_or_default()))
+        .then(|| {
             let metrics = font.metrics();
             FaceInfo {
                 index,
                 weight: metrics.weight,
                 italic: metrics.is_italic,
             }
+        })
+    };
+    let count = Font::face_count(&data).unwrap_or(0);
+    if count == 1 {
+        return Font::parse(data)
+            .ok()
+            .and_then(|font| usable(0, font))
+            .into_iter()
+            .collect();
+    }
+    (0..count)
+        .filter_map(|index| {
+            Font::parse_face(data.clone(), index)
+                .ok()
+                .and_then(|font| usable(index, font))
         })
         .collect()
 }

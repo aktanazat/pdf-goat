@@ -91,6 +91,9 @@ impl<'a> Engine<'a> {
         width: f32,
         cursor: &mut Cursor,
     ) -> Result<(), taffy::TaffyError> {
+        if !self.deeper() {
+            return Ok(());
+        }
         self.resolve(cursor);
         let top = cursor.y;
         let mut tree = TaffyTree::new();

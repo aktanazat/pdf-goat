@@ -114,10 +114,7 @@ fn set(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let items = data
         .as_array()
         .ok_or_else(|| GoatError::exception("TypeError", "'NoneType' object is not iterable"))?;
-    let mut rows = Vec::with_capacity(items.len().min(100_000));
-    if items.len() > 100_000 {
-        return Err(GoatError::message("outline exceeds 100000 entries"));
-    }
+    let mut rows = Vec::with_capacity(items.len());
     for item in items {
         let level = key(item, "level")?.as_i64().unwrap_or(0);
         let title = key(item, "title")?

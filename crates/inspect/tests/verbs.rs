@@ -607,10 +607,7 @@ fn get_object_shows_the_catalog_trailer_and_page_and_rejects_bad_targets() {
         &["get", "object", &src, "catalog", "--max-bytes", "0"],
     )
     .expect_err("limit checked");
-    assert_eq!(
-        error_text(&limit),
-        "--max-bytes must be between 1 and 1000000"
-    );
+    assert_eq!(error_text(&limit), "--max-bytes must be 1 or more");
 }
 
 #[test]
@@ -828,5 +825,155 @@ fn pdfa_conversion_walks_an_outline_of_a_hundred_items() {
         doc.catalog()
             .expect("catalog")
             .contains_key(b"OutputIntents")
+    );
+}
+
+fn blank_pages(dir: &Path, name: &str, count: usize) -> String {
+    let mut builder = PdfBuilder::new();
+    for _ in 0..count {
+        builder.page(200.0, 200.0);
+    }
+    builder.save(dir.join(name)).to_string_lossy().into_owned()
+}
+
+#[test]
+fn preflight_lists_every_empty_page() {
+    // A hundred and twenty pages that declare no font and no image: the finding lists all of
+    // them, where it used to stop at the first hundred.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = blank_pages(dir.path(), "blank.pdf", 120);
+    let preflight = run(dir.path(), &["preflight", &src]).expect("preflight succeeds");
+    let finding = preflight["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .find(|finding| finding["code"] == "empty_pages")
+        .expect("the empty pages are reported");
+    assert_eq!(finding["count"], 120);
+    assert_eq!(
+        finding["pages"].as_array().map(Vec::len),
+        Some(120),
+        "{finding}"
+    );
+}
+
+#[test]
+fn inspect_lists_more_than_a_hundred_pages_when_asked() {
+    // `--limit 150` used to be refused: a call listed at most 100 pages.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = blank_pages(dir.path(), "long.pdf", 150);
+    let listed = run(dir.path(), &["inspect", &src, "--limit", "150"]).expect("inspect succeeds");
+    assert_eq!(listed["pages"].as_array().map(Vec::len), Some(150));
+    assert_eq!(listed["next_page"], serde_json::Value::Null);
+}
+
+#[test]
+fn compare_structure_names_a_field_seventy_parents_deep_whole() {
+    // The field's full name runs through seventy parents; it used to stop at the sixty-fourth.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut builder = PdfBuilder::new();
+    builder
+        .page(612.0, 792.0)
+        .text_field("leaf", [72.0, 600.0, 272.0, 620.0], "value");
+    let mut doc = builder.build();
+    let catalog_id = doc.catalog_ref().expect("catalog");
+    let mut catalog = doc.catalog().expect("catalog");
+    let form = doc
+        .resolve_dict(catalog.get(b"AcroForm").expect("form"))
+        .expect("form")
+        .expect("form dictionary");
+    let mut top = doc
+        .resolve_array(form.get(b"Fields").expect("fields"))
+        .expect("fields")
+        .expect("field list")[0]
+        .as_reference()
+        .expect("indirect field");
+    for level in 0..70 {
+        let parent = doc.add(pdf_core::Object::Dict(
+            [
+                ("T".into(), pdf_core::Object::text(&format!("p{level}"))),
+                (
+                    "Kids".into(),
+                    pdf_core::Object::Array(vec![pdf_core::Object::Reference(top)]),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        let mut field = doc
+            .get(top)
+            .expect("field")
+            .as_dict()
+            .expect("dict")
+            .clone();
+        field.insert("Parent", pdf_core::Object::Reference(parent));
+        doc.set(top, field);
+        top = parent;
+    }
+    let mut form = form.clone();
+    form.insert(
+        "Fields",
+        pdf_core::Object::Array(vec![pdf_core::Object::Reference(top)]),
+    );
+    catalog.insert("AcroForm", form);
+    doc.set(catalog_id, catalog);
+    let deep = dir.path().join("deep.pdf");
+    fs::write(
+        &deep,
+        doc.save_to_bytes(&pdf_core::SaveOptions::default())
+            .expect("save"),
+    )
+    .expect("write");
+    let plain = blank_pages(dir.path(), "plain.pdf", 1);
+    let compared = run(
+        dir.path(),
+        &["compare", "structure", &deep.to_string_lossy(), &plain],
+    )
+    .expect("compare succeeds");
+    let names = &compared["document"]["field_names"]["file"];
+    let expected: Vec<String> = (0..70)
+        .rev()
+        .map(|level| format!("p{level}"))
+        .chain(["leaf".to_owned()])
+        .collect();
+    assert_eq!(
+        names,
+        &serde_json::json!([expected.join(".")]),
+        "{compared:?}"
+    );
+}
+
+#[test]
+fn get_object_shows_more_than_a_megabyte_of_a_stream_when_asked() {
+    // `--max-bytes` above 1,000,000 used to be refused.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut builder = PdfBuilder::new();
+    let body = vec![b'%'; 1_200_000];
+    builder.page(200.0, 200.0).raw_content(&body);
+    let src = builder
+        .save(dir.path().join("big.pdf"))
+        .to_string_lossy()
+        .into_owned();
+    let page = run(dir.path(), &["get", "object", &src, "page:1"]).expect("page object");
+    let text = page["object"].as_str().expect("object text");
+    let contents = text
+        .split("/Contents")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("contents reference")
+        .to_owned();
+    let shown = run(
+        dir.path(),
+        &["get", "object", &src, &contents, "--max-bytes", "1200001"],
+    )
+    .expect("get object succeeds");
+    let length = shown["stream"]["length"].as_u64().expect("stream length");
+    assert!(length > 1_000_000, "{length}");
+    assert_eq!(shown["stream"]["truncated"], false);
+    assert_eq!(
+        shown["stream"]["text"]
+            .as_str()
+            .map(|text| text.len() as u64),
+        Some(length)
     );
 }

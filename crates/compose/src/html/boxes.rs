@@ -170,7 +170,7 @@ pub fn build(
         background,
         error: None,
     };
-    let block = builder.block(root, Rc::new(style), 0);
+    let block = builder.block(root, Rc::new(style));
     match builder.error {
         Some(error) => Err(error),
         None => Ok((block, builder.background)),
@@ -250,7 +250,7 @@ impl Builder<'_> {
         self.images.load(self.assets, self.base, source, self.fonts)
     }
 
-    fn block(&mut self, id: NodeId, style: SharedStyle, depth: usize) -> Block {
+    fn block(&mut self, id: NodeId, style: SharedStyle) -> Block {
         let marks = self.marks(id, &style);
         if self.dom.tag(id) == "body" && !self.background.visible() {
             self.background = style.background;
@@ -264,7 +264,7 @@ impl Builder<'_> {
         {
             Kind::Image(image)
         } else if style.display == Display::Table {
-            Kind::Table(self.table(id, &style, depth + 1))
+            Kind::Table(self.table(id, &style))
         } else {
             let mut flow = Flow::new(Rc::clone(&style));
             if style.list_inside
@@ -274,7 +274,7 @@ impl Builder<'_> {
                     .push(Inline::Text(marker.clone(), Rc::clone(&style)));
             }
             self.pseudo(id, PseudoElement::Before, &style, &mut flow);
-            self.children(id, &style, &mut flow, depth + 1);
+            self.children(id, &style, &mut flow);
             self.pseudo(id, PseudoElement::After, &style, &mut flow);
             flow.finish()
         };
@@ -287,10 +287,11 @@ impl Builder<'_> {
         }
     }
 
-    fn children(&mut self, id: NodeId, parent: &SharedStyle, flow: &mut Flow, depth: usize) {
-        if depth > 128 {
-            flow.inline
-                .push(Inline::Text(self.dom.text_content(id), Rc::clone(parent)));
+    fn children(&mut self, id: NodeId, parent: &SharedStyle, flow: &mut Flow) {
+        if pdf_host::stack::check().is_err() {
+            self.error.get_or_insert_with(|| {
+                GoatError::message("HTML elements nest deeper than the stack holds")
+            });
             return;
         }
         let dom = self.dom;
@@ -299,13 +300,13 @@ impl Builder<'_> {
                 NodeData::Text(text) => flow
                     .inline
                     .push(Inline::Text(text.clone(), Rc::clone(parent))),
-                NodeData::Element { .. } => self.element(child, parent, flow, depth),
+                NodeData::Element { .. } => self.element(child, parent, flow),
                 _ => {}
             }
         }
     }
 
-    fn element(&mut self, id: NodeId, parent: &SharedStyle, flow: &mut Flow, depth: usize) {
+    fn element(&mut self, id: NodeId, parent: &SharedStyle, flow: &mut Flow) {
         let mut computed = self.stylist.compute(self.dom, id, None, parent, self.fonts);
         if matches!(parent.display, Display::Flex | Display::Grid)
             && matches!(computed.display, Display::Inline | Display::InlineBlock)
@@ -333,7 +334,7 @@ impl Builder<'_> {
                     }
                     _ => {
                         self.pseudo(id, PseudoElement::Before, &style, flow);
-                        self.children(id, &style, flow, depth + 1);
+                        self.children(id, &style, flow);
                         self.pseudo(id, PseudoElement::After, &style, flow);
                     }
                 }
@@ -346,12 +347,12 @@ impl Builder<'_> {
                     flow.inline.push(Inline::Image(image, style));
                 } else {
                     flow.inline
-                        .push(Inline::Block(Box::new(self.block(id, style, depth + 1))));
+                        .push(Inline::Block(Box::new(self.block(id, style))));
                 }
             }
             _ => {
                 flow.flush();
-                flow.blocks.push(self.block(id, style, depth + 1));
+                flow.blocks.push(self.block(id, style));
             }
         }
     }
@@ -416,7 +417,7 @@ impl Builder<'_> {
         value
     }
 
-    fn row(&mut self, id: NodeId, style: SharedStyle, depth: usize) -> Row {
+    fn row(&mut self, id: NodeId, style: SharedStyle) -> Row {
         let mut cells = Vec::new();
         for child in self.dom.element_children(id) {
             let cell_style = Rc::new(
@@ -435,7 +436,7 @@ impl Builder<'_> {
             };
             let (colspan, rowspan) = (span("colspan", 1000), span("rowspan", 65534));
             cells.push(Cell {
-                block: self.block(child, cell_style, depth + 1),
+                block: self.block(child, cell_style),
                 column: 0,
                 colspan,
                 rowspan,
@@ -444,7 +445,7 @@ impl Builder<'_> {
         Row { style, cells }
     }
 
-    fn table(&mut self, id: NodeId, style: &SharedStyle, depth: usize) -> Table {
+    fn table(&mut self, id: NodeId, style: &SharedStyle) -> Table {
         let (mut captions, mut headers, mut bodies, mut footers) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for child in self.dom.element_children(id) {
@@ -453,8 +454,8 @@ impl Builder<'_> {
                     .compute(self.dom, child, None, style, self.fonts),
             );
             match child_style.display {
-                Display::Caption => captions.push(self.block(child, child_style, depth + 1)),
-                Display::Row => bodies.push(self.row(child, child_style, depth + 1)),
+                Display::Caption => captions.push(self.block(child, child_style)),
+                Display::Row => bodies.push(self.row(child, child_style)),
                 Display::RowGroup | Display::HeaderGroup | Display::FooterGroup => {
                     let rows = match child_style.display {
                         Display::HeaderGroup => &mut headers,
@@ -470,7 +471,7 @@ impl Builder<'_> {
                         }
                         let row_style = Rc::new(computed);
                         if row_style.display == Display::Row {
-                            rows.push(self.row(row, row_style, depth + 1));
+                            rows.push(self.row(row, row_style));
                         }
                     }
                 }

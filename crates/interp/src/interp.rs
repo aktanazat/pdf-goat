@@ -504,7 +504,6 @@ struct Engine<'r, 'd> {
     hidden: usize,
     type3_mask: bool,
     type3_fonts: Vec<u64>,
-    compatibility: usize,
     base_ctm: Matrix,
     force_isolated: bool,
 }
@@ -537,7 +536,6 @@ impl<'r, 'd> Engine<'r, 'd> {
             hidden: 0,
             type3_mask: false,
             type3_fonts: Vec::new(),
-            compatibility: 0,
             base_ctm: ctm,
             force_isolated: false,
         }
@@ -777,22 +775,17 @@ impl<'r, 'd> Engine<'r, 'd> {
             }
             ops
         };
-        let mut errors = 0;
+        // Unknown operators are skipped wherever they are, however many there are.
         for (index, op) in ops.iter().enumerate() {
             self.source.op = index;
-            if !self.operator(op, device)? {
-                errors += 1;
-                if errors >= 100 {
-                    break;
-                }
-            }
+            self.operator(op, device)?;
         }
         self.flush();
         self.path_start = 0;
         Ok(())
     }
 
-    fn operator(&mut self, op: &Operation, device: &mut dyn Device) -> Result<bool, InterpError> {
+    fn operator(&mut self, op: &Operation, device: &mut dyn Device) -> Result<(), InterpError> {
         let a = &op.operands;
         let n = |i: usize| a.get(i).and_then(Object::as_f64).unwrap_or(0.0);
         let point = |i| Point::new(n(i), n(i + 1));
@@ -1147,8 +1140,6 @@ impl<'r, 'd> Engine<'r, 'd> {
                     self.type3_mask = false;
                 }
             }
-            b"BX" => self.compatibility += 1,
-            b"EX" => self.compatibility = self.compatibility.saturating_sub(1),
             b"sh" => {
                 if self.hidden == 0
                     && let Some(o) = a
@@ -1175,10 +1166,9 @@ impl<'r, 'd> Engine<'r, 'd> {
                     self.state.params.intent = RenderingIntent::from_pdf_name(name);
                 }
             }
-            b"i" | b"MP" | b"DP" => {}
-            _ => return Ok(self.compatibility != 0),
+            _ => {}
         }
-        Ok(true)
+        Ok(())
     }
 
     fn set_color(&mut self, stroke: bool, space: Arc<ColorSpace>, a: &[Object]) {

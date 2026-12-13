@@ -311,28 +311,42 @@ impl Sampled {
                 0.0
             };
         }
-        // Multilinear interpolation over the 2^m corners (nearest lower
-        // sample beyond 12 inputs).
-        let corners = if m <= 12 { 1usize << m } else { 1 };
+        // Multilinear interpolation over the corners of the cell `x` falls in, as MuPDF
+        // does. Only an input between two samples spreads over both, so inputs that sit on
+        // a sample cost nothing however many there are.
+        let mut base = 0usize;
+        let mut strides = [0usize; MAX_COMPONENTS];
+        let mut spread = [0usize; MAX_COMPONENTS];
+        let mut spreading = 0;
+        let mut stride = *outputs;
+        for i in 0..m {
+            base = base.saturating_add(index[i].saturating_mul(stride));
+            strides[i] = stride;
+            if frac[i] != 0.0 {
+                spread[spreading] = i;
+                spreading += 1;
+            }
+            stride = stride.saturating_mul(size[i]);
+        }
         for (j, slot) in out.iter_mut().enumerate().take(*outputs) {
             let mut acc = 0.0;
-            for corner in 0..corners {
+            for corner in 0..1u64 << spreading {
                 let mut weight = 1.0;
-                let mut offset = 0usize;
-                let mut stride = *outputs;
-                for i in 0..m {
-                    let high = (corner >> i) & 1 == 1;
-                    let (w, idx) = if high {
-                        (frac[i], index[i] + 1)
+                let mut offset = base;
+                for (bit, &i) in spread[..spreading].iter().enumerate() {
+                    if corner >> bit & 1 == 1 {
+                        weight *= frac[i];
+                        offset = offset.saturating_add(strides[i]);
                     } else {
-                        (1.0 - frac[i], index[i])
-                    };
-                    weight *= w;
-                    offset += idx.min(size[i] - 1) * stride;
-                    stride *= size[i];
+                        weight *= 1.0 - frac[i];
+                    }
                 }
                 if weight != 0.0 {
-                    acc += weight * samples.get(offset + j).copied().unwrap_or(0.0);
+                    acc += weight
+                        * samples
+                            .get(offset.saturating_add(j))
+                            .copied()
+                            .unwrap_or(0.0);
                 }
             }
             let [d0, d1] = decode[j];

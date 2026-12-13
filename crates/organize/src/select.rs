@@ -55,7 +55,7 @@ pub(crate) fn cleanup(doc: &mut Document) -> Result<(), GoatError> {
     }
     let mut catalog = doc.catalog().map_err(pdf_error)?;
     if let Some(root) = catalog.get_ref(b"Outlines")
-        && strip_outline(doc, root, &pages, &names, 0, &mut HashSet::new())? == 0
+        && strip_outline(doc, root, &pages, &names, &mut HashSet::new())? == 0
     {
         catalog.remove(b"Outlines");
         doc.set(doc.catalog_ref().map_err(pdf_error)?, catalog);
@@ -99,12 +99,13 @@ fn strip_outline(
     parent: ObjRef,
     pages: &HashSet<ObjRef>,
     names: &HashSet<Vec<u8>>,
-    depth: usize,
     seen: &mut HashSet<ObjRef>,
 ) -> Result<usize, GoatError> {
-    if depth > 64 || !seen.insert(parent) {
+    if !seen.insert(parent) {
         return Ok(0);
     }
+    pdf_host::stack::check()
+        .map_err(|_| GoatError::message("outline items nest deeper than the stack holds"))?;
     let Some(mut root) = doc.get(parent).map_err(pdf_error)?.as_dict().cloned() else {
         return Ok(0);
     };
@@ -120,12 +121,14 @@ fn strip_outline(
             break;
         };
         current = item.get_ref(b"Next");
-        let children = if item.contains_key(b"First") {
-            strip_outline(doc, id, pages, names, depth + 1, seen)?
+        let had_children = item.contains_key(b"First");
+        let children = if had_children {
+            strip_outline(doc, id, pages, names, seen)?
         } else {
             0
         };
-        if children > 0 {
+        if had_children {
+            // Stripping rewrote the item's /First, /Last and /Count, or removed them.
             item = doc
                 .get(id)
                 .map_err(pdf_error)?

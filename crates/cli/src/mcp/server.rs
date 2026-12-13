@@ -52,7 +52,8 @@ rest of the command line, one token per item, exactly as the CLI takes it, for e
 \"-o\", \"/abs/out.pdf\"]. A failed command (nonzero exit or \"ok\": false) comes back \
 as an error carrying pdf-goat's message. PNG and JPEG files in the result's outputs come \
 back as images: the first 4, each at most 5 MiB. A result over 24,000 bytes comes back \
-shortened, with the path of a file that holds all of it. A command that writes replaces \
+shortened, with the path of a file that holds all of it; so does stderr over 4,000 \
+characters. A command that writes replaces \
 an existing -o file, except redact, annotate --quad and security encrypt, decrypt and \
 permissions, which refuse one. Those three security commands read passwords from a private \
 pipe that MCP cannot pass, so they fail here. `office run` executes scripts; `setup` \

@@ -261,7 +261,7 @@ fn blank_rejects_out_of_range_counts_without_output() {
     let case = Case::new();
     let input = case.text("source.pdf", &["one"]);
     let out = case.path("blank.pdf");
-    for count in ["0", "101"] {
+    for count in ["0", "-1"] {
         let error = case
             .run(&[
                 "pages",
@@ -273,7 +273,7 @@ fn blank_rejects_out_of_range_counts_without_output() {
                 out.to_str().expect("path"),
             ])
             .expect_err("invalid count");
-        assert_eq!(error, "--count must be between 1 and 100");
+        assert_eq!(error, "--count must be 1 or more");
         assert!(!out.exists());
     }
 }
@@ -679,4 +679,117 @@ fn a_bates_number_of_a_million_and_one_digits_is_stamped() {
     let first = bates["first"].as_str().expect("first number");
     assert_eq!(first.len(), 1_000_002);
     assert!(first.ends_with("01"), "{}", &first[first.len() - 4..]);
+}
+
+#[test]
+fn blank_inserts_more_than_a_hundred_pages_when_asked() {
+    // `--count 150` used to be refused: at most 100 blank pages a call.
+    let case = Case::new();
+    let input = case.text("source.pdf", &["one"]);
+    let out = case.path("blank.pdf");
+    let result = case
+        .run(&[
+            "pages",
+            "blank",
+            &input,
+            "--count",
+            "150",
+            "-o",
+            out.to_str().expect("path"),
+        ])
+        .expect("blank pages");
+    assert_eq!(case.output(&result).page_count().expect("pages"), 151);
+}
+
+#[test]
+fn an_outline_of_more_than_a_hundred_thousand_items_is_written() {
+    // A hundred thousand and one bookmarks: the outline used to be refused past 100,000.
+    let case = Case::new();
+    let input = case.text("source.pdf", &["one"]);
+    let items: Vec<Value> = (0..100_001)
+        .map(|index| json!({"level": 1, "title": format!("item {index}"), "page": 1}))
+        .collect();
+    let data = case.path("outline.json");
+    std::fs::write(&data, Value::Array(items).to_string()).expect("outline JSON");
+    let set = case
+        .run(&[
+            "bookmarks",
+            "set",
+            &input,
+            "--data",
+            data.to_str().expect("path"),
+        ])
+        .expect("set");
+    let output = set["outputs"][0].as_str().expect("path");
+    let toc = case.run(&["get", "bookmarks", output]).expect("read");
+    let bookmarks = toc["bookmarks"].as_array().expect("bookmarks");
+    assert_eq!(bookmarks.len(), 100_001);
+    assert_eq!(bookmarks[100_000]["title"], "item 100000");
+}
+
+#[test]
+fn reordering_drops_an_unusable_bookmark_seventy_levels_down() {
+    // Sixty-eight bookmarks each nest in the one before; the last holds one that points at a
+    // page and one that points at page number 0, which reordering drops as MuPDF's select
+    // does. Past 64 levels the walk stopped and kept both.
+    let case = Case::new();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R >>".to_owned(),
+        "<< /Type /Outlines /First 5 0 R /Last 5 0 R /Count 70 >>".to_owned(),
+    ];
+    for level in 0..68 {
+        let parent = if level == 0 { 4 } else { 4 + level };
+        let (first, last, count) = if level == 67 {
+            (73, 74, 2)
+        } else {
+            (6 + level, 6 + level, 1)
+        };
+        objects.push(format!(
+            "<< /Title (item {level}) /Parent {parent} 0 R /First {first} 0 R /Last {last} 0 R /Count {count} /Dest [3 0 R /Fit] >>"
+        ));
+    }
+    objects.push("<< /Title (keep) /Parent 72 0 R /Next 74 0 R /Dest [3 0 R /Fit] >>".to_owned());
+    objects.push("<< /Title (drop) /Parent 72 0 R /Prev 73 0 R /Dest [0 /Fit] >>".to_owned());
+    let input = file_of(&case, "deep-outline.pdf", &objects);
+    let result = case
+        .run(&["reorder", &input, "--order", "1"])
+        .expect("reorder");
+    let output = result["outputs"][0].as_str().expect("path");
+    let toc = case.run(&["get", "bookmarks", output]).expect("read");
+    let titles: Vec<&str> = toc["bookmarks"]
+        .as_array()
+        .expect("bookmarks")
+        .iter()
+        .filter_map(|bookmark| bookmark["title"].as_str())
+        .collect();
+    assert_eq!(titles.len(), 69, "{:?}", titles.last());
+    assert_eq!(titles.last(), Some(&"keep"));
+}
+
+#[test]
+fn reordering_drops_the_only_child_bookmark_that_points_nowhere() {
+    // The child points at page number 0, which reordering drops; its parent used to be
+    // written back with its old /First and /Last, so the child stayed in the outline.
+    let case = Case::new();
+    let objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R >>".to_owned(),
+        "<< /Type /Outlines /First 5 0 R /Last 5 0 R /Count 2 >>".to_owned(),
+        "<< /Title (parent) /Parent 4 0 R /First 6 0 R /Last 6 0 R /Count 1 /Dest [3 0 R /Fit] >>"
+            .to_owned(),
+        "<< /Title (child) /Parent 5 0 R /Dest [0 /Fit] >>".to_owned(),
+    ];
+    let input = file_of(&case, "orphan-child.pdf", &objects);
+    let result = case
+        .run(&["reorder", &input, "--order", "1"])
+        .expect("reorder");
+    let output = result["outputs"][0].as_str().expect("path");
+    let toc = case.run(&["get", "bookmarks", output]).expect("read");
+    assert_eq!(
+        toc["bookmarks"],
+        json!([{"level": 1, "title": "parent", "page": 1}])
+    );
 }

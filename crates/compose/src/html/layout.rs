@@ -474,7 +474,23 @@ impl<'a> Engine<'a> {
         self.flow_block(block, x, available, cursor);
     }
 
+    /// False, with the error noted, when the stack cannot hold another level of nesting:
+    /// boxes nest as deep as the stack holds while they are laid out, measured and placed
+    /// in flex and grid containers.
+    pub(super) fn deeper(&mut self) -> bool {
+        if pdf_host::stack::check().is_ok() {
+            return true;
+        }
+        self.error.get_or_insert_with(|| {
+            GoatError::message("HTML elements nest deeper than the stack holds")
+        });
+        false
+    }
+
     fn flow_block(&mut self, block: &'a Block, x: f32, available: f32, cursor: &mut Cursor) {
+        if !self.deeper() {
+            return;
+        }
         let s = &block.style;
         let geom = match &block.kind {
             Kind::Table(table) => Some(self.table_geometry(table, s, available)),
@@ -703,6 +719,9 @@ impl<'a> Engine<'a> {
     pub fn sub_content(&mut self, block: &'a Block, width: f32) -> SubLayout<'a> {
         let saved = std::mem::take(&mut self.state);
         let mut cursor = Cursor::default();
+        if !self.deeper() {
+            return self.finish_sub(saved, 0.0);
+        }
         match &block.kind {
             Kind::Flow(children) => {
                 self.flow_children(children, &block.style, 0.0, width, &mut cursor)
@@ -909,6 +928,9 @@ impl<'a> Engine<'a> {
     }
 
     pub fn intrinsic_content(&mut self, block: &Block) -> (f32, f32) {
+        if !self.deeper() {
+            return (0.0, 0.0);
+        }
         match &block.kind {
             Kind::Image(id) => {
                 let (w, _) = self.image_size(*id, &block.style, 1.0e6);

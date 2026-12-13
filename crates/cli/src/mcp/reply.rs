@@ -1,6 +1,6 @@
 //! Turns a finished `pdf-goat` child into MCP content: its JSON in compact form
 //! (summarized, and saved whole, when large), its PNG and JPEG outputs as images, and
-//! the tail of its stderr.
+//! the tail of its stderr (saved whole when longer).
 
 use std::io;
 use std::path::Path;
@@ -21,7 +21,7 @@ const VALUE_BYTES: usize = 1_000;
 const MAX_IMAGES: usize = 4;
 /// An image file larger than this stays on disk only.
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
-/// How much of stderr comes back, from its end.
+/// How much of stderr comes back inline, from its end; a longer stderr is also saved whole.
 const STDERR_CHARS: usize = 4_000;
 
 /// pdf-goat's JSON result when stdout holds one, and whether the run failed: a
@@ -45,6 +45,7 @@ pub fn failure_message(finished: &Finished, json: Option<&Value>) -> String {
     {
         Some(error) => error.to_owned(),
         None => stderr_tail(&finished.stderr)
+            .map(|(tail, _)| tail)
             .unwrap_or_else(|| format!("pdf-goat ended with {}", finished.status)),
     }
 }
@@ -97,8 +98,27 @@ pub async fn tool_result(finished: &Finished, session: &Session) -> CallToolResu
         content.extend(images);
         notes.extend(note);
     }
-    content.extend(notes.into_iter().map(ContentBlock::text));
-    content.extend(stderr_tail(&finished.stderr).map(ContentBlock::text));
+    if let Some((tail, cut)) = stderr_tail(&finished.stderr) {
+        if cut {
+            let path = session.fresh("stderr", ".txt");
+            notes.push(match tokio::fs::write(&path, &finished.stderr).await {
+                Ok(()) => format!(
+                    "stderr is longer than {STDERR_CHARS} characters, so only its end comes \
+                     back below. all of it is kept until the server exits: {}",
+                    path.display()
+                ),
+                Err(error) => format!(
+                    "stderr is longer than {STDERR_CHARS} characters, so only its end comes \
+                     back below; saving all of it to {} failed: {error}",
+                    path.display()
+                ),
+            });
+        }
+        content.extend(notes.into_iter().map(ContentBlock::text));
+        content.push(ContentBlock::text(tail));
+    } else {
+        content.extend(notes.into_iter().map(ContentBlock::text));
+    }
     if failed {
         CallToolResult::error(content)
     } else {
@@ -195,18 +215,22 @@ fn compact_len(value: &Value) -> usize {
     count.0
 }
 
-/// The last [`STDERR_CHARS`] characters of stderr, labelled; `None` when it is blank.
-fn stderr_tail(stderr: &[u8]) -> Option<String> {
+/// The last [`STDERR_CHARS`] characters of stderr, labelled, and whether that cut it short;
+/// `None` when it is blank.
+fn stderr_tail(stderr: &[u8]) -> Option<(String, bool)> {
     let text = String::from_utf8_lossy(stderr);
     let text = text.trim_end();
     if text.trim_start().is_empty() {
         return None;
     }
     match text.char_indices().rev().nth(STDERR_CHARS - 1) {
-        Some((start, _)) if start > 0 => Some(format!(
-            "pdf-goat stderr (last {STDERR_CHARS} characters):\n{}",
-            &text[start..]
+        Some((start, _)) if start > 0 => Some((
+            format!(
+                "pdf-goat stderr (last {STDERR_CHARS} characters):\n{}",
+                &text[start..]
+            ),
+            true,
         )),
-        _ => Some(format!("pdf-goat stderr:\n{text}")),
+        _ => Some((format!("pdf-goat stderr:\n{text}"), false)),
     }
 }

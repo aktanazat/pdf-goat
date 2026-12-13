@@ -1,5 +1,7 @@
 //! Visibility, normal appearance selection, and annotation placement.
 
+use std::collections::HashSet;
+
 use crate::device::{AnnotationEvent, Device};
 use crate::interp::Run;
 use crate::{Intent, InterpError, page_transform};
@@ -55,21 +57,21 @@ pub(crate) fn run_one(
     run_dict(run, page, annot, &dict, device)
 }
 
+/// `key` from `dict` or the nearest field above it that has it; a parent that comes round
+/// again ends the search.
 fn inherited(run: &Run<'_>, dict: &Dict, key: &[u8]) -> Option<Object> {
     let mut dict = dict.clone();
-    let mut visited = Vec::new();
-    for _ in 0..64 {
+    let mut visited = HashSet::new();
+    loop {
         if let Some(o) = dict.get(key) {
             return run.doc.resolve(o).ok();
         }
         let parent = dict.get_ref(b"Parent")?;
-        if visited.contains(&parent) {
+        if !visited.insert(parent) {
             return None;
         }
-        visited.push(parent);
         dict = run.doc.resolve_dict(&Object::Reference(parent)).ok()??;
     }
-    None
 }
 
 /// The appearance stream `run_dict` draws: `/AP /N`, or its `/AS` state.

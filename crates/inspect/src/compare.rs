@@ -1,6 +1,6 @@
 //! `compare structure`: what a text diff cannot see, for the document and each page.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use clap::{Arg, ArgMatches, Command};
 use goat_common::args::required;
@@ -23,19 +23,26 @@ pub(crate) fn register(registry: &mut Registry) {
     );
 }
 
-/// `widget.field_name`: the fully qualified name through the `/Parent` chain.
+/// `widget.field_name`: the fully qualified name through the `/Parent` chain, which ends
+/// where a parent comes round again.
 fn field_name(document: &Document, widget: &Dict) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut current = widget.clone();
-    for _ in 0..64 {
+    let mut seen = HashSet::new();
+    loop {
         if let Some(Object::String(text)) = current.get(b"T").and_then(|t| document.resolve(t).ok())
         {
             parts.push(text.to_text());
         }
-        match current
-            .get(b"Parent")
-            .and_then(|parent| document.resolve_dict(parent).ok().flatten())
+        let Some(parent) = current.get(b"Parent").cloned() else {
+            break;
+        };
+        if let Object::Reference(id) = parent
+            && !seen.insert(id)
         {
+            break;
+        }
+        match document.resolve_dict(&parent).ok().flatten() {
             Some(parent) => current = parent,
             None => break,
         }

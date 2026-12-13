@@ -1950,6 +1950,7 @@ dependencies = [
  "goat-fixtures",
  "pdf-codec",
  "pdf-core",
+ "pdf-host",
  "pdf-interp",
  "pdf-meaning",
  "serde_json",

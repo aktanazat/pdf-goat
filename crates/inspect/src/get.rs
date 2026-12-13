@@ -165,12 +165,10 @@ fn object_xref(
 
 fn get_object(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let max_bytes = *required::<i64>(matches, "max_bytes")?;
-    if !(1..=1_000_000).contains(&max_bytes) {
-        return Err(GoatError::message(
-            "--max-bytes must be between 1 and 1000000",
-        ));
+    if max_bytes < 1 {
+        return Err(GoatError::message("--max-bytes must be 1 or more"));
     }
-    let max_bytes = usize::try_from(max_bytes).unwrap_or(4096);
+    let max_bytes = usize::try_from(max_bytes).unwrap_or(usize::MAX);
     let opened = doc::open_unlocked(required::<String>(matches, "file")?, "get object")?;
     let document = &opened.doc;
     let page_count = document.page_count().map_err(doc::pdf_error)?;

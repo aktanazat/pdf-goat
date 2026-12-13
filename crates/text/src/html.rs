@@ -224,11 +224,10 @@ pub(crate) fn shading_uri(
     height: u32,
 ) -> Result<String, TextError> {
     let count = u64::from(width) * u64::from(height);
-    if count > 64 * 1024 * 1024 {
-        return Err(TextError::Interp(
-            "shading text image exceeds 64 megapixels".into(),
-        ));
-    }
+    // Four bytes a pixel, the PNG made of them, and its base64 text: at most 14 bytes a pixel.
+    pdf_host::memory::check_items(count, 14).map_err(|shortfall| {
+        TextError::Interp(format!("a {width}x{height} shading image {shortfall}"))
+    })?;
     let inverse = event
         .matrix
         .invert()

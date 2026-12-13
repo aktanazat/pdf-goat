@@ -130,12 +130,12 @@ fn inspect(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatE
             "--start-page must be between 1 and {page_count}"
         )));
     }
-    if !(1..=100).contains(&limit) {
-        return Err(GoatError::message("--limit must be between 1 and 100"));
+    if limit < 1 {
+        return Err(GoatError::message("--limit must be 1 or more"));
     }
     let start = usize::try_from(start_page - 1).unwrap_or(0);
     let end = start
-        .saturating_add(usize::try_from(limit).unwrap_or(100))
+        .saturating_add(usize::try_from(limit).unwrap_or(usize::MAX))
         .min(page_count);
     let rules = doc::page_label_rules(document);
     let inventories = pages[start..end]
@@ -309,10 +309,7 @@ fn preflight(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, Goa
             "info",
             "Some pages declare no font and no image.",
         );
-        map.insert(
-            "pages".to_owned(),
-            json!(empty_pages.iter().take(100).collect::<Vec<_>>()),
-        );
+        map.insert("pages".to_owned(), json!(empty_pages));
         map.insert("count".to_owned(), json!(empty_pages.len()));
         findings.push(Value::Object(map));
     }
