@@ -162,6 +162,85 @@ fn linked(case: &Case) -> String {
         .into_owned()
 }
 
+/// A file of `objects` in order, numbered from 1, and its cross-reference table; object 1
+/// is the catalog.
+fn file_of(case: &Case, name: &str, objects: &[String]) -> String {
+    let mut data = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(data.len());
+        data.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref = data.len();
+    data.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        data.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    data.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    let path = case.path(name);
+    std::fs::write(&path, data).expect("write input");
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn a_bookmark_to_a_name_forty_tree_levels_down_finds_its_page() {
+    // The destination's name sits forty intermediate nodes down the name tree: deeper than
+    // the 32 levels the lookup was cut at, after which the bookmark had no page.
+    let case = Case::new();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R /Names << /Dests 7 0 R >> >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200] >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R >>".to_owned(),
+        "<< /Type /Outlines /First 6 0 R /Last 6 0 R /Count 1 >>".to_owned(),
+        "<< /Title (Deep) /Parent 5 0 R /Dest (deep) >>".to_owned(),
+    ];
+    for level in 0..40 {
+        objects.push(format!("<< /Kids [{} 0 R] >>", 8 + level));
+    }
+    objects.push("<< /Names [(deep) [4 0 R /Fit]] >>".to_owned());
+    let input = file_of(&case, "deep-names.pdf", &objects);
+    let bookmarks = case.run(&["get", "bookmarks", &input]).expect("bookmarks");
+    assert_eq!(
+        bookmarks["bookmarks"],
+        json!([{"level": 1, "title": "Deep", "page": 2}])
+    );
+}
+
+#[test]
+fn rotate_adds_to_a_rotation_inherited_seventy_levels_up() {
+    // The page's only rotation is on the root, seventy page-tree levels up: deeper than the
+    // 64 levels inheritance was followed.
+    let case = Case::new();
+    let mut objects = vec!["<< /Type /Catalog /Pages 2 0 R >>".to_owned()];
+    for level in 0..70 {
+        let parent = if level == 0 {
+            "/MediaBox [0 0 200 200] /Rotate 90".to_owned()
+        } else {
+            format!("/Parent {} 0 R", 1 + level)
+        };
+        objects.push(format!(
+            "<< /Type /Pages /Kids [{} 0 R] /Count 1 {parent} >>",
+            3 + level
+        ));
+    }
+    objects.push("<< /Type /Page /Parent 71 0 R >>".to_owned());
+    let input = file_of(&case, "deep-tree.pdf", &objects);
+    let result = case
+        .run(&["rotate", &input, "--deg", "90"])
+        .expect("rotate");
+    let rotated = case.output(&result);
+    assert_eq!(rotated.page(0).expect("page").rotation(), 180);
+}
+
 #[test]
 fn extract_selection_is_required_in_capabilities() {
     let case = Case::new();
@@ -585,4 +664,19 @@ fn watermark_treats_line_breaks_as_spaces_not_text_lines() {
         .expect("watermark");
     assert_eq!(result["text"], "a\nb\nc");
     assert_eq!(labels(&case.output(&result)), ["onea b c"]);
+}
+
+#[test]
+fn a_bates_number_of_a_million_and_one_digits_is_stamped() {
+    // Past the 1,000,000 digits a Bates number was refused at.
+    let case = Case::new();
+    let input = case.text("source.pdf", &["page one"]);
+    let bates = case
+        .run(&[
+            "pages", "bates", &input, "--prefix", "B", "--start", "1", "--digits", "1000001",
+        ])
+        .expect("bates");
+    let first = bates["first"].as_str().expect("first number");
+    assert_eq!(first.len(), 1_000_002);
+    assert!(first.ends_with("01"), "{}", &first[first.len() - 4..]);
 }

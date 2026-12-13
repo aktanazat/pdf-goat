@@ -119,12 +119,22 @@ pub fn gather(
     let mut queue: Vec<Certificate> = leaves.iter().map(|&cert| cert.clone()).collect();
     while let Some(leaf) = queue.pop() {
         let walk = walk(&leaf, &mut pool, &context);
-        if walk.end == End::Missing {
-            let last = walk.path.last().unwrap_or(&leaf);
-            return Err(format!(
-                "--ltv could not find the certificate that issued {}",
-                name(last)
-            ));
+        match walk.end {
+            End::Missing => {
+                let last = walk.path.last().unwrap_or(&leaf);
+                return Err(format!(
+                    "--ltv could not find the certificate that issued {}",
+                    name(last)
+                ));
+            }
+            End::Loop { at } => {
+                return Err(format!(
+                    "--ltv found that the chain of {} loops back to {}",
+                    name(&leaf),
+                    name(&walk.path[at])
+                ));
+            }
+            End::Anchor | End::Root => {}
         }
         for (cert, issuer) in links(&walk.path) {
             if material.looked_up.contains(cert) {
@@ -353,7 +363,8 @@ pub fn judge(
         hold(&mut pool, cert.clone());
     }
     let walk = walk(leaf, &mut pool, context);
-    let mut complete = store.is_some() && walk.end != End::Missing && !walk.fetched;
+    let mut complete =
+        store.is_some() && matches!(walk.end, End::Anchor | End::Root) && !walk.fetched;
     let mut answered_online = false;
     let mut answered_store = false;
     let mut checked = false;
@@ -383,12 +394,24 @@ pub fn judge(
             }
         }
     }
-    if walk.end == End::Missing
-        && let Some(last) = walk.path.last().filter(|cert| !exempt(cert))
-    {
-        unknown.get_or_insert_with(|| {
-            format!("{}: the certificate that issued it is missing", name(last))
-        });
+    if let Some(last) = walk.path.last().filter(|cert| !exempt(cert)) {
+        match walk.end {
+            End::Missing => {
+                unknown.get_or_insert_with(|| {
+                    format!("{}: the certificate that issued it is missing", name(last))
+                });
+            }
+            End::Loop { at } => {
+                unknown.get_or_insert_with(|| {
+                    format!(
+                        "{}: its chain loops back to {}",
+                        name(last),
+                        name(&walk.path[at])
+                    )
+                });
+            }
+            End::Anchor | End::Root => {}
+        }
     }
     let (revocation, revocation_error) = match (revoked, unknown) {
         (Some(error), _) => (Some(Revocation::Revoked), Some(error)),
@@ -488,6 +511,9 @@ enum End {
     Root,
     /// At a certificate whose issuer is nowhere at hand.
     Missing,
+    /// At a certificate whose issuer repeats the certificate at `at` on the chain: the same
+    /// subject, issuer and key, whatever serial number or validity it carries.
+    Loop { at: usize },
 }
 
 struct Walk {
@@ -499,9 +525,9 @@ struct Walk {
 }
 
 /// The chain from `leaf` up: each issuer an anchor, else from `pool`, else (online) from
-/// the address the certificate names, which `pool` then keeps. An issuer already on the
-/// chain ends it, so a chain that loops ends; one that never loops runs as long as issuers
-/// are found.
+/// the address the certificate names, which `pool` then keeps. An issuer that repeats a
+/// certificate already on the chain ends it, so a chain that loops ends; one that never
+/// loops runs as long as issuers are found.
 fn walk(leaf: &Certificate, pool: &mut Vec<Certificate>, context: &Context<'_>) -> Walk {
     let mut path = vec![leaf.clone()];
     let mut fetched = false;
@@ -543,8 +569,8 @@ fn walk(leaf: &Certificate, pool: &mut Vec<Certificate>, context: &Context<'_>) 
                 issuer
             }
         };
-        if path.contains(&issuer) {
-            break End::Missing;
+        if let Some(at) = path.iter().position(|seen| repeats(seen, &issuer)) {
+            break End::Loop { at };
         }
         path.push(issuer);
     };
@@ -564,6 +590,13 @@ fn trust(walk: &Walk, time: SystemTime) -> Result<(), String> {
             return Err(format!(
                 "the certificate that issued {} is missing",
                 name(last)
+            ));
+        }
+        End::Loop { at } => {
+            return Err(format!(
+                "the chain of {} loops back to {}",
+                name(&walk.path[0]),
+                name(&walk.path[at])
             ));
         }
         End::Root => {
@@ -1122,6 +1155,11 @@ fn issuer_in<'a>(certs: &'a [Certificate], cert: &Certificate) -> Option<&'a Cer
 /// Each certificate of `path` with its issuer, the next one.
 fn links(path: &[Certificate]) -> impl Iterator<Item = (&Certificate, &Certificate)> {
     path.iter().zip(path.iter().skip(1))
+}
+
+/// The same subject, issuer and key: `cert` repeats `seen`, however it was re-issued.
+fn repeats(seen: &Certificate, cert: &Certificate) -> bool {
+    seen.tbs_certificate.issuer == cert.tbs_certificate.issuer && same_key(seen, cert)
 }
 
 /// The same subject with the same key: an anchor matches a certificate re-issued for it.

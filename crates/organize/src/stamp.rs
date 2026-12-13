@@ -351,10 +351,14 @@ fn bates(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let prefix = required::<String>(matches, "prefix")?;
     let start = i128::from(*required::<i64>(matches, "start")?);
     let digits = usize::try_from(*required::<i64>(matches, "digits")?).unwrap_or(0);
-    if digits > 1_000_000 {
-        return Err(GoatError::message("Bates number exceeds 1000000 digits"));
-    }
-    let label = |page: usize, _| format!("{prefix}{:0digits$}", start + page as i128);
+    // Each page's content holds its number, at least `digits` long.
+    let pages = doc.page_count().map_err(pdf_error)?;
+    pdf_host::memory::check_items(digits as u64, pages as u64).map_err(|shortfall| {
+        GoatError::message(format!(
+            "stamping {pages} Bates numbers of {digits} digits {shortfall}"
+        ))
+    })?;
+    let label = |page: usize, _| format!("{prefix}{}", zero_padded(start + page as i128, digits));
     let first = label(0, 0);
     stamp_pages(
         &mut doc,
@@ -368,6 +372,15 @@ fn bates(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let mut map = result("pages-bates", vec![display(&src)], vec![display(&out)]);
     map.insert("first".into(), first.into());
     Ok(map)
+}
+
+/// `number` at least `digits` wide, zeros after its sign filling the rest, as `{:0digits$}`
+/// writes it; formatting itself takes widths only up to 65,535.
+fn zero_padded(number: i128, digits: usize) -> String {
+    let magnitude = number.unsigned_abs().to_string();
+    let sign = if number < 0 { "-" } else { "" };
+    let zeros = digits.saturating_sub(sign.len() + magnitude.len());
+    format!("{sign}{}{magnitude}", "0".repeat(zeros))
 }
 
 fn watermark(matches: &ArgMatches, ctx: &Ctx) -> Output {

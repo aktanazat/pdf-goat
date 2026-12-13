@@ -1164,3 +1164,184 @@ fn a_converter_that_writes_much_to_both_streams_finishes() {
     assert_eq!(body["pages"], 2, "{body}");
     assert_eq!(temporaries(home.path()), Vec::<String>::new());
 }
+
+/// Runs `pdf-goat --agent args...`, waits for a line of its stderr that contains `cue`, sends
+/// it `signal`, and returns how it ended with the stderr lines read until then.
+fn interrupted(
+    home: &Path,
+    args: &[&std::ffi::OsStr],
+    cue: &str,
+    signal: libc::c_int,
+) -> (std::process::ExitStatus, Vec<String>) {
+    use std::io::BufRead;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pdf-goat"))
+        .arg("--agent")
+        .args(args)
+        .env("PDF_GOAT_HOME", home)
+        .env("GOAT_P12_PASSWORD", "secret")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run pdf-goat");
+    let stderr = std::io::BufReader::new(child.stderr.take().expect("stderr"));
+    let mut lines = Vec::new();
+    for line in stderr.lines() {
+        let line = line.expect("stderr line");
+        let seen = line.contains(cue);
+        lines.push(line);
+        if seen {
+            let pid = libc::pid_t::try_from(child.id()).expect("pid");
+            // SAFETY: kill has no preconditions; `pid` is the child, which has not been
+            // waited for yet.
+            unsafe { libc::kill(pid, signal) };
+            break;
+        }
+    }
+    (child.wait().expect("wait"), lines)
+}
+
+/// A page tiled with a 0.05 pt square every 0.1 pt: about 48 million tiles to draw.
+fn slow_page(dir: &Path) -> std::path::PathBuf {
+    let path = raw_pdf(
+        dir,
+        "slow.pdf",
+        &[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Pattern << /P 5 0 R >> >> >>".to_vec(),
+            raw_stream("", b"/Pattern cs /P scn 0 0 600 800 re f"),
+            raw_stream(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 0.05 0.05] /XStep 0.1 /YStep 0.1 /Resources << >>",
+                b"0 0 0.05 0.05 re f",
+            ),
+        ],
+    );
+    std::path::PathBuf::from(path)
+}
+
+#[test]
+fn a_render_that_runs_long_reports_progress_and_ctrl_c_leaves_nothing() {
+    // Drawing every tile takes minutes; past two seconds the run says how far it has come,
+    // and Ctrl-C (SIGINT) then ends it with no image and no temporary file in the output
+    // directory.
+    use std::os::unix::process::ExitStatusExt;
+    let home = home();
+    let input = slow_page(home.path());
+    let out = home.path().join("pages");
+    let (status, lines) = interrupted(
+        home.path(),
+        &[
+            "render".as_ref(),
+            input.as_os_str(),
+            "-o".as_ref(),
+            out.as_os_str(),
+        ],
+        "pages done after",
+        libc::SIGINT,
+    );
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("pdf-goat: 0 of 1 pages done after")),
+        "{lines:?}"
+    );
+    let left: Vec<_> = std::fs::read_dir(&out)
+        .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_signature_waiting_on_its_time_stamp_says_so_and_sigterm_leaves_nothing() {
+    // The time-stamp authority takes the request and never answers. The run names each
+    // request as it starts, and SIGTERM then ends it with no signed file and no temporary
+    // file beside it.
+    use std::os::unix::process::ExitStatusExt;
+    let home = home();
+    let input = two_pages(home.path());
+    let made = Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+        ])
+        .args([
+            "-subj",
+            "/CN=Goat Progress",
+            "-keyout",
+            "key.pem",
+            "-out",
+            "cert.pem",
+        ])
+        .current_dir(home.path())
+        .output()
+        .expect("openssl");
+    assert!(made.status.success(), "{made:?}");
+    let exported = Command::new("openssl")
+        .args(["pkcs12", "-export", "-inkey", "key.pem", "-in", "cert.pem"])
+        .args(["-out", "id.p12", "-passout", "pass:secret"])
+        .current_dir(home.path())
+        .output()
+        .expect("openssl");
+    assert!(exported.status.success(), "{exported:?}");
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    let url = format!("http://{}/", silent.local_addr().expect("address"));
+    let held = std::thread::spawn(move || silent.accept().map(|(stream, _)| stream));
+    let out = home.path().join("signed.pdf");
+    let p12 = home.path().join("id.p12");
+    let (status, lines) = interrupted(
+        home.path(),
+        &[
+            "security".as_ref(),
+            "sign".as_ref(),
+            input.as_os_str(),
+            "--p12".as_ref(),
+            p12.as_os_str(),
+            "--password-env".as_ref(),
+            "GOAT_P12_PASSWORD".as_ref(),
+            "--tsa".as_ref(),
+            url.as_ref(),
+            "-o".as_ref(),
+            out.as_os_str(),
+        ],
+        &format!("asking {url}"),
+        libc::SIGTERM,
+    );
+    drop(held);
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{lines:?}");
+    assert!(!out.exists(), "a signed file was left");
+    assert_eq!(temporaries(home.path()), Vec::<String>::new());
+}
+
+#[test]
+fn ocr_that_runs_long_reports_progress_and_sigterm_leaves_nothing() {
+    // Reading eight pages again takes Vision many seconds; past two the run says how far it
+    // has come, and SIGTERM then ends it with no output and no temporary file.
+    use std::os::unix::process::ExitStatusExt;
+    let home = home();
+    let mut builder = goat_fixtures::PdfBuilder::new();
+    for page in 1..=8 {
+        builder.page(612.0, 792.0).text(
+            72.0,
+            700.0,
+            &format!("page {page} of a document read again"),
+        );
+    }
+    let input = builder.save(home.path().join("pages.pdf"));
+    let out = home.path().join("read.pdf");
+    let (status, lines) = interrupted(
+        home.path(),
+        &[
+            "convert".as_ref(),
+            "ocr".as_ref(),
+            input.as_os_str(),
+            "--force".as_ref(),
+            "-o".as_ref(),
+            out.as_os_str(),
+        ],
+        "pages done after",
+        libc::SIGTERM,
+    );
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{lines:?}");
+    assert!(!out.exists(), "an output was left");
+    assert_eq!(temporaries(home.path()), Vec::<String>::new());
+}

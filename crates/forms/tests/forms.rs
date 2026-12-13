@@ -519,3 +519,76 @@ fn clearing_shared_fields_removes_live_default_rich_and_old_appearance_values() 
         }
     }
 }
+
+#[test]
+fn clearing_a_field_a_hundred_and_fifty_parents_deep_clears_its_value() {
+    // The widget's field sits under 150 parents: deeper than the 128 levels clearing walked.
+    let mut doc = Document::new();
+    let page = doc
+        .insert_blank_page(0, pdf_core::Rect::new(0.0, 0.0, 200.0, 200.0))
+        .expect("page");
+    let widget = doc.add(Object::Dict(
+        [
+            ("Type", Object::name("Annot")),
+            ("Subtype", Object::name("Widget")),
+            ("FT", Object::name("Tx")),
+            ("T", Object::text("leaf")),
+            ("V", Object::text("deep-secret")),
+            (
+                "Rect",
+                Object::Array([10.0, 10.0, 100.0, 30.0].map(Object::from).to_vec()),
+            ),
+            ("P", Object::Reference(page)),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.into(), value))
+        .collect(),
+    ));
+    let mut child = widget;
+    for level in 0..150 {
+        let parent = doc.add(Object::Dict(
+            [
+                ("T", Object::text(&format!("p{level}"))),
+                ("Kids", Object::Array(vec![Object::Reference(child)])),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.into(), value))
+            .collect(),
+        ));
+        let mut field = doc
+            .get(child)
+            .expect("field")
+            .as_dict()
+            .expect("dict")
+            .clone();
+        field.insert("Parent", Object::Reference(parent));
+        doc.set(child, field);
+        child = parent;
+    }
+    let mut page_dict = doc
+        .get(page)
+        .expect("page")
+        .as_dict()
+        .expect("dict")
+        .clone();
+    page_dict.insert("Annots", Object::Array(vec![Object::Reference(widget)]));
+    doc.set(page, page_dict);
+    let catalog_id = doc.catalog_ref().expect("catalog");
+    let mut catalog = doc.catalog().expect("catalog");
+    let mut acro = pdf_core::Dict::new();
+    acro.insert("Fields", Object::Array(vec![Object::Reference(child)]));
+    catalog.insert("AcroForm", acro);
+    doc.set(catalog_id, catalog);
+
+    pdf_forms::clear_field_value(&mut doc, widget).expect("clear");
+    let field = doc
+        .get(widget)
+        .expect("widget")
+        .as_dict()
+        .expect("dict")
+        .clone();
+    assert_eq!(
+        pdf_forms::field_value_text(&doc, &field).expect("value"),
+        ""
+    );
+}

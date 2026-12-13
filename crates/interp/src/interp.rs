@@ -159,22 +159,26 @@ impl<'a> Run<'a> {
         result
     }
 
-    fn shading(&self, object: &Object, resources: &Dict) -> Option<Arc<Shading>> {
+    /// The shading `object` names, `None` when it is not a valid shading; one whose mesh
+    /// needs more memory than is available is an error.
+    fn shading(
+        &self,
+        object: &Object,
+        resources: &Dict,
+    ) -> Result<Option<Arc<Shading>>, InterpError> {
         if let Some(id) = object.as_reference()
             && let Some(s) = self.cache.shadings.borrow().get(&id)
         {
-            return Some(s.clone());
+            return Ok(Some(s.clone()));
         }
-        let shading = Arc::new(Shading::load(
-            self.doc,
-            object,
-            resources,
-            &self.cache.colors,
-        )?);
+        let Some(shading) = Shading::load(self.doc, object, resources, &self.cache.colors)? else {
+            return Ok(None);
+        };
+        let shading = Arc::new(shading);
         if let Some(id) = object.as_reference() {
             self.cache.shadings.borrow_mut().insert(id, shading.clone());
         }
-        Some(shading)
+        Ok(Some(shading))
     }
 
     fn font(&self, object: &Object, resources: &Dict) -> Arc<PdfFont> {
@@ -644,25 +648,52 @@ impl<'r, 'd> Engine<'r, 'd> {
         })
     }
 
-    fn pattern(&self, object: &Object, material: &Material) -> Option<PatternDef> {
-        let value = self.run.doc.resolve(object).ok()?;
-        let d = value
+    /// The pattern `object` names, `None` when it is not a valid pattern; a shading
+    /// pattern whose mesh needs more memory than is available is an error.
+    fn pattern(
+        &self,
+        object: &Object,
+        material: &Material,
+    ) -> Result<Option<PatternDef>, InterpError> {
+        let Ok(value) = self.run.doc.resolve(object) else {
+            return Ok(None);
+        };
+        let Some(d) = value
             .as_dict()
-            .or_else(|| value.as_stream().map(|s| &s.dict))?;
-        let doc = self.run.doc;
-        let matrix = doc
-            .resolve_numbers(d, b"Matrix")
-            .ok()?
+            .or_else(|| value.as_stream().map(|s| &s.dict))
+        else {
+            return Ok(None);
+        };
+        let Ok(numbers) = self.run.doc.resolve_numbers(d, b"Matrix") else {
+            return Ok(None);
+        };
+        let matrix = numbers
             .as_deref()
             .and_then(Matrix::from_array)
             .unwrap_or(Matrix::IDENTITY)
             .concat(&self.base_ctm);
         if d.get_i64(b"PatternType") == Some(2) {
-            return Some(PatternDef::Shading(Arc::new(ShadingPaint {
-                shading: self.run.shading(d.get(b"Shading")?, self.resources())?,
-                matrix,
-            })));
+            let Some(shading) = d.get(b"Shading") else {
+                return Ok(None);
+            };
+            return Ok(self
+                .run
+                .shading(shading, self.resources())?
+                .map(|shading| PatternDef::Shading(Arc::new(ShadingPaint { shading, matrix }))));
         }
+        Ok(self.tiling(object, &value, d, matrix, material))
+    }
+
+    /// The tiling pattern `object` names, its dictionary `d` and transform `matrix`.
+    fn tiling(
+        &self,
+        object: &Object,
+        value: &Object,
+        d: &Dict,
+        matrix: Matrix,
+        material: &Material,
+    ) -> Option<PatternDef> {
+        let doc = self.run.doc;
         let stream = value.as_stream()?.clone();
         let bbox = doc
             .resolve_numbers(d, b"BBox")
@@ -999,22 +1030,25 @@ impl<'r, 'd> Engine<'r, 'd> {
                         .filter_map(Object::as_f64)
                         .map(|v| v as f32)
                         .collect();
-                    let pattern = if mat.space.is_pattern() {
-                        a.last()
-                            .and_then(Object::as_name)
-                            .and_then(|n| self.resource(b"Pattern", n))
-                            .and_then(|o| {
-                                self.pattern(
-                                    &o,
-                                    if stroke {
-                                        &self.state.stroke
-                                    } else {
-                                        &self.state.fill
-                                    },
-                                )
-                            })
-                    } else {
-                        None
+                    let named = mat
+                        .space
+                        .is_pattern()
+                        .then(|| {
+                            a.last()
+                                .and_then(Object::as_name)
+                                .and_then(|n| self.resource(b"Pattern", n))
+                        })
+                        .flatten();
+                    let pattern = match named {
+                        Some(o) => self.pattern(
+                            &o,
+                            if stroke {
+                                &self.state.stroke
+                            } else {
+                                &self.state.fill
+                            },
+                        )?,
+                        None => None,
                     };
                     if stroke {
                         self.state.stroke.pattern = pattern;
@@ -1121,7 +1155,7 @@ impl<'r, 'd> Engine<'r, 'd> {
                         .first()
                         .and_then(Object::as_name)
                         .and_then(|n| self.resource(b"Shading", n))
-                    && let Some(shading) = self.run.shading(&o, self.resources())
+                    && let Some(shading) = self.run.shading(&o, self.resources())?
                 {
                     self.with_mask(|soft_mask| {
                         device.fill_shading(&ShadingEvent {

@@ -310,4 +310,54 @@ mod tests {
         );
         assert!(model.is_dir(), "the model stays where it was");
     }
+
+    /// The models `repair` moves out of `cache`.
+    fn moved(root: &Path, cache: &Path) -> Vec<PathBuf> {
+        let aside = root.join("aside");
+        fs::create_dir_all(&aside).expect("aside folder");
+        repair(cache, &aside, "run")
+            .moved
+            .into_iter()
+            .map(|(model, _)| model)
+            .collect()
+    }
+
+    #[test]
+    fn a_damaged_descriptor_six_folders_below_its_model_is_found() {
+        // Six folders down: past the 4 levels below a model that were looked in.
+        let root = tempfile::tempdir().expect("temp dir");
+        let cache = root.path().join("program").join(MODEL_CACHE);
+        let model = cache.join("26A428").join("572C");
+        let deep = model.join("a/b/c/d/e/f");
+        fs::create_dir_all(&deep).expect("model folders");
+        fs::write(deep.join("H16S.e5"), descriptor(&damaged())).expect("descriptor");
+        assert_eq!(moved(root.path(), &cache), [model]);
+    }
+
+    #[test]
+    fn a_damaged_model_beside_five_thousand_files_is_found() {
+        // 5,000 other files beside the model: past the 4,096 entries a repair looked at.
+        let root = tempfile::tempdir().expect("temp dir");
+        let cache = program_cache(root.path(), &[("572C", descriptor(&damaged()))]);
+        for file in 0..5000 {
+            fs::write(cache.join("26A428").join(format!("other-{file}")), b"").expect("file");
+        }
+        assert_eq!(
+            moved(root.path(), &cache),
+            [cache.join("26A428").join("572C")]
+        );
+    }
+
+    #[test]
+    fn a_descriptor_naming_its_functions_past_a_mebibyte_is_read_whole() {
+        // The names start 1,100,000 bytes in: past the 1 MiB of a descriptor that was read.
+        let root = tempfile::tempdir().expect("temp dir");
+        let mut bytes = vec![0; 1_100_000];
+        bytes.extend(descriptor(&damaged()));
+        let cache = program_cache(root.path(), &[("572C", bytes)]);
+        assert_eq!(
+            moved(root.path(), &cache),
+            [cache.join("26A428").join("572C")]
+        );
+    }
 }

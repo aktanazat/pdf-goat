@@ -325,6 +325,54 @@ fn a_chain_of_forty_references_resolves() -> TestResult {
 }
 
 #[test]
+fn a_page_tree_seventy_levels_deep_lists_its_page() -> TestResult {
+    // Seventy page-tree nodes, each the only kid of the one above: deeper than the 64 levels
+    // a page tree was cut at. The page inherits its media box from the root.
+    let mut objects = vec!["<< /Type /Catalog /Pages 2 0 R >>".to_owned()];
+    for level in 0..70 {
+        let kid = 3 + level;
+        let parent = if level == 0 {
+            String::new()
+        } else {
+            format!("/Parent {} 0 R", 1 + level)
+        };
+        let media = if level == 0 {
+            "/MediaBox [0 0 300 400]"
+        } else {
+            ""
+        };
+        objects.push(format!(
+            "<< /Type /Pages /Kids [{kid} 0 R] /Count 1 {parent} {media} >>"
+        ));
+    }
+    objects.push("<< /Type /Page /Parent 71 0 R >>".to_owned());
+    let doc = Document::load(file_of(&objects))?;
+    assert_eq!(doc.page_count()?, 1);
+    assert_eq!(doc.page(0)?.media_box(), Rect::new(0.0, 0.0, 300.0, 400.0));
+    Ok(())
+}
+
+#[test]
+fn a_name_tree_seventy_levels_deep_is_read_whole() -> TestResult {
+    // A destination name tree whose leaf sits seventy intermediate nodes down: deeper than the
+    // 64 levels a name tree was cut at.
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Names << /Dests 4 0 R >> >>".to_owned(),
+        "<< /Type /Pages /Kids [] /Count 0 >>".to_owned(),
+        "[null /Fit]".to_owned(),
+    ];
+    for level in 0..70 {
+        objects.push(format!("<< /Kids [{} 0 R] >>", 5 + level));
+    }
+    objects.push("<< /Names [(deep) 3 0 R] /Limits [(deep) (deep)] >>".to_owned());
+    let doc = Document::load(file_of(&objects))?;
+    let names = doc.names(b"Dests")?;
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].0, b"deep");
+    Ok(())
+}
+
+#[test]
 fn a_file_of_five_thousand_updates_loads() -> TestResult {
     // Each update adds a section to the cross-reference chain: more than the 4,096 sections
     // a file was cut at.

@@ -1409,3 +1409,33 @@ pub fn declined_image_pdf() -> Vec<u8> {
         .raw_content(b"q 40 0 0 40 10 10 cm /Im0 Do Q q 40 0 0 40 50 50 cm /Im1 Do Q");
     builder.to_bytes()
 }
+
+/// A loopback HTTP server for one request: it writes each `(delay, bytes)` of `chunks` after
+/// its delay, then keeps the connection open, silent, until the client closes it. Returns
+/// the server's URL.
+pub fn trickle_server(chunks: Vec<(std::time::Duration, Vec<u8>)>) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+    let url = format!(
+        "http://{}/model",
+        listener.local_addr().expect("listener address")
+    );
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut reader = BufReader::new(stream.try_clone().expect("stream"));
+        let mut line = String::new();
+        while reader.read_line(&mut line).is_ok_and(|read| read > 0) && line.trim_end() != "" {
+            line.clear();
+        }
+        for (delay, bytes) in chunks {
+            std::thread::sleep(delay);
+            if stream.write_all(&bytes).is_err() {
+                return;
+            }
+        }
+        let _ = stream.read(&mut [0u8; 1]);
+    });
+    url
+}

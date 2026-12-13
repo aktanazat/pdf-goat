@@ -412,3 +412,229 @@ fn combined_graphics_and_text_matrices_keep_native_rounding() {
         )
     );
 }
+
+/// A document of `objects` numbered from 1 (object 1 the catalog) with a cross-reference
+/// table.
+fn file_of(objects: &[Vec<u8>]) -> Document {
+    let mut data = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(data.len());
+        data.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        data.extend_from_slice(body);
+        data.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = data.len();
+    data.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        data.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    data.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    Document::load(data).expect("fixture document")
+}
+
+fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
+    let mut body = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+    body.extend_from_slice(data);
+    body.extend_from_slice(b"\nendstream");
+    body
+}
+
+/// A one-page document (objects 1 to 4: catalog, pages, page, contents) whose page has
+/// `resources` and `content`, followed by `extra` objects numbered from 5.
+fn page_of(resources: &str, content: &[u8], extra: Vec<Vec<u8>>) -> Document {
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << {resources} >> >>"
+        )
+        .into_bytes(),
+        stream("", content),
+    ];
+    objects.extend(extra);
+    file_of(&objects)
+}
+
+#[test]
+fn a_separation_twelve_alternates_deep_paints_its_colour() {
+    // Each separation's alternate is the next one: twelve levels, past the 8 a colour space
+    // was loaded through. The last maps its tint to red.
+    let mut space = "[/Separation /S12 /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [0 0 0] /C1 [1 0 0] /N 1 >>]".to_owned();
+    for level in 0..12 {
+        space = format!(
+            "[/Separation /S{level} {space} << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>]"
+        );
+    }
+    let doc = page_of(
+        &format!("/ColorSpace << /CS {space} >>"),
+        b"/CS cs 0.25 scn 0 0 5 5 re f",
+        Vec::new(),
+    );
+    assert_eq!(
+        events(&doc).fills,
+        vec![([0.25, 0.0, 0.0], Rect::new(0.0, 95.0, 5.0, 100.0))]
+    );
+}
+
+#[test]
+fn a_sampled_tint_of_twenty_million_samples_paints_its_first() {
+    // Size 20,000,000 with three outputs: more than the 2^24 samples a sampled function held.
+    // Only the samples the stream carries are stored; tint 0 reads the first.
+    let doc = page_of(
+        "/ColorSpace << /CS [/Separation /Red /DeviceRGB 5 0 R] >>",
+        b"/CS cs 0 scn 0 0 5 5 re f",
+        vec![stream(
+            "/FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [20000000] /BitsPerSample 8",
+            &[0xFF, 0x00, 0x00],
+        )],
+    );
+    assert_eq!(
+        events(&doc).fills,
+        vec![([1.0, 0.0, 0.0], Rect::new(0.0, 95.0, 5.0, 100.0))]
+    );
+}
+
+#[test]
+fn a_tint_stitched_twelve_functions_deep_paints_its_colour() {
+    // Stitching functions nested twelve deep: past the 8 levels a function was loaded through.
+    let mut function =
+        "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0] /C1 [1 0 0] /N 1 >>".to_owned();
+    for _ in 0..12 {
+        function = format!(
+            "<< /FunctionType 3 /Domain [0 1] /Functions [{function}] /Bounds [] /Encode [0 1] >>"
+        );
+    }
+    let doc = page_of(
+        &format!("/ColorSpace << /CS [/Separation /Red /DeviceRGB {function}] >>"),
+        b"/CS cs 0.5 scn 0 0 5 5 re f",
+        Vec::new(),
+    );
+    assert_eq!(
+        events(&doc).fills,
+        vec![([0.5, 0.0, 0.0], Rect::new(0.0, 95.0, 5.0, 100.0))]
+    );
+}
+
+#[test]
+fn a_calculator_tint_of_seventy_thousand_operators_paints_its_colour() {
+    // 70,002 operators: past the 65,536 a calculator function was parsed to.
+    let program = format!("{{ {}pop 1 0 0 }}", "0 add ".repeat(35_000));
+    let doc = page_of(
+        "/ColorSpace << /CS [/Separation /Red /DeviceRGB 5 0 R] >>",
+        b"/CS cs 0.5 scn 0 0 5 5 re f",
+        vec![stream(
+            "/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1]",
+            program.as_bytes(),
+        )],
+    );
+    assert_eq!(
+        events(&doc).fills,
+        vec![([1.0, 0.0, 0.0], Rect::new(0.0, 95.0, 5.0, 100.0))]
+    );
+}
+
+#[test]
+fn content_hidden_through_forty_membership_dictionaries_stays_hidden() {
+    // Forty membership dictionaries, each naming the next, the last an OFF group: past the
+    // 32 levels after which membership counted as visible.
+    let mut extra = vec![b"<< /Type /OCG /Name (secret) >>".to_vec()];
+    for level in 0..40 {
+        let next = if level == 39 { 5 } else { 7 + level };
+        extra.push(format!("<< /Type /OCMD /OCGs {next} 0 R >>").into_bytes());
+    }
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Properties << /M 6 0 R >> >> >>".to_vec(),
+        stream("", b"/OC /M BDC 0 0 5 5 re f EMC 10 0 5 5 re f"),
+    ];
+    objects.extend(extra);
+    let doc = file_of(&objects);
+    assert_eq!(
+        events(&doc).fills,
+        vec![([0.0, 0.0, 0.0], Rect::new(10.0, 95.0, 15.0, 100.0))]
+    );
+}
+
+#[derive(Default)]
+struct Shadings(Vec<Option<Rect>>);
+impl Device for Shadings {
+    fn fill_shading(&mut self, event: &pdf_interp::ShadingEvent<'_>) {
+        self.0.push(event.shading.bound());
+    }
+}
+
+fn shadings(doc: &Document) -> Vec<Option<Rect>> {
+    let mut device = Shadings::default();
+    run_page_contents(
+        doc,
+        &doc.page(0).expect("page"),
+        &mut device,
+        &RunOptions::default(),
+    )
+    .expect("interpret fixture");
+    device.0
+}
+
+#[test]
+fn a_mesh_of_more_than_a_million_triangles_is_painted() {
+    // A strip of 1,050,000 triangles: past the 1,000,000 a free-form mesh was cut at, after
+    // which the shading was not painted at all.
+    let mut data = Vec::new();
+    for vertex in 0..1_050_002u32 {
+        data.push(u8::from(vertex >= 3));
+        let x = (vertex % 2) * 65_535;
+        let y = (vertex / 2 % 2) * 65_535;
+        data.extend_from_slice(&u16::try_from(x).expect("16 bits").to_be_bytes());
+        data.extend_from_slice(&u16::try_from(y).expect("16 bits").to_be_bytes());
+        data.extend_from_slice(&[255, 0, 0]);
+    }
+    let doc = page_of(
+        "/Shading << /Sh 5 0 R >>",
+        b"/Sh sh",
+        vec![stream(
+            "/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 16 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 100 0 100 0 1 0 1 0 1]",
+            &data,
+        )],
+    );
+    assert_eq!(
+        shadings(&doc),
+        vec![Some(Rect::new(0.0, 0.0, 100.0, 100.0))]
+    );
+}
+
+#[test]
+fn a_mesh_of_seventy_thousand_patches_is_painted() {
+    // 70,000 Coons patches: past the 65,536 a patch mesh was cut at.
+    let mut data = Vec::new();
+    for _ in 0..70_000 {
+        data.push(0);
+        for point in 0..12u32 {
+            let x = (point % 4) * 21_845;
+            let y = (point / 4) * 21_845;
+            data.extend_from_slice(&u16::try_from(x).expect("16 bits").to_be_bytes());
+            data.extend_from_slice(&u16::try_from(y).expect("16 bits").to_be_bytes());
+        }
+        for _ in 0..4 {
+            data.extend_from_slice(&[0, 0, 255]);
+        }
+    }
+    let doc = page_of(
+        "/Shading << /Sh 5 0 R >>",
+        b"/Sh sh",
+        vec![stream(
+            "/ShadingType 6 /ColorSpace /DeviceRGB /BitsPerCoordinate 16 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 100 0 100 0 1 0 1 0 1]",
+            &data,
+        )],
+    );
+    assert_eq!(shadings(&doc).len(), 1);
+}

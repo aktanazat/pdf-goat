@@ -209,4 +209,245 @@ mod tests {
             Err(CodecError::Malformed { .. })
         ));
     }
+
+    /// The MQ coder's probability states (T.88 table E.1): Qe, next state after the more
+    /// probable symbol, after the less probable one, and whether the less probable one swaps
+    /// which symbol is more probable.
+    const QE: [(u32, usize, usize, bool); 47] = [
+        (0x5601, 1, 1, true),
+        (0x3401, 2, 6, false),
+        (0x1801, 3, 9, false),
+        (0x0AC1, 4, 12, false),
+        (0x0521, 5, 29, false),
+        (0x0221, 38, 33, false),
+        (0x5601, 7, 6, true),
+        (0x5401, 8, 14, false),
+        (0x4801, 9, 14, false),
+        (0x3801, 10, 14, false),
+        (0x3001, 11, 17, false),
+        (0x2401, 12, 18, false),
+        (0x1C01, 13, 20, false),
+        (0x1601, 29, 21, false),
+        (0x5601, 15, 14, true),
+        (0x5401, 16, 14, false),
+        (0x5101, 17, 15, false),
+        (0x4801, 18, 16, false),
+        (0x3801, 19, 17, false),
+        (0x3401, 20, 18, false),
+        (0x3001, 21, 19, false),
+        (0x2801, 22, 19, false),
+        (0x2401, 23, 20, false),
+        (0x2201, 24, 21, false),
+        (0x1C01, 25, 22, false),
+        (0x1801, 26, 23, false),
+        (0x1601, 27, 24, false),
+        (0x1401, 28, 25, false),
+        (0x1201, 29, 26, false),
+        (0x1101, 30, 27, false),
+        (0x0AC1, 31, 28, false),
+        (0x09C1, 32, 29, false),
+        (0x08A1, 33, 30, false),
+        (0x0521, 34, 31, false),
+        (0x0441, 35, 32, false),
+        (0x02A1, 36, 33, false),
+        (0x0221, 37, 34, false),
+        (0x0141, 38, 35, false),
+        (0x0111, 39, 36, false),
+        (0x0085, 40, 37, false),
+        (0x0049, 41, 38, false),
+        (0x0025, 42, 39, false),
+        (0x0015, 43, 40, false),
+        (0x0009, 44, 41, false),
+        (0x0005, 45, 42, false),
+        (0x0001, 45, 43, false),
+        (0x5601, 46, 46, false),
+    ];
+
+    /// The MQ arithmetic encoder of T.88 annex E.2. `out[0]` stands for the byte before
+    /// the data, which `finish` drops.
+    struct Encoder {
+        a: u32,
+        c: u32,
+        ct: u32,
+        out: Vec<u8>,
+    }
+
+    impl Encoder {
+        fn new() -> Self {
+            Encoder {
+                a: 0x8000,
+                c: 0,
+                ct: 12,
+                out: vec![0],
+            }
+        }
+
+        /// Codes `bit` in the context `(state, more probable symbol)`.
+        fn encode(&mut self, context: &mut (usize, u8), bit: u8) {
+            let (qe, nmps, nlps, switch) = QE[context.0];
+            self.a -= qe;
+            if bit == context.1 {
+                if self.a & 0x8000 != 0 {
+                    self.c += qe;
+                    return;
+                }
+                if self.a < qe {
+                    self.a = qe;
+                } else {
+                    self.c += qe;
+                }
+                context.0 = nmps;
+            } else {
+                if self.a < qe {
+                    self.c += qe;
+                } else {
+                    self.a = qe;
+                }
+                if switch {
+                    context.1 = 1 - context.1;
+                }
+                context.0 = nlps;
+            }
+            while self.a & 0x8000 == 0 {
+                self.a <<= 1;
+                self.c <<= 1;
+                self.ct -= 1;
+                if self.ct == 0 {
+                    self.byte_out();
+                }
+            }
+        }
+
+        fn byte_out(&mut self) {
+            let last = self.out.len() - 1;
+            if self.out[last] == 0xFF {
+                self.out.push((self.c >> 20) as u8);
+                self.c &= 0xFFFFF;
+                self.ct = 7;
+            } else if self.c < 0x800_0000 {
+                self.out.push((self.c >> 19) as u8);
+                self.c &= 0x7FFFF;
+                self.ct = 8;
+            } else {
+                self.out[last] += 1;
+                if self.out[last] == 0xFF {
+                    self.c &= 0x7FF_FFFF;
+                    self.out.push((self.c >> 20) as u8);
+                    self.c &= 0xFFFFF;
+                    self.ct = 7;
+                } else {
+                    self.out.push((self.c >> 19) as u8);
+                    self.c &= 0x7FFFF;
+                    self.ct = 8;
+                }
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            let top = self.c + self.a;
+            self.c |= 0xFFFF;
+            if self.c >= top {
+                self.c -= 0x8000;
+            }
+            self.c <<= self.ct;
+            self.byte_out();
+            self.c <<= self.ct;
+            self.byte_out();
+            self.out.extend_from_slice(&[0xFF, 0xAC]);
+            self.out.remove(0);
+            self.out
+        }
+    }
+
+    /// T.88 annex A.2: `value` (`None` for OOB) in an integer coder's 512 contexts.
+    fn encode_integer(encoder: &mut Encoder, contexts: &mut [(usize, u8)], value: Option<i32>) {
+        let mut prev = 1usize;
+        let mut bit = |encoder: &mut Encoder, bit: u8| {
+            encoder.encode(&mut contexts[prev], bit);
+            prev = if prev < 256 {
+                (prev << 1) | usize::from(bit)
+            } else {
+                (((prev << 1) | usize::from(bit)) & 511) | 256
+            };
+        };
+        let (sign, magnitude) = match value {
+            None => (1, 0),
+            Some(value) => (u8::from(value < 0), value.unsigned_abs()),
+        };
+        bit(encoder, sign);
+        let (prefix, offset, bits): (&[u8], u32, u32) = match magnitude {
+            0..=3 => (&[0], 0, 2),
+            4..=19 => (&[1, 0], 4, 4),
+            20..=83 => (&[1, 1, 0], 20, 6),
+            84..=339 => (&[1, 1, 1, 0], 84, 8),
+            340..=4435 => (&[1, 1, 1, 1, 0], 340, 12),
+            _ => (&[1, 1, 1, 1, 1], 4436, 32),
+        };
+        for &b in prefix {
+            bit(encoder, b);
+        }
+        let rest = magnitude - offset;
+        for shift in (0..bits).rev() {
+            bit(encoder, ((rest >> shift) & 1) as u8);
+        }
+    }
+
+    #[test]
+    fn a_text_region_of_ten_thousand_and_one_instances_is_drawn() {
+        // A one-pixel symbol placed 10,001 times along one strip: past the 10,000 instances
+        // a text region was refused at.
+        let segment = |out: &mut Vec<u8>, number: u32, kind: u8, refers: &[u8], body: &[u8]| {
+            out.extend_from_slice(&number.to_be_bytes());
+            out.push(kind);
+            out.push(u8::try_from(refers.len()).expect("few") << 5);
+            out.extend_from_slice(refers);
+            out.push(1); // page 1
+            out.extend_from_slice(&u32::try_from(body.len()).expect("small").to_be_bytes());
+            out.extend_from_slice(body);
+        };
+        let mut stream = Vec::new();
+        let mut page = Vec::new();
+        page.extend_from_slice(&64u32.to_be_bytes());
+        page.extend_from_slice(&64u32.to_be_bytes());
+        page.extend_from_slice(&[0; 8]);
+        page.push(0);
+        page.extend_from_slice(&[0, 0]);
+        segment(&mut stream, 0, 48, &[], &page);
+        // Symbol dictionary, Huffman coded with the standard tables: a height class of
+        // height 1 (B.4 "0"), one symbol of width 1 (B.2 "10"), the end of the class (B.2 OOB
+        // "111111"), an uncompressed bitmap (B.1 "0" "0000"), the bitmap's byte, and the export
+        // runs 0 and 1 (B.1 "0" "0000", "0" "0001").
+        let mut dictionary = vec![0, 1];
+        dictionary.extend_from_slice(&1u32.to_be_bytes());
+        dictionary.extend_from_slice(&1u32.to_be_bytes());
+        dictionary.extend_from_slice(&[0b0101_1111, 0b1000_0000, 0x80, 0b0000_0000, 0b0100_0000]);
+        segment(&mut stream, 1, 0, &[], &dictionary);
+        // The text region, arithmetic coded: the strip starts at 0, its first symbol at 0,
+        // each next one 0 further on, and an OOB ends the strip after 10,001. One symbol
+        // takes no bits to name.
+        let mut encoder = Encoder::new();
+        let mut delta_t = vec![(0, 0); 512];
+        let mut first_s = vec![(0, 0); 512];
+        let mut delta_s = vec![(0, 0); 512];
+        encode_integer(&mut encoder, &mut delta_t, Some(0));
+        encode_integer(&mut encoder, &mut delta_t, Some(0));
+        encode_integer(&mut encoder, &mut first_s, Some(0));
+        for _ in 1..10_001 {
+            encode_integer(&mut encoder, &mut delta_s, Some(0));
+        }
+        encode_integer(&mut encoder, &mut delta_s, None);
+        let mut region = Vec::new();
+        region.extend_from_slice(&64u32.to_be_bytes());
+        region.extend_from_slice(&64u32.to_be_bytes());
+        region.extend_from_slice(&[0; 8]);
+        region.push(0);
+        region.extend_from_slice(&[0x00, 0x10]); // arithmetic coding, top-left corner
+        region.extend_from_slice(&10_001u32.to_be_bytes());
+        region.extend_from_slice(&encoder.finish());
+        segment(&mut stream, 2, 6, &[1], &region);
+        let image = decode_jbig2(&stream, None).expect("decodes");
+        // 1 is white: the symbol blackens the top-left pixel and nothing else.
+        assert_eq!(image.data[0], 0x7F);
+        assert!(image.data[1..].iter().all(|&byte| byte == 0xFF));
+    }
 }

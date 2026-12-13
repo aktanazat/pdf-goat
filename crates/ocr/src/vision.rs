@@ -1732,4 +1732,117 @@ mod tests {
         assert_eq!(lines[0].text, "• O");
         assert_eq!(lines[0].words.len(), 2);
     }
+
+    /// A white `width` x `height` gray image with `ink` drawn black.
+    fn image(width: usize, height: usize, ink: impl Fn(usize, usize) -> bool) -> Vec<u8> {
+        let mut pixels = vec![255u8; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                if ink(x, y) {
+                    pixels[y * width + x] = 0;
+                }
+            }
+        }
+        pixels
+    }
+
+    fn gray(width: usize, height: usize, pixels: &[u8]) -> Bitmap<'_> {
+        Bitmap {
+            width: width as u32,
+            height: height as u32,
+            stride: width,
+            format: PixelFormat::Gray8,
+            data: pixels,
+        }
+    }
+
+    /// Lines of unread text on a 400 px wide image `height` px tall: 2 px strokes every 8 px,
+    /// from 10 px to 390 px across, down to 20 px above the bottom.
+    fn lines_of_text(height: usize) -> Vec<u8> {
+        image(400, height, |x, y| {
+            (10..390).contains(&x) && y % 8 >= 2 && y % 8 < 4 && y + 20 < height
+        })
+    }
+
+    #[test]
+    fn a_wide_slab_is_read_in_as_many_pieces_as_its_width_needs() {
+        // 200 line heights across makes 15 pieces of 14: past the 8 a slab was cut into.
+        let slab = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 2000.0,
+            height: 10.0,
+        };
+        assert_eq!(pieces(slab, 10.0).len(), 15);
+    }
+
+    #[test]
+    fn a_hundred_unread_lines_are_read_in_as_many_slabs_as_they_need() {
+        // 800 px of lines 8 px apart in slabs four lines tall: 25 slabs, past the 16 a page
+        // was read again in.
+        let pixels = lines_of_text(820);
+        let size = Size {
+            width: 400.0,
+            height: 820.0,
+        };
+        let slabs = unread_regions(&InkGrid::new(&gray(400, 820, &pixels)), &[], 8.0, size);
+        assert_eq!(slabs.len(), 25, "{slabs:?}");
+    }
+
+    #[test]
+    fn every_piece_of_unread_text_is_read_in_every_round() {
+        // With no line read the line height is an 80th of the page, 8 px: three rounds over
+        // nineteen slabs of four pieces each, past the 64 reads a page was allowed.
+        let pixels = lines_of_text(640);
+        let size = Size {
+            width: 400.0,
+            height: 640.0,
+        };
+        let mut reads = 0;
+        read_unread(&gray(400, 640, &pixels), &mut Vec::new(), size, |_| {
+            reads += 1;
+            Ok(Vec::new())
+        })
+        .expect("reads");
+        assert!(reads > 64, "{reads} reads");
+    }
+
+    #[test]
+    fn text_below_five_thousand_specks_is_read_again() {
+        // 4,900 specks, each a pixel, 12 px apart, above a line of text: past the 4,096
+        // unread blobs looked at, so the text was never reached.
+        let pixels = image(840, 900, |x, y| {
+            (y < 840 && x % 12 == 6 && y % 12 == 6)
+                || ((40..200).contains(&x) && (860..866).contains(&y) && x % 4 < 2)
+        });
+        let size = Size {
+            width: 840.0,
+            height: 900.0,
+        };
+        let slabs = unread_regions(&InkGrid::new(&gray(840, 900, &pixels)), &[], 4.0, size);
+        assert!(
+            slabs
+                .iter()
+                .any(|slab| slab.y <= 860.0 && slab.y + slab.height >= 866.0),
+            "{slabs:?}"
+        );
+    }
+
+    #[test]
+    fn a_box_outline_a_million_pixels_around_is_recognized() {
+        // The box and its margin hold 1,210,000 pixels: past the 1,048,576 a box was looked
+        // for in.
+        let pixels = image(1100, 1100, |x, y| {
+            let side = |v: usize| (100..103).contains(&v) || (997..1000).contains(&v);
+            let along = |v: usize| (100..1000).contains(&v);
+            (side(x) && along(y)) || (side(y) && along(x))
+        });
+        let rect = Rect {
+            x: 100.0,
+            y: 100.0,
+            width: 900.0,
+            height: 900.0,
+        };
+        assert!(is_box_outline(&gray(1100, 1100, &pixels), rect));
+    }
 }

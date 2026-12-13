@@ -2,9 +2,9 @@
 //! pdf-goat (`cmd_sec_sign`, `cmd_sec_verify`, `cmd_convert_ocr`, `cmd_convert_from_office`).
 
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
-use std::process::{Command as Process, Stdio};
+use std::process::{Child, Command as Process, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -444,7 +444,7 @@ fn convert_from_office(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Va
         None => new_output(&src.with_extension("pdf").to_string_lossy())?,
     };
     let output = Output::new(ctx, &out, Access::Default)?;
-    let mut child = Process::new(&office2pdf)
+    let child = Process::new(&office2pdf)
         .arg(&src)
         .arg("-o")
         .arg(output.temporary())
@@ -453,65 +453,26 @@ fn convert_from_office(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Va
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| GoatError::os(&error, Path::new(&office2pdf)))?;
-    // Both streams are read at once, so a converter that fills one while the other is
-    // being read cannot block; what they have carried counts as progress.
-    let carried = Arc::new(AtomicU64::new(0));
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
-        let carried = Arc::clone(&carried);
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let mut chunk = [0u8; 8192];
-                while let Ok(n @ 1..) = pipe.read(&mut chunk) {
-                    bytes.extend_from_slice(&chunk[..n]);
-                    carried.fetch_add(n as u64, Ordering::Relaxed);
-                }
-            }
-            bytes
-        })
+    let Some(Converted {
+        status,
+        stdout,
+        stderr,
+    }) = converted(child, output.temporary(), OFFICE_STALL)
+        .map_err(|error| GoatError::os_unnamed(&error))?
+    else {
+        return Err(GoatError::message(format!(
+            "office2pdf made no progress for {} s: it used no CPU time, wrote no message and \
+             did not grow its output",
+            OFFICE_STALL.as_secs()
+        )));
     };
-    let stdout_reader = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
-    let stderr_reader = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
-    let pid = child.id();
-    let progress = || {
-        (
-            pdf_host::process::cpu_used(pid),
-            carried.load(Ordering::Relaxed),
-            fs::metadata(output.temporary()).map_or(0, |meta| meta.len()),
-        )
-    };
-    let mut last = progress();
-    let mut since = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                let now = progress();
-                if now != last {
-                    (last, since) = (now, Instant::now());
-                } else if since.elapsed() >= OFFICE_STALL {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(GoatError::message(format!(
-                        "office2pdf made no progress for {} s: it used no CPU time, wrote no \
-                         message and did not grow its output",
-                        OFFICE_STALL.as_secs()
-                    )));
-                }
-                thread::sleep(OFFICE_POLL);
-            }
-            Err(error) => return Err(GoatError::os_unnamed(&error)),
-        }
-    };
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
-    let stdout = String::from_utf8_lossy(&stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr).into_owned();
     let written = fs::metadata(output.temporary()).is_ok_and(|meta| meta.len() > 0);
     if !status.success() || !written {
         let text = if stderr.is_empty() { &stdout } else { &stderr };
-        let shown: String = strip(text).chars().take(200).collect();
-        return Err(GoatError::message(format!("office2pdf failed: {shown}")));
+        return Err(GoatError::message(format!(
+            "office2pdf failed: {}",
+            strip(text)
+        )));
     }
     output.publish(ctx)?;
     let warnings: Vec<Value> = stderr
@@ -532,6 +493,68 @@ fn convert_from_office(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Va
     Ok(result)
 }
 
+/// What a converter left when it ended: its exit status and what it wrote to its streams.
+struct Converted {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+/// Waits for `child`, a converter writing `output`, reading its stdout and stderr at once,
+/// so one that fills either stream cannot block. Progress is CPU time it used, bytes on
+/// either stream, or growth of `output`; after `stall` without any, the child is killed
+/// and `None` returned.
+fn converted(mut child: Child, output: &Path, stall: Duration) -> io::Result<Option<Converted>> {
+    let carried = Arc::new(AtomicU64::new(0));
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        let carried = Arc::clone(&carried);
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0u8; 8192];
+                while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                    bytes.extend_from_slice(&chunk[..n]);
+                    carried.fetch_add(n as u64, Ordering::Relaxed);
+                }
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
+    let stderr = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
+    let pid = child.id();
+    let progress = || {
+        (
+            pdf_host::process::cpu_used(pid),
+            carried.load(Ordering::Relaxed),
+            fs::metadata(output).map_or(0, |meta| meta.len()),
+        )
+    };
+    let mut last = progress();
+    let mut since = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        let now = progress();
+        if now != last {
+            (last, since) = (now, Instant::now());
+        } else if since.elapsed() >= stall {
+            child.kill()?;
+            child.wait()?;
+            break None;
+        }
+        thread::sleep(OFFICE_POLL);
+    };
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    Ok(status.map(|status| Converted {
+        status,
+        stdout,
+        stderr,
+    }))
+}
+
 /// `shutil.which(name)`: the first executable named `name` on `PATH`.
 fn find_on_path(name: &str) -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PATH")?;
@@ -543,4 +566,87 @@ fn find_on_path(name: &str) -> Option<std::path::PathBuf> {
                 meta.is_file() && meta.permissions().mode() & 0o111 != 0
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::{Converted, converted};
+
+    /// `script` run by `sh`, its streams piped as office2pdf's are.
+    fn shell(script: &str) -> std::process::Child {
+        Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("sh")
+    }
+
+    fn finished(script: &str, output: &Path, stall: Duration) -> Option<Converted> {
+        converted(shell(script), output, stall).expect("waits")
+    }
+
+    #[test]
+    fn a_converter_that_does_nothing_is_stopped_after_the_stall_window() {
+        let directory = tempfile::tempdir().expect("directory");
+        let started = Instant::now();
+        let result = finished(
+            "sleep 30",
+            &directory.path().join("out.pdf"),
+            Duration::from_millis(300),
+        );
+        assert!(result.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_converter_growing_its_output_runs_past_the_stall_window() {
+        // A byte every 100 ms for 1.5 s, almost four times the 400 ms window.
+        let directory = tempfile::tempdir().expect("directory");
+        let output = directory.path().join("out.pdf");
+        let script = format!(
+            "i=0; while [ $i -lt 15 ]; do printf x >> '{}'; sleep 0.1; i=$((i+1)); done",
+            output.display()
+        );
+        let done = finished(&script, &output, Duration::from_millis(400)).expect("finishes");
+        assert!(done.status.success());
+        assert_eq!(std::fs::read(&output).expect("output").len(), 15);
+    }
+
+    #[test]
+    fn a_converter_writing_messages_runs_past_the_stall_window() {
+        // A line on stderr every 100 ms for 1.5 s, and nothing written to the output.
+        let directory = tempfile::tempdir().expect("directory");
+        let done = finished(
+            "i=0; while [ $i -lt 15 ]; do echo working >&2; sleep 0.1; i=$((i+1)); done",
+            &directory.path().join("out.pdf"),
+            Duration::from_millis(400),
+        )
+        .expect("finishes");
+        assert!(done.status.success());
+        assert_eq!(done.stderr.lines().count(), 15);
+    }
+
+    #[test]
+    fn a_converter_using_the_processor_runs_past_the_stall_window() {
+        // A million additions in the shell, about two seconds here, five times the 400 ms
+        // window, with no output and no message.
+        let directory = tempfile::tempdir().expect("directory");
+        let done = finished(
+            "i=0; while [ $i -lt 1000000 ]; do i=$((i+1)); done",
+            &directory.path().join("out.pdf"),
+            Duration::from_millis(400),
+        )
+        .expect("finishes");
+        assert!(done.status.success());
+    }
 }

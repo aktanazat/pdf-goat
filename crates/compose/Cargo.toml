@@ -32,4 +32,5 @@ ureq = "3.5.2"
 url = "2.5.8"
 
 [dev-dependencies]
+goat-fixtures = { workspace = true }
 pdf-text = { workspace = true }

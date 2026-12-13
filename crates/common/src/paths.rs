@@ -406,18 +406,18 @@ pub enum Access {
 /// file of this write's own that took the name with `O_EXCL` first. Only a volume that cannot
 /// rename at all gets the bytes copied in at the name itself. The last two warn in the receipt.
 ///
-/// A write removes only files it made itself: on every error, and, for the one write at a time
-/// that holds the signal guard, when a signal ends the process. Each write records the files it
-/// makes, with their device and inode, in a journal of its own under the state directory,
-/// locked while the write runs; a later write removes the files a journal nobody holds names,
-/// when they are still those files, and then the journal.
+/// A write removes only files it made itself: on every error, and when a signal ends the
+/// process, every write running then. Each write records the files it makes, with their
+/// device and inode, in a journal of its own under the state directory, locked while the write
+/// runs; a later write removes the files a journal nobody holds names, when they are still
+/// those files, and then the journal: what a write killed outright (SIGKILL) left.
 pub struct Output {
     path: PathBuf,
     temporary: PathBuf,
     file: fs::File,
     /// Whether the temporary file is gone: published or removed.
     done: bool,
-    guard: Option<cleanup::Guard>,
+    guard: cleanup::Guard,
     /// Held while the write lasts: dropping it ends the record.
     journal: Option<Journal>,
 }
@@ -463,7 +463,7 @@ impl Output {
         sweep(&journals);
         let mut guard = cleanup::Guard::arm();
         let mut journal = Journal::open(&journals);
-        if let (Some(guard), Some(journal)) = (&mut guard, &journal) {
+        if let Some(journal) = &journal {
             guard.add(&journal.path);
         }
         let mode = match access {
@@ -472,9 +472,7 @@ impl Output {
         };
         let extension = path.extension().filter(|_| extension);
         let (temporary, file) = temporary_in(&directory, &path, mode, extension)?;
-        if let Some(guard) = &mut guard {
-            guard.add(&temporary);
-        }
+        guard.add(&temporary);
         if let Some(journal) = &mut journal {
             journal.record(&temporary);
         }
@@ -553,9 +551,7 @@ impl Output {
         {
             return Err(self.fail(&error));
         }
-        if let Some(guard) = &mut self.guard {
-            guard.add(&self.path);
-        }
+        self.guard.add(&self.path);
         if let Some(journal) = &mut self.journal {
             journal.record(&self.path);
         }
@@ -583,9 +579,7 @@ impl Output {
 
     fn placed(&mut self, published: Published) -> Published {
         self.done = true;
-        if let Some(guard) = &mut self.guard {
-            guard.clear();
-        }
+        self.guard.clear();
         published
     }
 
@@ -804,11 +798,13 @@ fn sweep(directory: &Path) {
     }
 }
 
-/// While a write runs, the signals that end a process first remove the files it made.
+/// While writes run, the signals that end a process first remove the files they made.
 mod cleanup {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+    use std::sync::{Mutex, PoisonError};
 
     const SIGNALS: [libc::c_int; 6] = [
         libc::SIGHUP,
@@ -820,26 +816,46 @@ mod cleanup {
     ];
     /// The longest path the system calls accept, terminator included.
     const CAPACITY: usize = libc::PATH_MAX as usize;
-    /// A write makes at most three files: its journal, its temporary file and an empty file
-    /// holding the output's name.
-    const SLOTS: usize = 3;
-    static PATHS: [[AtomicU8; CAPACITY]; SLOTS] =
-        [const { [const { AtomicU8::new(0) }; CAPACITY] }; SLOTS];
-    static ARMED: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
-    /// Whether a write holds the guard.
-    static HELD: AtomicBool = AtomicBool::new(false);
+
+    /// A file a running write made, which a signal removes while it is armed. A handler can
+    /// read only memory that stays put, so slots are never freed: a write that ends hands
+    /// its slots to later writes.
+    struct Slot {
+        taken: AtomicBool,
+        armed: AtomicBool,
+        /// Odd while the path is being written, so a handler reading it then skips it.
+        version: AtomicUsize,
+        path: [AtomicU8; CAPACITY],
+        next: AtomicPtr<Slot>,
+    }
+
+    /// Every slot made so far, newest first.
+    static SLOTS: AtomicPtr<Slot> = AtomicPtr::new(ptr::null_mut());
+
+    /// How many writes run, and the handlers the first of them replaced.
+    static HANDLERS: Mutex<(usize, Vec<(libc::c_int, libc::sigaction)>)> =
+        Mutex::new((0, Vec::new()));
 
     extern "C" fn remove_and_end(signal: libc::c_int) {
-        for (armed, stored) in ARMED.iter().zip(&PATHS) {
-            if armed.swap(false, Ordering::SeqCst) {
+        let mut slot = SLOTS.load(Ordering::SeqCst);
+        while !slot.is_null() {
+            // SAFETY: slots are leaked and never freed, so every pointer on the list stays
+            // valid for the life of the process.
+            let current = unsafe { &*slot };
+            if current.armed.swap(false, Ordering::SeqCst) {
+                let before = current.version.load(Ordering::SeqCst);
                 let mut path = [0u8; CAPACITY];
-                for (byte, slot) in path.iter_mut().zip(stored) {
-                    *byte = slot.load(Ordering::Relaxed);
+                for (byte, stored) in path.iter_mut().zip(&current.path) {
+                    *byte = stored.load(Ordering::Relaxed);
                 }
-                // SAFETY: `path` is NUL-terminated (`add` writes the terminator), and unlink
-                // is async-signal-safe.
-                unsafe { libc::unlink(path.as_ptr().cast()) };
+                // A path rewritten while it was read belongs to no one whole.
+                if before % 2 == 0 && current.version.load(Ordering::SeqCst) == before {
+                    // SAFETY: `path` is NUL-terminated (`add` writes the terminator), and
+                    // unlink is async-signal-safe.
+                    unsafe { libc::unlink(path.as_ptr().cast()) };
+                }
             }
+            slot = current.next.load(Ordering::SeqCst);
         }
         // SAFETY: restoring the default action and raising again are async-signal-safe; the
         // process then ends the way the signal would have ended it.
@@ -849,65 +865,95 @@ mod cleanup {
         }
     }
 
-    /// The handlers it replaced, restored when it drops. One write at a time holds it, since
-    /// a handler can read only fixed slots; writes running alongside it rely on the journal.
+    /// A free slot, or a new one put on the list.
+    fn take() -> &'static Slot {
+        let mut slot = SLOTS.load(Ordering::SeqCst);
+        while !slot.is_null() {
+            // SAFETY: as in `remove_and_end`, slots live as long as the process.
+            let current: &'static Slot = unsafe { &*slot };
+            if !current.taken.swap(true, Ordering::SeqCst) {
+                return current;
+            }
+            slot = current.next.load(Ordering::SeqCst);
+        }
+        let new: &'static Slot = Box::leak(Box::new(Slot {
+            taken: AtomicBool::new(true),
+            armed: AtomicBool::new(false),
+            version: AtomicUsize::new(0),
+            path: [const { AtomicU8::new(0) }; CAPACITY],
+            next: AtomicPtr::new(ptr::null_mut()),
+        }));
+        let mut head = SLOTS.load(Ordering::SeqCst);
+        loop {
+            new.next.store(head, Ordering::SeqCst);
+            match SLOTS.compare_exchange_weak(
+                head,
+                ptr::from_ref(new).cast_mut(),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return new,
+                Err(now) => head = now,
+            }
+        }
+    }
+
+    /// The files one write made, removed if a signal ends the process before the write
+    /// does. The handlers stay installed while any write runs.
     pub(super) struct Guard {
-        previous: Vec<(libc::c_int, libc::sigaction)>,
-        used: usize,
+        slots: Vec<&'static Slot>,
     }
 
     impl Guard {
-        /// `None` while another write holds the guard.
-        pub(super) fn arm() -> Option<Guard> {
-            if HELD.swap(true, Ordering::SeqCst) {
-                return None;
-            }
-            for armed in &ARMED {
-                armed.store(false, Ordering::SeqCst);
-            }
-            let mut guard = Guard {
-                previous: Vec::new(),
-                used: 0,
-            };
-            for signal in SIGNALS {
-                // SAFETY: zeroed is a valid sigaction; sigaction reads `action` and writes `old`.
-                unsafe {
-                    let mut action: libc::sigaction = std::mem::zeroed();
-                    action.sa_sigaction = remove_and_end as extern "C" fn(libc::c_int) as usize;
-                    libc::sigemptyset(&mut action.sa_mask);
-                    let mut old: libc::sigaction = std::mem::zeroed();
-                    if libc::sigaction(signal, &action, &mut old) != 0 {
-                        continue;
+        pub(super) fn arm() -> Guard {
+            let mut handlers = HANDLERS.lock().unwrap_or_else(PoisonError::into_inner);
+            if handlers.0 == 0 {
+                for signal in SIGNALS {
+                    // SAFETY: zeroed is a valid sigaction; sigaction reads `action` and
+                    // writes `old`.
+                    unsafe {
+                        let mut action: libc::sigaction = std::mem::zeroed();
+                        action.sa_sigaction = remove_and_end as extern "C" fn(libc::c_int) as usize;
+                        libc::sigemptyset(&mut action.sa_mask);
+                        let mut old: libc::sigaction = std::mem::zeroed();
+                        if libc::sigaction(signal, &action, &mut old) != 0 {
+                            continue;
+                        }
+                        // A signal the process ignores (nohup) stays ignored.
+                        if old.sa_sigaction == libc::SIG_IGN {
+                            libc::sigaction(signal, &old, std::ptr::null_mut());
+                            continue;
+                        }
+                        handlers.1.push((signal, old));
                     }
-                    // A signal the process ignores (nohup) stays ignored.
-                    if old.sa_sigaction == libc::SIG_IGN {
-                        libc::sigaction(signal, &old, std::ptr::null_mut());
-                        continue;
-                    }
-                    guard.previous.push((signal, old));
                 }
             }
-            Some(guard)
+            handlers.0 += 1;
+            Guard { slots: Vec::new() }
         }
 
         /// Adds `path`, a file this write made, to those a signal removes.
         pub(super) fn add(&mut self, path: &Path) {
             let bytes = path.as_os_str().as_bytes();
             // Longer paths, or ones with a NUL, cannot reach unlink at all.
-            if self.used == SLOTS || bytes.len() >= CAPACITY || bytes.contains(&0) {
+            if bytes.len() >= CAPACITY || bytes.contains(&0) {
                 return;
             }
-            for (slot, byte) in PATHS[self.used].iter().zip(bytes.iter().chain([&0])) {
-                slot.store(*byte, Ordering::Relaxed);
+            let slot = take();
+            slot.version.fetch_add(1, Ordering::SeqCst);
+            for (stored, byte) in slot.path.iter().zip(bytes.iter().chain([&0])) {
+                stored.store(*byte, Ordering::Relaxed);
             }
-            ARMED[self.used].store(true, Ordering::SeqCst);
-            self.used += 1;
+            slot.version.fetch_add(1, Ordering::SeqCst);
+            slot.armed.store(true, Ordering::SeqCst);
+            self.slots.push(slot);
         }
 
-        /// The output is in place: a signal now removes nothing.
+        /// The output is in place: a signal now removes nothing of this write's.
         pub(super) fn clear(&mut self) {
-            for armed in &ARMED {
-                armed.store(false, Ordering::SeqCst);
+            for slot in self.slots.drain(..) {
+                slot.armed.store(false, Ordering::SeqCst);
+                slot.taken.store(false, Ordering::SeqCst);
             }
         }
     }
@@ -915,11 +961,14 @@ mod cleanup {
     impl Drop for Guard {
         fn drop(&mut self) {
             self.clear();
-            for (signal, old) in &self.previous {
-                // SAFETY: `old` is the action sigaction returned for this signal.
-                unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
+            let mut handlers = HANDLERS.lock().unwrap_or_else(PoisonError::into_inner);
+            handlers.0 -= 1;
+            if handlers.0 == 0 {
+                for (signal, old) in handlers.1.drain(..) {
+                    // SAFETY: `old` is the action sigaction returned for this signal.
+                    unsafe { libc::sigaction(signal, &old, std::ptr::null_mut()) };
+                }
             }
-            HELD.store(false, Ordering::SeqCst);
         }
     }
 }
@@ -1000,5 +1049,47 @@ mod tests {
             assert!(out.path().join(name).exists(), "{name} was removed");
         }
         assert!(!journals.exists(), "journals left behind");
+    }
+
+    #[test]
+    fn a_signal_removes_the_files_of_every_write_running_then() {
+        // Two writes run at once when the process is told to end: both temporary files and
+        // both journals go, where only the first write's used to.
+        if let Some(directory) = std::env::var_os("PDF_GOAT_SIGNALLED_WRITES") {
+            let directory = PathBuf::from(directory);
+            let ctx = Ctx::new(directory.join("home"));
+            let mut first =
+                Output::new(&ctx, directory.join("first.pdf"), Access::Default).expect("first");
+            first.write_all(b"first").expect("write");
+            let mut second =
+                Output::new(&ctx, directory.join("second.pdf"), Access::Default).expect("second");
+            second.write_all(b"second").expect("write");
+            // SAFETY: raise has no preconditions.
+            unsafe { libc::raise(libc::SIGTERM) };
+            unreachable!("SIGTERM ends the process");
+        }
+        use std::os::unix::process::ExitStatusExt;
+        let directory = tempfile::tempdir().expect("directory");
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "paths::tests::a_signal_removes_the_files_of_every_write_running_then",
+                "--nocapture",
+            ])
+            .env("PDF_GOAT_SIGNALLED_WRITES", directory.path())
+            .status()
+            .expect("child");
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+        let left: Vec<_> = fs::read_dir(directory.path())
+            .expect("listing")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name != "home")
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let journals: Vec<_> = fs::read_dir(directory.path().join("home").join(JOURNALS))
+            .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
+            .unwrap_or_default();
+        assert!(journals.is_empty(), "{journals:?}");
     }
 }

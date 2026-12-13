@@ -219,7 +219,7 @@ pub fn write(
                             .or_default();
                     }
                 }
-                Item::Rect { color, .. } => {
+                Item::Rect { color, .. } | Item::Dashes { color, .. } => {
                     if color.a < 1.0 {
                         let next = alphas.len();
                         alphas.entry(color.a.to_bits()).or_insert(next);
@@ -264,6 +264,7 @@ pub fn write(
         let mut state = Dict::new();
         state.insert("Type", Object::name("ExtGState"));
         state.insert("ca", f32::from_bits(bits));
+        state.insert("CA", f32::from_bits(bits));
         states.insert(format!("A{id}"), doc.add(state));
     }
     resources.insert("ExtGState", states);
@@ -371,6 +372,31 @@ fn paint(
     image_text: &[Vec<svg::Glyph>],
 ) {
     match item {
+        Item::Dashes {
+            x,
+            y,
+            w,
+            h,
+            dash,
+            horizontal,
+            color,
+        } if *w > 0.0 && *h > 0.0 && *dash > 0.0 && color.visible() => {
+            // One stroke along the band's middle, as thick as the band, in dashes as long
+            // as the gaps between them.
+            out.push_str("q\n");
+            set_color(out, *color, alphas);
+            let _ = writeln!(out, "{} {} {} RG", color.r, color.g, color.b);
+            let (width, from, to) = if *horizontal {
+                (h, (*x, y + h / 2.0), (x + w, y + h / 2.0))
+            } else {
+                (w, (x + w / 2.0, *y), (x + w / 2.0, y + h))
+            };
+            let _ = writeln!(
+                out,
+                "{width} w [{dash} {dash}] 0 d {} {} m {} {} l S\nQ",
+                from.0, from.1, to.0, to.1
+            );
+        }
         Item::Rect {
             x,
             y,

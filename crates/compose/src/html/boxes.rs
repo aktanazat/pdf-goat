@@ -1,6 +1,8 @@
 //! CSS box generation, including anonymous blocks around mixed block/inline children.
 
 use std::rc::Rc;
+
+use goat_common::GoatError;
 use url::Url;
 
 use super::assets::Assets;
@@ -141,10 +143,10 @@ pub fn build(
     images: &mut Images,
     assets: &Assets,
     base: &Url,
-) -> (Block, Color) {
+) -> Result<(Block, Color), GoatError> {
     let initial = Stylist::initial(fonts);
     let Some(root) = dom.root_element() else {
-        return (
+        return Ok((
             Block {
                 style: Rc::new(initial),
                 kind: Kind::Inline(Vec::new()),
@@ -152,7 +154,7 @@ pub fn build(
                 marker: None,
             },
             Color::TRANSPARENT,
-        );
+        ));
     };
     let style = stylist.compute(dom, root, None, &initial, fonts);
     stylist.set_root_font_size(style.font_size);
@@ -166,10 +168,18 @@ pub fn build(
         base,
         quotes: 0,
         background,
+        error: None,
     };
     let block = builder.block(root, Rc::new(style), 0);
-    (block, builder.background)
+    match builder.error {
+        Some(error) => Err(error),
+        None => Ok((block, builder.background)),
+    }
 }
+
+/// Bytes a table column takes: its entry in the grid that places cells, and its minimum,
+/// maximum and used widths.
+const COLUMN_BYTES: usize = size_of::<usize>() + 3 * size_of::<f32>();
 
 struct Builder<'a> {
     dom: &'a Dom,
@@ -180,6 +190,8 @@ struct Builder<'a> {
     base: &'a Url,
     quotes: usize,
     background: Color,
+    /// The first error a box met; the tree built after it is not used.
+    error: Option<GoatError>,
 }
 
 impl Builder<'_> {
@@ -468,6 +480,19 @@ impl Builder<'_> {
         let header_count = headers.len();
         headers.extend(bodies);
         headers.extend(footers);
+        // Columns are at most every cell's span added up; each holds its own entries in the
+        // cell grid and in the table's column widths.
+        let spans: usize = headers
+            .iter()
+            .flat_map(|row| &row.cells)
+            .map(|cell| cell.colspan)
+            .sum();
+        if let Err(shortfall) = pdf_host::memory::check_items(spans as u64, COLUMN_BYTES as u64) {
+            self.error.get_or_insert_with(|| {
+                GoatError::message(format!("a table of up to {spans} columns {shortfall}"))
+            });
+            headers.clear();
+        }
         let mut busy_until: Vec<usize> = Vec::new();
         let row_count = headers.len();
         for (r, row) in headers.iter_mut().enumerate() {
@@ -478,11 +503,7 @@ impl Builder<'_> {
                 }
                 cell.column = column;
                 cell.rowspan = cell.rowspan.min(row_count - r);
-                let end = (column + cell.colspan).min(4096);
-                cell.colspan = end.saturating_sub(column);
-                if cell.colspan == 0 {
-                    continue;
-                }
+                let end = column + cell.colspan;
                 busy_until.resize(busy_until.len().max(end), 0);
                 busy_until[column..end].fill(r + cell.rowspan);
                 column = end;

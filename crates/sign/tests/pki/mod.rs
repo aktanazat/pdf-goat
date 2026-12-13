@@ -204,6 +204,26 @@ impl Ca {
         }
     }
 
+    /// A certificate authority certificate for `subject`'s name and key, signed by this
+    /// one: two authorities that certify each other form a loop.
+    pub fn certify(&self, subject: &Ca) -> Certificate {
+        let profile = Profile::SubCA {
+            issuer: self.cert.tbs_certificate.subject.clone(),
+            path_len_constraint: None,
+        };
+        CertificateBuilder::new(
+            profile,
+            serial(),
+            validity(),
+            subject.cert.tbs_certificate.subject.clone(),
+            subject.cert.tbs_certificate.subject_public_key_info.clone(),
+            &self.key,
+        )
+        .expect("authority builder")
+        .build::<rsa::pkcs1v15::Signature>()
+        .expect("authority certificate")
+    }
+
     /// The root's CRL, listing the serials in `revoked`, current from a minute ago for a
     /// day.
     fn crl(&self, revoked: &[SerialNumber]) -> Vec<u8> {
@@ -729,6 +749,19 @@ pub fn p12(
     password: &str,
     sealing: Sealing,
 ) -> Vec<u8> {
+    p12_nested(key, cert, others, password, sealing, 0)
+}
+
+/// [`p12`] with the key bag inside `levels` SafeContents bags, each the only bag of the one
+/// around it.
+pub fn p12_nested(
+    key: &Key,
+    cert: &Certificate,
+    others: &[&Certificate],
+    password: &str,
+    sealing: Sealing,
+    levels: usize,
+) -> Vec<u8> {
     let bags: Vec<SafeBag> = std::iter::once(cert)
         .chain(others.iter().copied())
         .map(|cert| SafeBag {
@@ -773,11 +806,18 @@ pub fn p12(
         encryption_algorithm: algorithm,
         encrypted_data: OctetString::new(sealed).expect("sealed key"),
     };
-    let key_bags = vec![SafeBag {
+    let mut key_bags = vec![SafeBag {
         bag_id: pkcs12::PKCS_12_PKCS8_KEY_BAG_OID,
         bag_value: shrouded.to_der().expect("shrouded key"),
         bag_attributes: None,
     }];
+    for _ in 0..levels {
+        key_bags = vec![SafeBag {
+            bag_id: pkcs12::PKCS_12_SAFE_CONTENTS_BAG_OID,
+            bag_value: key_bags.to_der().expect("safe contents"),
+            bag_attributes: None,
+        }];
+    }
     let keys = ContentInfo {
         content_type: rfc5911::ID_DATA,
         content: octets(key_bags.to_der().expect("key bags")),

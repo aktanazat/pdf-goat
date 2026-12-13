@@ -104,7 +104,7 @@ impl<'a> Engine<'a> {
         for spanning in [false, true] {
             for (r, row) in table.rows.iter().enumerate() {
                 for (c, cell) in row.cells.iter().enumerate() {
-                    if cell.colspan == 0 || (cell.colspan > 1) != spanning {
+                    if (cell.colspan > 1) != spanning {
                         continue;
                     }
                     let s = &cell.block.style;
@@ -236,9 +236,6 @@ impl<'a> Engine<'a> {
         for (r, row) in table.rows.iter().enumerate() {
             let mut laid = Vec::with_capacity(row.cells.len());
             for (c, cell) in row.cells.iter().enumerate() {
-                if cell.colspan == 0 {
-                    continue;
-                }
                 let s = &cell.block.style;
                 let width = geom.columns[cell.column..cell.column + cell.colspan]
                     .iter()
@@ -259,7 +256,7 @@ impl<'a> Engine<'a> {
             cells.push(laid);
         }
         for (r, row) in table.rows.iter().enumerate() {
-            for (c, cell) in row.cells.iter().filter(|cell| cell.colspan > 0).enumerate() {
+            for (c, cell) in row.cells.iter().enumerate() {
                 if cell.rowspan <= 1 {
                     continue;
                 }
@@ -295,13 +292,7 @@ impl<'a> Engine<'a> {
                     styles: row.style.border_style,
                 });
             }
-            for (c, (cell, (mut sub, frame, _))) in row
-                .cells
-                .iter()
-                .filter(|cell| cell.colspan > 0)
-                .zip(laid)
-                .enumerate()
-            {
+            for (c, (cell, (mut sub, frame, _))) in row.cells.iter().zip(laid).enumerate() {
                 let s = &cell.block.style;
                 let cx = x
                     + geom.spacing.0

@@ -51,8 +51,11 @@ pub fn ocr_document(data: Vec<u8>, force: bool) -> Result<OcrOutput, String> {
     let mut fonts = font::Fonts::default();
     let ocr = OcrOptions::default();
     let mut repair = None;
-    for page in doc.pages().map_err(|e| e.to_string())? {
+    let pages = doc.pages().map_err(|e| e.to_string())?;
+    let progress = goat_common::pool::Progress::start(pages.len());
+    for page in pages {
         if !force && page_has_text(&doc, &page) {
+            progress.page_done();
             continue;
         }
         // Before the first page is read, while no recognizer model is loaded.
@@ -79,7 +82,9 @@ pub fn ocr_document(data: Vec<u8>, force: bool) -> Result<OcrOutput, String> {
             dpi,
         };
         apply_page(&mut doc, &page, &scan, &lines, force, &mut fonts)?;
+        progress.page_done();
     }
+    drop(progress);
     let mut warnings = match repair.flatten() {
         Some(repair) => model_warnings(&repair, &pdf_ocr::damaged_models()),
         None => Vec::new(),

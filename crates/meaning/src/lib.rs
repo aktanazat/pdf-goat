@@ -414,13 +414,7 @@ pub fn install(
     fs::create_dir_all(&directory).map_err(|error| {
         MeaningError::new(format!("could not create {}: {error}", directory.display()))
     })?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_resolve(Some(STALL))
-        .timeout_connect(Some(STALL))
-        .timeout_per_read(Some(STALL))
-        .timeout_per_write(Some(STALL))
-        .build()
-        .into();
+    let agent = agent(STALL);
     let agent_name = user_agent();
     let mut written = Vec::with_capacity(MODEL_FILES.len());
     for pinned in &MODEL_FILES {
@@ -476,6 +470,18 @@ pub fn install(
     })
 }
 
+/// An agent whose resolving, connecting, and each read and write of a connection must
+/// finish within `stall`: a download that keeps receiving bytes runs as long as it takes.
+fn agent(stall: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_resolve(Some(stall))
+        .timeout_connect(Some(stall))
+        .timeout_per_read(Some(stall))
+        .timeout_per_write(Some(stall))
+        .build()
+        .into()
+}
+
 /// Stream `url` into `temporary`, returning (sha256 hex, bytes). Stops one
 /// byte past `expected_size`, which is already a mismatch.
 fn download(
@@ -523,5 +529,58 @@ fn describe_http_error(error: ureq::Error) -> String {
             format!("HTTP Error {code}: {reason}")
         }
         other => format!("<urlopen error {other}>"),
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use std::time::{Duration, Instant};
+
+    use goat_fixtures::trickle_server;
+
+    use super::{agent, download};
+
+    const HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n";
+
+    #[test]
+    fn a_download_that_goes_silent_fails_after_the_stall_window() {
+        // Ten bytes of two hundred, then silence: the read waits one window and fails.
+        let mut first = HEAD.as_bytes().to_vec();
+        first.extend_from_slice(&[7; 10]);
+        let url = trickle_server(vec![(Duration::ZERO, first)]);
+        let directory = tempfile::tempdir().expect("directory");
+        let started = Instant::now();
+        let result = download(
+            &agent(Duration::from_millis(200)),
+            "pdf-goat-test",
+            &url,
+            &directory.path().join("model.part"),
+            200,
+        );
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_download_that_keeps_moving_runs_past_the_stall_window() {
+        // Ten bytes every 100 ms for two seconds, four times the 500 ms window: a download
+        // that keeps receiving bytes is never cut short.
+        let mut chunks = vec![(Duration::ZERO, HEAD.as_bytes().to_vec())];
+        chunks.extend((0..20).map(|_| (Duration::from_millis(100), vec![7; 10])));
+        let url = trickle_server(chunks);
+        let directory = tempfile::tempdir().expect("directory");
+        let (_, size) = download(
+            &agent(Duration::from_millis(500)),
+            "pdf-goat-test",
+            &url,
+            &directory.path().join("model.part"),
+            200,
+        )
+        .expect("downloads");
+        assert_eq!(size, 200);
     }
 }

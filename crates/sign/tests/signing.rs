@@ -1856,3 +1856,179 @@ fn a_certification_comes_first_and_level_one_takes_no_later_signature() {
         GoatError::message("Author signature forbids all changes")
     );
 }
+
+#[test]
+fn a_key_ten_safe_contents_bags_deep_signs() {
+    // The key bag sits ten SafeContents bags down: past the 8 levels a PKCS#12 file was read.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = plain_pdf(dir.path());
+    let ca = Ca::new("CN=Goat Test Root");
+    let key = Key::p256();
+    let cert = ca.issue(SIGNER, &key, |_| {});
+    let p12 = dir.path().join("nested.p12");
+    fs::write(
+        &p12,
+        pki::p12_nested(&key, &cert, &[&ca.cert], &password(), Sealing::Modern, 10),
+    )
+    .expect("p12");
+    let signed = sign(dir.path(), &src, &p12.to_string_lossy(), &[]);
+    assert_eq!(only_signature(dir.path(), &output(&signed))["intact"], true);
+}
+
+#[test]
+fn a_signature_field_forty_parents_deep_verifies() {
+    // The signed form's text field sits under forty parent fields: past the 32 levels a form
+    // tree was read to before verification failed with "Form tree too deep".
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut builder = PdfBuilder::new();
+    builder
+        .page(612.0, 792.0)
+        .text_field("leaf", [72.0, 600.0, 272.0, 620.0], "value");
+    let mut doc = builder.build();
+    let catalog_id = doc.catalog_ref().expect("catalog");
+    let mut catalog = doc.catalog().expect("catalog");
+    let form = doc
+        .resolve_dict(catalog.get(b"AcroForm").expect("form"))
+        .expect("form")
+        .expect("form dictionary");
+    let mut top = doc
+        .resolve_array(form.get(b"Fields").expect("fields"))
+        .expect("fields")
+        .expect("field list")[0]
+        .as_reference()
+        .expect("indirect field");
+    for level in 0..40 {
+        let parent = doc.add(Object::Dict(
+            [
+                ("T".into(), Object::text(&format!("p{level}"))),
+                ("Kids".into(), Object::Array(vec![Object::Reference(top)])),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        let mut field = doc
+            .get(top)
+            .expect("field")
+            .as_dict()
+            .expect("dict")
+            .clone();
+        field.insert("Parent", Object::Reference(parent));
+        doc.set(top, field);
+        top = parent;
+    }
+    let mut form = form.clone();
+    form.insert("Fields", Object::Array(vec![Object::Reference(top)]));
+    catalog.insert("AcroForm", form);
+    doc.set(catalog_id, catalog);
+    let src = dir.path().join("deep-form.pdf");
+    fs::write(
+        &src,
+        doc.save_to_bytes(&SaveOptions::default()).expect("save"),
+    )
+    .expect("write");
+    let ca = Ca::new("CN=Goat Test Root");
+    let (p12, _) = identity(dir.path(), &ca, &Key::p256(), Sealing::Modern);
+    let signed = sign(dir.path(), &src.to_string_lossy(), &p12, &[]);
+    let signature = only_signature(dir.path(), &output(&signed));
+    assert_eq!(signature["intact"], true);
+    assert_eq!(signature["modified"], "NONE");
+}
+
+#[test]
+fn a_changed_page_behind_a_quarter_million_values_is_caught() {
+    // The update puts a quarter of a million numbers in the catalog's /DSS, which the walk
+    // reaches before the pages, and rewrites the page's contents. Past the 200,000 steps the
+    // walk took, the rewritten contents counted as an unreachable leftover and the change
+    // passed as an LTA update.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = plain_pdf(dir.path());
+    let ca = Ca::new("CN=Goat Test Root");
+    let (p12, _) = identity(dir.path(), &ca, &Key::p256(), Sealing::Modern);
+    let signed = output(&sign(dir.path(), &src, &p12, &[]));
+    let base = fs::read(&signed).expect("signed file");
+    let updated = incremental_update(&base, |doc| {
+        let page = doc.page(0).expect("page");
+        let contents = page.content_refs()[0];
+        doc.set(
+            contents,
+            pdf_core::Stream::new(
+                Dict::new(),
+                b"BT /F1 12 Tf 72 700 Td (Swapped) Tj ET".to_vec(),
+            ),
+        );
+        let catalog_id = doc.catalog_ref().expect("catalog");
+        let mut catalog = doc.catalog().expect("catalog");
+        let mut dss = Dict::new();
+        dss.insert(
+            "Certs",
+            Object::Array((0..250_000).map(Object::Integer).collect()),
+        );
+        catalog.insert("DSS", dss);
+        doc.set(catalog_id, catalog);
+    });
+    fs::write(&signed, updated).expect("rewrite");
+    let signature = only_signature(dir.path(), &signed);
+    assert_eq!(signature["intact"], true);
+    assert_eq!(signature["modified"], "OTHER");
+}
+
+#[test]
+fn verify_trusts_a_chain_of_twelve_intermediates() {
+    // Signer, twelve intermediates and the root: fourteen certificates, past the 10 a chain
+    // was followed before it counted as incomplete.
+    let root = Ca::new("CN=Goat Test Root");
+    let mut authorities = vec![root.clone()];
+    for level in 0..12 {
+        let next =
+            authorities[level].intermediate(&format!("CN=Goat Intermediate {level}"), |_| {});
+        authorities.push(next);
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = plain_pdf(dir.path());
+    let key = Key::p256();
+    let issuer = authorities.last().expect("an intermediate");
+    let cert = issuer.issue(SIGNER, &key, |_| {});
+    let others: Vec<&Certificate> = authorities.iter().map(|ca| &ca.cert).collect();
+    let p12 = path_in(dir.path(), "long-chain.p12");
+    fs::write(
+        &p12,
+        pki::p12(&key, &cert, &others, &password(), Sealing::Modern),
+    )
+    .expect("p12");
+    let out = output(&sign(dir.path(), &src, &p12, &[]));
+    let signature = verified_trusting(dir.path(), &root, &out);
+    assert_eq!(signature["chain_trusted"], true, "{signature}");
+}
+
+#[test]
+fn verify_names_a_chain_that_loops_back_on_itself() {
+    // Two authorities that certify each other: the chain from the signer goes A, B, A.
+    let a = Ca::new("CN=Loop A");
+    let b = Ca::new("CN=Loop B");
+    let a_by_b = b.certify(&a);
+    let b_by_a = a.certify(&b);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = plain_pdf(dir.path());
+    let key = Key::p256();
+    let cert = a.issue(SIGNER, &key, |_| {});
+    let p12 = path_in(dir.path(), "loop.p12");
+    fs::write(
+        &p12,
+        pki::p12(
+            &key,
+            &cert,
+            &[&a_by_b, &b_by_a],
+            &password(),
+            Sealing::Modern,
+        ),
+    )
+    .expect("p12");
+    let out = output(&sign(dir.path(), &src, &p12, &[]));
+    let signature = only_signature(dir.path(), &out);
+    assert_eq!(signature["chain_trusted"], false, "{signature}");
+    assert_eq!(
+        signature["trust_error"],
+        "the chain of Common Name: Goat Signer, Organization: Goat Test loops back to Common Name: Loop A",
+        "{signature}"
+    );
+}

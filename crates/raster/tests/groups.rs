@@ -365,6 +365,17 @@ fn a_buffer_wider_than_65536_pixels_is_drawn_on() {
 }
 
 #[test]
+fn open_groups_holding_more_than_a_gibibyte_are_allowed_while_memory_holds_them() {
+    // Five isolated groups over an 8192 x 8192 canvas hold 1.25 GiB of pixels: past the
+    // 1 GiB open groups were cut at. The buffers stay untouched, so the pages stay unbacked.
+    let mut canvas = Canvas::new(8192, 8192).unwrap();
+    for _ in 0..5 {
+        canvas.begin_group(true, false).unwrap();
+    }
+    assert_eq!(canvas.group_depth(), 5);
+}
+
+#[test]
 fn a_buffer_bigger_than_the_memory_available_fails_saying_how_much_it_needs() {
     // 4 TiB of pixels: no machine this runs on has them.
     let error = Pixmap::new(1 << 20, 1 << 20).expect_err("a bomb");

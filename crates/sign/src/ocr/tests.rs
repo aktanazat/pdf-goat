@@ -134,3 +134,65 @@ fn unicode_ocr_stays_over_rotated_cropped_userunit_pages() {
         }
     }
 }
+
+#[test]
+fn text_shown_ten_forms_deep_counts_as_text() {
+    // The page's only text is in a form nested ten forms deep: past the 8 levels read, after
+    // which the page counted as a scan and was read again by OCR.
+    let form_dict = || {
+        let mut dict = Dict::new();
+        dict.insert("Subtype", Object::name("Form"));
+        dict.insert("BBox", Rect::new(0.0, 0.0, 100.0, 100.0).to_object());
+        dict
+    };
+    let mut form = Stream::new(form_dict(), b"BT /F 12 Tf 10 10 Td (deep) Tj ET".to_vec());
+    for _ in 0..10 {
+        let mut xobjects = Dict::new();
+        xobjects.insert("Fm", Object::Stream(form));
+        let mut resources = Dict::new();
+        resources.insert("XObject", Object::Dict(xobjects));
+        let mut dict = form_dict();
+        dict.insert("Resources", Object::Dict(resources));
+        form = Stream::new(dict, b"/Fm Do".to_vec());
+    }
+    let mut fixture = PdfBuilder::new();
+    fixture
+        .page(100.0, 100.0)
+        .resource("XObject", "Fm", Object::Stream(form))
+        .raw_content(b"/Fm Do");
+    let doc = fixture.build();
+    assert!(page_has_text(&doc, &doc.page(0).expect("page")));
+}
+
+#[test]
+fn objects_nested_forty_deep_without_fonts_keep_unicode_level() {
+    // An array nested forty levels deep in the catalog: past the 32 levels after which an
+    // object counted as a font without a Unicode map, which kept the file at PDF/A-2b.
+    let mut nested = Object::Array(Vec::new());
+    for _ in 0..40 {
+        nested = Object::Array(vec![nested]);
+    }
+    let mut fixture = PdfBuilder::new();
+    fixture.page(100.0, 100.0);
+    fixture.catalog_entry("Deep", nested);
+    assert!(fonts_map_to_unicode(&fixture.build()));
+}
+
+#[test]
+fn a_scan_is_read_at_its_own_resolution_while_memory_holds_it() {
+    // A 600 dpi scan covering a 1000-point page holds 69 million pixels: past the 67,108,864
+    // a page was read at, which held it to about 590 dpi.
+    let mut image = Dict::new();
+    image.insert("Type", Object::name("XObject"));
+    image.insert("Subtype", Object::name("Image"));
+    image.insert("Width", 8334);
+    image.insert("Height", 8334);
+    image.insert("ImageMask", true);
+    let rows = vec![0; 8334_usize.div_ceil(8) * 8334];
+    let mut fixture = PdfBuilder::new();
+    fixture
+        .page(1000.0, 1000.0)
+        .image_xobject([0.0, 0.0, 1000.0, 1000.0], Stream::new(image, rows));
+    let doc = fixture.build();
+    assert_eq!(page_dpi(&doc, &doc.page(0).expect("page")), MAX_DPI);
+}

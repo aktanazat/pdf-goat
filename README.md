@@ -90,6 +90,14 @@ at the CPU count. Each worker opens its own document handle.
 command starts at about 11 bytes per output pixel, so pages at high `--dpi`
 wait for one another instead of each worker holding a full page; a page larger
 than the budget renders alone. The files are the same as a sequential run's.
+A run that takes longer than two seconds reports pages done on stderr every five
+seconds.
+
+Nothing an input decides (nesting, mesh sizes, table columns, buffer sizes) is
+capped by a fixed number. What needs memory checks the memory the machine has
+available first and fails saying both, as in `a shading's mesh needs 1.2 GiB of
+memory and 800.0 MiB is available`; nesting goes as deep as the thread's stack
+holds, and a structure that refers back to itself is caught as a loop.
 
 The CLI stores a derived text cache at `PDF_GOAT_HOME/cache.sqlite`. The
 `PDF_GOAT_CACHE_MB` setting limits cached row payloads to 256 MiB by default.

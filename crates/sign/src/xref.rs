@@ -350,3 +350,70 @@ pub fn rfind(haystack: &[u8], needle: &[u8], before: usize) -> Option<usize> {
         .windows(needle.len())
         .rposition(|window| window == needle)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Chain;
+
+    /// A file whose only section is the cross-reference stream object 1, with `dict` entries
+    /// and `data`.
+    fn stream_file(dict: &str, data: &[u8]) -> Vec<u8> {
+        let mut file = b"%PDF-1.7\n".to_vec();
+        let at = file.len();
+        file.extend_from_slice(
+            format!(
+                "1 0 obj\n<< /Type /XRef /Size 2 /Root 1 0 R {dict} /Length {} >>\nstream\n",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        file.extend_from_slice(data);
+        file.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{at}\n%%EOF\n").as_bytes());
+        file
+    }
+
+    #[test]
+    fn a_file_of_six_hundred_updates_reads_every_section() {
+        // Six hundred updates after the original: past the 512 sections a chain was read to.
+        let mut file = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n".to_vec();
+        let mut previous = None;
+        for update in 0..=600 {
+            let object = file.len();
+            file.extend_from_slice(format!("2 0 obj\n({update})\nendobj\n").as_bytes());
+            let xref = file.len();
+            let prev = previous.map_or(String::new(), |at| format!(" /Prev {at}"));
+            file.extend_from_slice(
+                format!(
+                    "xref\n2 1\n{object:010} 00000 n \ntrailer\n<< /Size 3 /Root 1 0 R{prev} >>\nstartxref\n{xref}\n%%EOF\n"
+                )
+                .as_bytes(),
+            );
+            previous = Some(xref);
+        }
+        assert_eq!(Chain::read(&file).expect("chain").sections.len(), 601);
+    }
+
+    #[test]
+    fn a_stream_declaring_sixty_million_entries_reads_the_ones_it_holds() {
+        // The section claims sixty million entries and holds two: past the 50,000,000 a
+        // section could declare before the file was refused.
+        let file = stream_file("/W [1 2 0] /Index [0 60000000]", &[0, 0, 0, 1, 0, 9]);
+        let chain = Chain::read(&file).expect("chain");
+        assert_eq!(chain.sections[0].defined, [pdf_core::ObjRef::new(1, 0)]);
+    }
+
+    #[test]
+    fn a_stream_decoding_past_a_quarter_gibibyte_reads() {
+        // 270,000,000 bytes of run-length zeros after the one entry: past the 256 MiB a
+        // cross-reference stream was decoded to.
+        // A literal run of the entry's three bytes, then runs of 128 zeros.
+        let mut encoded = vec![2, 1, 0, 9];
+        for _ in 0..270_000_000 / 128 {
+            encoded.extend_from_slice(&[129, 0]);
+        }
+        encoded.push(128);
+        let file = stream_file("/W [1 2 0] /Index [1 1] /Filter /RunLengthDecode", &encoded);
+        let chain = Chain::read(&file).expect("chain");
+        assert_eq!(chain.sections[0].defined, [pdf_core::ObjRef::new(1, 0)]);
+    }
+}

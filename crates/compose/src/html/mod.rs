@@ -36,7 +36,7 @@ pub fn render(html: &str, base: &Path) -> Result<Vec<u8>, GoatError> {
     let mut stylist = style::Stylist::new(&dom, &assets, &base);
     let page = stylist.page();
     let (block, background) =
-        boxes::build(&dom, &mut stylist, &mut fonts, &mut images, &assets, &base);
+        boxes::build(&dom, &mut stylist, &mut fonts, &mut images, &assets, &base)?;
     let canvas = layout::layout(&block, &mut fonts, &images, page, background)?;
     let title = dom
         .root_element()

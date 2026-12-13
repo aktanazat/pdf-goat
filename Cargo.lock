@@ -1663,6 +1663,7 @@ dependencies = [
  "clap",
  "fontdb",
  "goat-common",
+ "goat-fixtures",
  "html5ever",
  "pdf-codec",
  "pdf-core",
@@ -1738,6 +1739,7 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "pdf-core",
  "pdf-host",
+ "tempfile",
 ]
 
 [[package]]
@@ -1827,9 +1829,11 @@ dependencies = [
 name = "pdf-meaning"
 version = "0.1.0"
 dependencies = [
+ "goat-fixtures",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "unicode-normalization-alignments",
  "unicode_categories",
  "ureq",

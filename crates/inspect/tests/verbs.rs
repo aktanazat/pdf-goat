@@ -812,3 +812,21 @@ fn sanitize_blanks_javascript_and_metadata() {
         "the Info dictionary survives a scrub"
     );
 }
+
+#[test]
+fn pdfa_conversion_walks_an_outline_of_a_hundred_items() {
+    // Each outline item reaches the next through /Next: a chain longer than the 64 levels the
+    // font walk followed before it failed with "font resource graph is too deep".
+    let mut builder = PdfBuilder::new();
+    builder.page(200.0, 200.0);
+    for item in 0..100 {
+        builder.outline(1, &format!("item {item}"), 1);
+    }
+    let mut doc = builder.build();
+    pdf_inspect::make_pdfa(&mut doc, pdf_inspect::PdfaLevel::B).expect("PDF/A conversion");
+    assert!(
+        doc.catalog()
+            .expect("catalog")
+            .contains_key(b"OutputIntents")
+    );
+}

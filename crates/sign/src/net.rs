@@ -1,6 +1,7 @@
 //! The network boundary of `security sign --tsa`/`--ltv` and `security verify --online`:
-//! one HTTP(S) agent whose timeout bounds every request. An answer is streamed to a
-//! temporary file, so only the disk bounds it, and read into memory when the memory
+//! one HTTP(S) agent whose timeout bounds every request. Each request is announced on stderr
+//! as it starts, so a chain that keeps fetching shows its progress. An answer is streamed to
+//! a temporary file, so only the disk bounds it, and read into memory when the memory
 //! available holds it.
 
 use std::io::{Read, Seek};
@@ -21,6 +22,7 @@ impl Http {
 
     /// The body of the answer to `body` POSTed as `content_type`.
     pub fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+        eprintln!("pdf-goat: asking {url}");
         let mut response = self
             .agent
             .post(url)
@@ -32,6 +34,7 @@ impl Http {
 
     /// The body of the answer to a GET of `url`.
     pub fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+        eprintln!("pdf-goat: fetching {url}");
         let mut response = self
             .agent
             .get(url)

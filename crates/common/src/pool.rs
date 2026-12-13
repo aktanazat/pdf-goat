@@ -7,6 +7,7 @@
 //! first failing chunk in page order wins.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -96,6 +97,76 @@ impl<V> Store<V> for Discard {
     fn save(&self, (): &(), _indices: &[usize], _values: &[V]) {}
 }
 
+/// How long a run of pages goes before it reports how far it has come, and how often it
+/// reports after that.
+const FIRST_REPORT: Duration = Duration::from_secs(2);
+const REPORT_EVERY: Duration = Duration::from_secs(5);
+
+/// How far a run of pages has come, reported on stderr as `pdf-goat: 3 of 40 pages done
+/// after 12 s`: nothing for a run shorter than [`FIRST_REPORT`], then every [`REPORT_EVERY`]
+/// until the run ends, however long one page takes.
+pub struct Progress {
+    done: Arc<AtomicUsize>,
+    ended: Arc<(Mutex<bool>, Condvar)>,
+    reporter: Option<thread::JoinHandle<()>>,
+}
+
+impl Progress {
+    /// Starts reporting a run of `total` pages.
+    pub fn start(total: usize) -> Progress {
+        let done = Arc::new(AtomicUsize::new(0));
+        let ended = Arc::new((Mutex::new(false), Condvar::new()));
+        let started = Instant::now();
+        let reporter = {
+            let (done, ended) = (Arc::clone(&done), Arc::clone(&ended));
+            // A run whose reporter cannot start still runs; it only goes unreported.
+            thread::Builder::new()
+                .spawn(move || {
+                    let (lock, wake) = &*ended;
+                    let mut over = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut wait = FIRST_REPORT;
+                    loop {
+                        over = wake
+                            .wait_timeout_while(over, wait, |over| !*over)
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0;
+                        if *over {
+                            break;
+                        }
+                        eprintln!(
+                            "pdf-goat: {} of {total} pages done after {} s",
+                            done.load(Ordering::Relaxed),
+                            started.elapsed().as_secs()
+                        );
+                        wait = REPORT_EVERY;
+                    }
+                })
+                .ok()
+        };
+        Progress {
+            done,
+            ended,
+            reporter,
+        }
+    }
+
+    /// Counts one more page done.
+    pub fn page_done(&self) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.ended;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        wake.notify_all();
+        if let Some(reporter) = self.reporter.take() {
+            let _ = reporter.join();
+        }
+    }
+}
+
 /// `map_pages(doc, src, task, indices)`: every index's value, in the order given.
 pub fn map_pages<T: PageTask>(
     task: &T,
@@ -115,13 +186,17 @@ pub(crate) fn map_with_store<T: PageTask, S: Store<T::Value>>(
     handle: &S::Handle,
 ) -> Result<Vec<T::Value>, GoatError> {
     let started = Instant::now();
+    let progress = Progress::start(indices.len());
     let mut values = Vec::with_capacity(indices.len());
     for (position, &index) in indices.iter().enumerate() {
         values.push(task.page(doc, index)?);
+        progress.page_done();
         if tuning.switch_now(indices.len() - position - 1, started) {
             store.save(handle, &indices[..=position], &values);
             let rest = &indices[position + 1..];
-            values.extend(map_in_pool(task, doc, rest, tuning, store, handle)?);
+            values.extend(map_in_pool(
+                task, doc, rest, tuning, store, handle, &progress,
+            )?);
             return Ok(values);
         }
     }
@@ -137,6 +212,7 @@ fn map_in_pool<T: PageTask, S: Store<T::Value>>(
     tuning: &PoolTuning,
     store: &S,
     handle: &S::Handle,
+    progress: &Progress,
 ) -> Result<Vec<T::Value>, GoatError> {
     if indices.is_empty() {
         return Ok(Vec::new());
@@ -165,7 +241,7 @@ fn map_in_pool<T: PageTask, S: Store<T::Value>>(
         for _ in 0..workers {
             let spawned = thread::Builder::new()
                 .stack_size(stack)
-                .spawn_scoped(scope, || work(task, store, &chunks, &next, &stop));
+                .spawn_scoped(scope, || work(task, store, &chunks, &next, &stop, progress));
             // A thread the host cannot start leaves its chunks to the others.
             if let Ok(worker) = spawned {
                 running.push(worker);
@@ -194,7 +270,7 @@ fn map_in_pool<T: PageTask, S: Store<T::Value>>(
                     eprintln!("pdf-goat: worker pool unavailable; finishing in one process");
                     announced = true;
                 }
-                let computed = run_chunk(task, doc, chunk)?;
+                let computed = run_chunk(task, doc, chunk, progress)?;
                 store.save(handle, chunk, &computed);
                 values.extend(computed);
             }
@@ -213,6 +289,7 @@ fn work<T: PageTask, S: Store<T::Value>>(
     chunks: &[&[usize]],
     next: &AtomicUsize,
     stop: &AtomicBool,
+    progress: &Progress,
 ) -> ChunkResults<T::Value> {
     let mut done = Vec::new();
     // A worker that cannot open its own handle leaves its chunks to the others.
@@ -225,7 +302,7 @@ fn work<T: PageTask, S: Store<T::Value>>(
         let Some(chunk) = chunks.get(claimed) else {
             break;
         };
-        let result = run_chunk(task, &mut doc, chunk);
+        let result = run_chunk(task, &mut doc, chunk, progress);
         match &result {
             Ok(values) => store.save(&handle, chunk, values),
             Err(_) => stop.store(true, Ordering::Release),
@@ -239,6 +316,14 @@ fn run_chunk<T: PageTask>(
     task: &T,
     doc: &mut T::Doc,
     chunk: &[usize],
+    progress: &Progress,
 ) -> Result<Vec<T::Value>, GoatError> {
-    chunk.iter().map(|&index| task.page(doc, index)).collect()
+    chunk
+        .iter()
+        .map(|&index| {
+            let value = task.page(doc, index);
+            progress.page_done();
+            value
+        })
+        .collect()
 }

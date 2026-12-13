@@ -214,11 +214,22 @@ the result warns that a run killed outright between the two steps leaves that
 empty file. A volume that cannot rename at all takes the candidate at that name
 directly, and warns that a write cut short there would leave a partial file.
 Each write records the files it makes in a journal under the state directory
-(`writes/`, held locked while it runs). A run stopped by a hangup, interrupt,
-quit, termination, CPU-time or file-size signal removes them; a later write
-removes those a run killed outright left, if each is still the file it made (the
-same device and inode). Nothing else is ever removed: a file that only looks like
-a temporary file is the user's.
+(`writes/`, held locked while it runs). A run stopped by a hangup, interrupt
+(Ctrl-C), quit, termination, CPU-time or file-size signal removes them, for every
+write running at that moment, such as the pages `render` writes at once; a later
+write removes those a run killed outright left, if each is still the file it made
+(the same device and inode). Nothing else is ever removed: a file that only looks
+like a temporary file is the user's.
+
+A run over pages that takes longer than two seconds says how far it has come on
+stderr, `pdf-goat: 3 of 40 pages done after 12 s`, every five seconds until it ends,
+however long one page takes: `render`, text extraction and `convert ocr` among
+them. Each network request `security sign` and `security verify --online` make
+(time-stamps, certificate chains, revocation answers) is named on stderr as it
+starts, `pdf-goat: fetching URL` or `pdf-goat: asking URL`. A certificate chain
+that comes back to a certificate already on it (the same subject, issuer and key,
+whatever its serial number) stops there: verification reports `the chain of NAME
+loops back to NAME`, and `--ltv` fails saying so.
 Page deletion continues to use `delete --pages`; it removes pages from the page
 tree and garbage-collects the rewrite, and refuses removal of every page. Page
 organization is not a promise to remove all copies of sensitive data from

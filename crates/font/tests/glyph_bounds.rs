@@ -313,3 +313,142 @@ fn cff_bounds_follow_charstring_geometry() {
         }))
     );
 }
+
+/// A Type 2 charstring number.
+fn cff_number(value: i32) -> Vec<u8> {
+    match value {
+        -107..=107 => vec![(value + 139) as u8],
+        108..=1131 => vec![
+            ((value - 108) / 256 + 247) as u8,
+            ((value - 108) % 256) as u8,
+        ],
+        -1131..=-108 => vec![
+            ((-value - 108) / 256 + 251) as u8,
+            ((-value - 108) % 256) as u8,
+        ],
+        _ => {
+            let mut bytes = vec![28];
+            bytes.extend_from_slice(&i16::try_from(value).expect("16 bits").to_be_bytes());
+            bytes
+        }
+    }
+}
+
+/// A CFF INDEX with four-byte offsets.
+fn cff_index(items: &[Vec<u8>]) -> Vec<u8> {
+    if items.is_empty() {
+        return vec![0, 0];
+    }
+    let mut out = u16::try_from(items.len())
+        .expect("count")
+        .to_be_bytes()
+        .to_vec();
+    out.push(4);
+    let mut offset = 1u32;
+    out.extend_from_slice(&offset.to_be_bytes());
+    for item in items {
+        offset += u32::try_from(item.len()).expect("size");
+        out.extend_from_slice(&offset.to_be_bytes());
+    }
+    for item in items {
+        out.extend_from_slice(item);
+    }
+    out
+}
+
+/// A dictionary integer in its five-byte form, so offsets can be laid out ahead.
+fn cff_int(value: usize) -> Vec<u8> {
+    let mut bytes = vec![29];
+    bytes.extend_from_slice(&i32::try_from(value).expect("offset").to_be_bytes());
+    bytes
+}
+
+/// A bare CFF font: glyph 0 an empty `.notdef`, glyph 1 `glyph`, and `subrs` as its local
+/// subroutines.
+fn cff_with_subrs(glyph: Vec<u8>, subrs: &[Vec<u8>]) -> Font {
+    let header = [1u8, 0, 4, 4];
+    let name = cff_index(&[b"B".to_vec()]);
+    let top_size = cff_index(&[vec![0; 17]]).len();
+    let strings = cff_index(&[]);
+    let global = cff_index(&[]);
+    let charstrings = cff_index(&[vec![14], glyph]);
+    let charstrings_at = header.len() + name.len() + top_size + strings.len() + global.len();
+    let private_at = charstrings_at + charstrings.len();
+    // The private dictionary is six bytes, so the local subroutines start right after it.
+    let private = [cff_int(6), vec![19]].concat();
+    let top = [
+        cff_int(charstrings_at),
+        vec![17],
+        cff_int(private.len()),
+        cff_int(private_at),
+        vec![18],
+    ]
+    .concat();
+    let data = [
+        header.to_vec(),
+        name,
+        cff_index(&[top]),
+        strings,
+        global,
+        charstrings,
+        private,
+        cff_index(subrs),
+    ]
+    .concat();
+    Font::parse(data).expect("valid CFF fixture")
+}
+
+/// A local subroutine drawing the square from (100, 200) to (150, 300), then returning.
+fn cff_square() -> Vec<u8> {
+    [
+        cff_number(100),
+        cff_number(200),
+        vec![21],
+        cff_number(50),
+        cff_number(0),
+        vec![5],
+        cff_number(0),
+        cff_number(100),
+        vec![5, 11],
+    ]
+    .concat()
+}
+
+const SQUARE: Rect = Rect {
+    x_min: 100.0,
+    y_min: 200.0,
+    x_max: 150.0,
+    y_max: 300.0,
+};
+
+#[test]
+fn cff_subroutines_twenty_deep_draw_their_glyph() {
+    // Twenty local subroutines, each calling the next: deeper than the 16 levels a Type 2
+    // charstring ran. With fewer than 1,240 subroutines the bias is 107.
+    let subrs: Vec<Vec<u8>> = (0..20)
+        .map(|level| {
+            if level == 19 {
+                cff_square()
+            } else {
+                [cff_number(level + 1 - 107), vec![10, 11]].concat()
+            }
+        })
+        .collect();
+    let font = cff_with_subrs([cff_number(-107), vec![10, 14]].concat(), &subrs);
+    assert_eq!(font.glyph_bounds(1), Ok(Some(SQUARE)));
+}
+
+#[test]
+fn a_cff_glyph_calling_a_subroutine_four_hundred_thousand_times_draws() {
+    // 400,000 calls of a subroutine that only returns run 1.2 million charstring bytes: past
+    // the 1,000,000 a Type 2 glyph was allowed.
+    let mut glyph = Vec::new();
+    for _ in 0..400_000 {
+        glyph.extend_from_slice(&cff_number(-107));
+        glyph.push(10);
+    }
+    glyph.extend_from_slice(&cff_number(-106));
+    glyph.extend_from_slice(&[10, 14]);
+    let font = cff_with_subrs(glyph, &[vec![11], cff_square()]);
+    assert_eq!(font.glyph_bounds(1), Ok(Some(SQUARE)));
+}

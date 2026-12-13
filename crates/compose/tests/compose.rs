@@ -563,3 +563,71 @@ fn a_stylesheet_bigger_than_sixty_four_mebibytes_applies() {
         "{text}"
     );
 }
+
+#[test]
+fn a_row_of_six_thousand_columns_keeps_its_last_cell() {
+    // Six cells each spanning 1,000 columns: the sixth starts at column 5,000, past the
+    // 4,096 columns a table was cut at, which left it out with its text.
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let cells: String = (1..=6)
+        .map(|n| format!("<td colspan=\"1000\">cell{n}</td>"))
+        .collect();
+    let doc = html_document(
+        home.path(),
+        &format!("<table style=\"border-spacing:0\"><tr>{cells}</tr></table>"),
+    );
+    let text = all_text(&doc);
+    assert!(text.contains("cell6"), "{text}");
+}
+
+/// The right edge of the painting the page's content does, by `re` rectangles and by
+/// stroked `m`/`l` paths, in content space.
+fn painted_right_edges(doc: &Document) -> Vec<f64> {
+    let page = doc.page(0).unwrap_or_else(|e| panic!("{e}"));
+    let content = doc.page_content(&page).unwrap_or_else(|e| panic!("{e}"));
+    let ops = pdf_core::parse_content(&content).unwrap_or_else(|e| panic!("{e}"));
+    let number = |op: &pdf_core::Operation, index: usize| {
+        op.operands[index]
+            .as_f64()
+            .unwrap_or_else(|| panic!("number"))
+    };
+    let mut edges = Vec::new();
+    for op in &ops {
+        match op.operator.as_slice() {
+            b"re" => edges.push(number(op, 0) + number(op, 2)),
+            b"l" => edges.push(number(op, 0)),
+            _ => {}
+        }
+    }
+    edges
+}
+
+#[test]
+fn a_dotted_border_of_twelve_thousand_dots_reaches_the_end_of_its_box() {
+    // Dots 0.02 px apart along a 500 px border make 12,500 dots: past the 10,000 a border
+    // was cut at, which stopped it four fifths of the way. A solid border of the same box
+    // marks where it ends.
+    let (one, two) = (
+        tempfile::tempdir().unwrap_or_else(|e| panic!("{e}")),
+        tempfile::tempdir().unwrap_or_else(|e| panic!("{e}")),
+    );
+    let dotted = html_document(
+        one.path(),
+        "<div style=\"width:500px;height:10px;border-top:0.02px dotted black\"></div>",
+    );
+    let solid = html_document(
+        two.path(),
+        "<div style=\"width:500px;height:10px;border-top:0.02px solid black\"></div>",
+    );
+    let reach = |doc: &Document| {
+        painted_right_edges(doc)
+            .into_iter()
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    assert!(
+        (reach(&dotted) - reach(&solid)).abs() < 0.01,
+        "{} and {}",
+        reach(&dotted),
+        reach(&solid)
+    );
+}

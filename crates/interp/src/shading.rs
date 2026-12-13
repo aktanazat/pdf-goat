@@ -6,11 +6,13 @@
 //! arithmetic, so a raster that paints them the same way matches PyMuPDF.
 //! [`Shading::sample`] evaluates the shading analytically for consumers that
 //! want a colour at a point rather than a raster.
+use crate::InterpError;
 use crate::colorspace::{ColorSpace, ColorSpaceCache, MAX_COLORANTS};
 use crate::device::Rgb;
 use crate::function::Function;
 use crate::image::ColorFamily;
 use pdf_core::{Dict, Document, Matrix, Object, Point, Rect};
+use pdf_host::memory::Shortfall;
 use std::sync::Arc;
 
 /// Grid divisions of a function-based shading (MuPDF's `FUNSEGS`).
@@ -244,11 +246,30 @@ impl Shading {
         };
         color.or(self.background)
     }
+    /// The shading `object` names, `None` when it is not a valid shading, and an error when
+    /// its mesh needs more memory than is available.
     pub(crate) fn load(
         doc: &Document,
         object: &Object,
         resources: &Dict,
         cache: &ColorSpaceCache,
+    ) -> Result<Option<Shading>, InterpError> {
+        let mut shortfall = None;
+        let shading = Self::read(doc, object, resources, cache, &mut shortfall);
+        match shortfall {
+            Some(shortfall) => Err(InterpError::Limit(format!("a shading's mesh {shortfall}"))),
+            None => Ok(shading),
+        }
+    }
+
+    /// The shading `object` names; a mesh that needs more memory than is available is
+    /// read no further and leaves its shortfall in `shortfall`.
+    fn read(
+        doc: &Document,
+        object: &Object,
+        resources: &Dict,
+        cache: &ColorSpaceCache,
+        shortfall: &mut Option<Shortfall>,
     ) -> Option<Shading> {
         let object = doc.resolve(object).ok()?;
         let d = object
@@ -337,7 +358,7 @@ impl Shading {
             4..=7 => {
                 let stream = object.as_stream()?;
                 let bytes = doc.decode_stream(stream).ok()?.data;
-                let mut reader = MeshReader::new(&bytes, d, &space, &functions);
+                let mut reader = MeshReader::new(&bytes, d, &space, &functions, shortfall);
                 let mut triangles = Vec::new();
                 let mut patches = Vec::new();
                 match shading_type {
@@ -894,9 +915,17 @@ struct MeshReader<'a> {
     space: &'a ColorSpace,
     functions: &'a [Function],
     n: usize,
+    /// Where a mesh the memory available cannot hold leaves what it needed.
+    shortfall: &'a mut Option<Shortfall>,
 }
 impl<'a> MeshReader<'a> {
-    fn new(data: &'a [u8], d: &Dict, space: &'a ColorSpace, functions: &'a [Function]) -> Self {
+    fn new(
+        data: &'a [u8],
+        d: &Dict,
+        space: &'a ColorSpace,
+        functions: &'a [Function],
+        shortfall: &'a mut Option<Shortfall>,
+    ) -> Self {
         let n = if functions.is_empty() {
             space.components()
         } else {
@@ -931,6 +960,7 @@ impl<'a> MeshReader<'a> {
             space,
             functions,
             n,
+            shortfall,
         }
     }
     fn point(&mut self) -> Option<[f32; 2]> {
@@ -981,7 +1011,7 @@ impl<'a> MeshReader<'a> {
                 }
                 _ => continue,
             };
-            add_triangle(out, tri)?;
+            self.add_triangle(out, tri)?;
             prev = Some(tri);
         }
         Some(())
@@ -996,8 +1026,8 @@ impl<'a> MeshReader<'a> {
             if prev.len() == count {
                 for i in 0..count - 1 {
                     // MuPDF's quad split of (prev[i], prev[i+1], row[i+1], row[i]).
-                    add_triangle(out, [prev[i], prev[i + 1], row[i]])?;
-                    add_triangle(out, [row[i], row[i + 1], prev[i + 1]])?;
+                    self.add_triangle(out, [prev[i], prev[i + 1], row[i]])?;
+                    self.add_triangle(out, [row[i], row[i + 1], prev[i + 1]])?;
                 }
             }
             prev = row;
@@ -1038,27 +1068,32 @@ impl<'a> MeshReader<'a> {
                 colors[0] = p.colors[flag as usize];
                 colors[1] = p.colors[(flag as usize + 1) % 4];
             }
-            grow(out)?;
+            self.grow(out)?;
             let patch = Patch { points, colors };
             out.push(patch.clone());
             previous = Some(patch);
         }
         Some(())
     }
-}
-fn add_triangle(out: &mut Vec<[MeshVertex; 3]>, tri: [MeshVertex; 3]) -> Option<()> {
-    grow(out)?;
-    out.push(tri);
-    Some(())
-}
 
-/// Room for one more item: a mesh holds as many triangles or patches as its data gives,
-/// doubling while the memory available holds them. One it cannot hold is not drawn.
-fn grow<T>(out: &mut Vec<T>) -> Option<()> {
-    if out.len() == out.capacity() {
-        let more = out.capacity().max(16) * size_of::<T>();
-        pdf_host::memory::check(more as u64).ok()?;
-        out.reserve(out.capacity().max(16));
+    fn add_triangle(&mut self, out: &mut Vec<[MeshVertex; 3]>, tri: [MeshVertex; 3]) -> Option<()> {
+        self.grow(out)?;
+        out.push(tri);
+        Some(())
     }
-    Some(())
+
+    /// Room for one more item: a mesh holds as many triangles or patches as its data
+    /// gives, doubling while the memory available holds them. When it cannot, the shortfall
+    /// is kept and reading stops.
+    fn grow<T>(&mut self, out: &mut Vec<T>) -> Option<()> {
+        if out.len() == out.capacity() {
+            let more = out.capacity().max(16) * size_of::<T>();
+            if let Err(shortfall) = pdf_host::memory::check(more as u64) {
+                *self.shortfall = Some(shortfall);
+                return None;
+            }
+            out.reserve(out.capacity().max(16));
+        }
+        Some(())
+    }
 }

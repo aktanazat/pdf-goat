@@ -27,11 +27,16 @@ pub struct Assets {
 
 impl Assets {
     pub fn new() -> Self {
+        Self::with_stall(STALL)
+    }
+
+    /// Assets fetched with `stall` as the window a fetch may go without progress.
+    fn with_stall(stall: Duration) -> Self {
         let config = ureq::Agent::config_builder()
-            .timeout_resolve(Some(STALL))
-            .timeout_connect(Some(STALL))
-            .timeout_per_read(Some(STALL))
-            .timeout_per_write(Some(STALL))
+            .timeout_resolve(Some(stall))
+            .timeout_connect(Some(stall))
+            .timeout_per_read(Some(stall))
+            .timeout_per_write(Some(stall))
             .build();
         Self {
             agent: config.into(),
@@ -83,4 +88,51 @@ fn read_whole(mut file: std::fs::File) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(usize::try_from(size).ok()?);
     file.read_to_end(&mut bytes).ok()?;
     Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use goat_fixtures::trickle_server;
+    use url::Url;
+
+    use super::Assets;
+
+    const HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n";
+
+    fn fetch(assets: &Assets, url: &str) -> Option<usize> {
+        let base = Url::parse(url).expect("server URL");
+        assets.fetch(&base, url).map(|asset| asset.bytes.len())
+    }
+
+    #[test]
+    fn an_asset_that_goes_silent_is_left_out_after_the_stall_window() {
+        // Ten bytes of two hundred, then silence: the read waits one window and gives up.
+        let mut first = HEAD.as_bytes().to_vec();
+        first.extend_from_slice(&[7; 10]);
+        let url = trickle_server(vec![(Duration::ZERO, first)]);
+        let started = Instant::now();
+        assert_eq!(
+            fetch(&Assets::with_stall(Duration::from_millis(200)), &url),
+            None
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn an_asset_that_keeps_arriving_is_fetched_past_the_stall_window() {
+        // Ten bytes every 100 ms for two seconds, four times the 500 ms window.
+        let mut chunks = vec![(Duration::ZERO, HEAD.as_bytes().to_vec())];
+        chunks.extend((0..20).map(|_| (Duration::from_millis(100), vec![7; 10])));
+        let url = trickle_server(chunks);
+        assert_eq!(
+            fetch(&Assets::with_stall(Duration::from_millis(500)), &url),
+            Some(200)
+        );
+    }
 }

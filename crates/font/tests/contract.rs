@@ -688,3 +688,213 @@ fn system_locator_covers_japanese_requests_with_kana() {
         found.path.display()
     );
 }
+
+// ---- Type 1 subroutines ------------------------------------------------------------------------
+
+/// A Type 1 program whose `A` runs `glyph` and whose Subrs array of `count` entries holds
+/// `subrs` (number, encrypted charstring).
+fn type1_with_subrs(count: usize, subrs: &[(usize, Vec<u8>)], glyph: &[u8]) -> Font {
+    use Cs::{N, Op};
+    let mut private = vec![0u8; 4];
+    private.extend_from_slice(
+        b"dup /Private 8 dict dup begin\n/RD {string currentfile exch readstring pop} executeonly def\n\
+/ND {noaccess def} executeonly def\n/NP {noaccess put} executeonly def\n/lenIV 4 def\n",
+    );
+    private.extend_from_slice(format!("/Subrs {count} array\n").as_bytes());
+    for (number, cs) in subrs {
+        private.extend_from_slice(format!("dup {number} {} RD ", cs.len()).as_bytes());
+        private.extend_from_slice(cs);
+        private.extend_from_slice(b" NP\n");
+    }
+    private.extend_from_slice(b"ND\n2 index /CharStrings 2 dict dup begin\n");
+    let notdef = charstring(&[N(0), N(250), Op(13), Op(14)]);
+    for (name, cs) in [(".notdef", notdef.as_slice()), ("A", glyph)] {
+        private.extend_from_slice(format!("/{name} {} RD ", cs.len()).as_bytes());
+        private.extend_from_slice(cs);
+        private.extend_from_slice(b" ND\n");
+    }
+    private.extend_from_slice(b"end\nend\nreadonly put\nnoaccess put\ndup /FontName get exch definefont pop\nmark currentfile closefile\n");
+    let program = [
+        T1_CLEAR.as_bytes().to_vec(),
+        encrypt(&private, 55665),
+        t1_trailer(),
+    ]
+    .concat();
+    Font::parse(program).expect("Type 1")
+}
+
+/// A subroutine drawing the square from (100, 200) to (150, 300), then returning.
+fn type1_square() -> Vec<u8> {
+    use Cs::{N, Op};
+    charstring(&[
+        N(100),
+        N(200),
+        Op(21),
+        N(50),
+        N(0),
+        Op(5),
+        N(0),
+        N(100),
+        Op(5),
+        Op(9),
+        Op(11),
+    ])
+}
+
+/// Subroutines 0 to 3, which flex and hint replacement reserve, as plain returns.
+fn reserved_subrs() -> Vec<(usize, Vec<u8>)> {
+    (0..4)
+        .map(|number| (number, charstring(&[Cs::Op(11)])))
+        .collect()
+}
+
+fn bounds_of_a(font: &Font) -> Option<Rect> {
+    font.glyph_bounds(font.glyph_by_name("A").expect("A"))
+        .expect("A draws")
+}
+
+#[test]
+fn type1_subroutines_twenty_deep_draw_their_glyph() {
+    // Twenty subroutines, each calling the next: deeper than the 16 levels a Type 1
+    // charstring ran.
+    use Cs::{N, Op};
+    let mut subrs = reserved_subrs();
+    for level in 0..20 {
+        let number = 4 + level;
+        let body = if level == 19 {
+            type1_square()
+        } else {
+            charstring(&[N(i32::try_from(number + 1).expect("small")), Op(10), Op(11)])
+        };
+        subrs.push((number, body));
+    }
+    let glyph = charstring(&[N(0), N(500), Op(13), N(4), Op(10), Op(14)]);
+    let font = type1_with_subrs(24, &subrs, &glyph);
+    assert_eq!(bounds_of_a(&font), Some(rect(100.0, 200.0, 150.0, 300.0)));
+}
+
+#[test]
+fn a_type1_subroutine_numbered_seventy_thousand_draws_its_glyph() {
+    // A Subrs array of 70,001 entries whose last draws the glyph: past the 65,536
+    // subroutines a program kept.
+    use Cs::{N, Op};
+    let mut subrs = reserved_subrs();
+    subrs.push((70_000, type1_square()));
+    let glyph = charstring(&[N(0), N(500), Op(13), N(70_000), Op(10), Op(14)]);
+    let font = type1_with_subrs(70_001, &subrs, &glyph);
+    assert_eq!(bounds_of_a(&font), Some(rect(100.0, 200.0, 150.0, 300.0)));
+}
+
+#[test]
+fn a_type1_glyph_calling_a_subroutine_four_hundred_thousand_times_draws() {
+    // 400,000 calls of a subroutine that only returns run 1.2 million charstring bytes: past
+    // the 1,000,000 a Type 1 glyph was allowed.
+    use Cs::{N, Op};
+    let mut subrs = reserved_subrs();
+    subrs.push((4, charstring(&[Op(11)])));
+    subrs.push((5, type1_square()));
+    let mut items = vec![N(0), N(500), Op(13)];
+    for _ in 0..400_000 {
+        items.push(N(4));
+        items.push(Op(10));
+    }
+    items.extend([N(5), Op(10), Op(14)]);
+    let font = type1_with_subrs(6, &subrs, &charstring(&items));
+    assert_eq!(bounds_of_a(&font), Some(rect(100.0, 200.0, 150.0, 300.0)));
+}
+
+// ---- Font directories --------------------------------------------------------------------------
+
+/// A font file, placed `at` bytes into its file, holding only a `name` table that gives
+/// `postscript` as both family and PostScript name.
+fn named_sfnt(postscript: &str, at: u32) -> Vec<u8> {
+    let text: Vec<u8> = postscript
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    let length = u16::try_from(text.len()).expect("short name");
+    let mut name = vec![0, 0, 0, 2, 0, 30];
+    for id in [1u16, 6] {
+        name.extend_from_slice(&[0, 3, 0, 1, 0x04, 0x09]);
+        name.extend_from_slice(&id.to_be_bytes());
+        name.extend_from_slice(&length.to_be_bytes());
+        name.extend_from_slice(&[0, 0]);
+    }
+    name.extend_from_slice(&text);
+    let mut font = vec![0, 1, 0, 0, 0, 1, 0, 16, 0, 0, 0, 0];
+    font.extend_from_slice(b"name");
+    font.extend_from_slice(&[0; 4]);
+    font.extend_from_slice(&(at + 28).to_be_bytes());
+    font.extend_from_slice(&u32::try_from(name.len()).expect("size").to_be_bytes());
+    font.extend_from_slice(&name);
+    font
+}
+
+fn finds(locator: &FontLocator, postscript: &str) -> bool {
+    locator
+        .find(&FontRequest {
+            base_font: postscript,
+            flags: 0,
+            weight: None,
+            script: Script::Latin,
+        })
+        .is_some_and(|found| found.quality == MatchQuality::Exact)
+}
+
+#[test]
+fn a_font_ten_directories_down_is_indexed() {
+    // Ten nested directories: past the 8 levels the font directories were read to.
+    let root = tempfile::tempdir().expect("directory");
+    let mut directory = root.path().to_path_buf();
+    for level in 0..10 {
+        directory.push(format!("d{level}"));
+    }
+    std::fs::create_dir_all(&directory).expect("directories");
+    std::fs::write(
+        directory.join("deep.ttf"),
+        named_sfnt("DeepFace-Regular", 0),
+    )
+    .expect("font");
+    assert!(finds(
+        &FontLocator::scan(&[root.path()]),
+        "DeepFace-Regular"
+    ));
+}
+
+#[test]
+fn a_font_under_a_directory_of_a_hundred_thousand_files_is_indexed() {
+    // 100,001 other files beside its directory: past the 100,000 entries the font
+    // directories were read to.
+    let root = tempfile::tempdir().expect("directory");
+    for file in 0..100_001 {
+        std::fs::File::create(root.path().join(format!("f{file}"))).expect("file");
+    }
+    let fonts = root.path().join("fonts");
+    std::fs::create_dir(&fonts).expect("directory");
+    std::fs::write(
+        fonts.join("beside.ttf"),
+        named_sfnt("BesideFace-Regular", 0),
+    )
+    .expect("font");
+    assert!(finds(
+        &FontLocator::scan(&[root.path()]),
+        "BesideFace-Regular"
+    ));
+}
+
+#[test]
+fn a_collection_of_three_hundred_faces_is_indexed_whole() {
+    // A collection of 300 faces: past the 256 read from one file.
+    let faces = 300u32;
+    let at = 12 + 4 * faces;
+    let mut collection = b"ttcf".to_vec();
+    collection.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    collection.extend_from_slice(&faces.to_be_bytes());
+    for _ in 0..faces {
+        collection.extend_from_slice(&at.to_be_bytes());
+    }
+    collection.extend_from_slice(&named_sfnt("ManyFaces-Regular", at));
+    let root = tempfile::tempdir().expect("directory");
+    std::fs::write(root.path().join("many.ttc"), collection).expect("collection");
+    assert_eq!(FontLocator::scan(&[root.path()]).face_count(), 300);
+}

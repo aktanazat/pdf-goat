@@ -47,6 +47,18 @@ pub enum Item {
         h: f32,
         id: ImageId,
     },
+    /// A border band `w` by `h` painted in dashes `dash` long with gaps as long, along its
+    /// length: across when `horizontal`, else down. The first dash starts at the band's
+    /// start and the last one ends at its end.
+    Dashes {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        dash: f32,
+        horizontal: bool,
+        color: Color,
+    },
     Link {
         x: f32,
         y: f32,
@@ -71,6 +83,7 @@ impl Item {
     pub fn translate(&mut self, dx: f32, dy: f32) {
         let (x, y) = match self {
             Item::Rect { x, y, .. }
+            | Item::Dashes { x, y, .. }
             | Item::Text { x, y, .. }
             | Item::Image { x, y, .. }
             | Item::Link { x, y, .. }
@@ -1804,17 +1817,15 @@ pub(super) fn borders(
                 } else {
                     size
                 };
-                let count = ((length / (dash * 2.0)).ceil() as usize).min(10000);
-                for index in 0..count {
-                    let offset = index as f32 * dash * 2.0;
-                    let segment = dash.min(length - offset).max(0.0);
-                    items.push(Item::Rect {
-                        x: bx + if horizontal { offset } else { 0.0 },
-                        y: by + if horizontal { 0.0 } else { offset },
-                        w: if horizontal { segment } else { size },
-                        h: if horizontal { size } else { segment },
+                if length > 0.0 {
+                    items.push(Item::Dashes {
+                        x: bx,
+                        y: by,
+                        w: bw,
+                        h: bh,
+                        dash,
+                        horizontal,
                         color: colors[side],
-                        radius: 0.0,
                     });
                 }
             }
