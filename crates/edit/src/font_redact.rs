@@ -895,7 +895,7 @@ pub(crate) fn forget(
             }
             (Table::Metrics, _) => forget_metrics(doc, place, subset, &before, &unused)?,
             (Table::Widths, _) => {
-                forget_widths(doc, place, &remaining, &parts, &before, &unused)?;
+                forget_widths(doc, place, &remaining, &parts, subset, &before, &unused)?;
             }
             (Table::CharProcs, _) => {
                 forget_char_procs(doc, place, &remaining, &parts, &before, &unused)?;
@@ -1904,6 +1904,7 @@ fn forget_widths(
     place: Place,
     fonts: &[ObjRef],
     parts: &HashMap<ObjRef, Parts>,
+    subset: bool,
     before: &Glyphs,
     unused: &Glyphs,
 ) -> Result<(), EditError> {
@@ -1931,7 +1932,8 @@ fn forget_widths(
             width.as_f64().is_none_or(|width| width == 0.0)
                 || code_at(index).is_some_and(|code| before.codes.contains(&code))
         });
-        if !pure {
+        // A subset's widths are a record of the glyphs it was cut for, shown or not here.
+        if !pure && !subset {
             return Ok(None);
         }
         let shown = |index: usize| code_at(index).is_some_and(|code| still.contains(&code));

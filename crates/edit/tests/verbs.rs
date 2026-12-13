@@ -3397,11 +3397,19 @@ fn a_font_sharing_a_pruned_program_loses_the_records_of_the_glyphs_it_lost() {
     const KEPT: &str = "Patient name";
     const GONE: &str = "XQZvw";
     const OTHER: &str = "Monday";
+    // A letter the subset holds and nothing shows, so neither font's widths are a record of
+    // shown glyphs alone.
+    const NEVER: &str = "F";
     let source =
         pdf_font::Font::parse(fs::read("/System/Library/Fonts/Helvetica.ttc").expect("font"))
             .expect("parse");
     let mut letters: Vec<char> = Vec::new();
-    for letter in KEPT.chars().chain(GONE.chars()).chain(OTHER.chars()) {
+    for letter in KEPT
+        .chars()
+        .chain(GONE.chars())
+        .chain(OTHER.chars())
+        .chain(NEVER.chars())
+    {
         if !letters.contains(&letter) {
             letters.push(letter);
         }

@@ -170,8 +170,10 @@ them still shows. Fonts that share an embedded program and read codes the same w
 (the copies of one font dictionary a producer writes per page) lose from each of
 their records what the program lost, though only one of them showed the removed
 text. A table that also covers glyphs the document never showed, such
-as a full font program or a `/Widths` array filled for every code, is left whole,
-so the removed glyphs leave no gap to read in it; so are the fonts of an
+as a full font program or the `/Widths` array of a font that is not a subset,
+filled for every code, is left whole, so the removed glyphs leave no gap to read
+in it (a subset's tables record the glyphs it was cut for, and lose the removed
+ones); so are the fonts of an
 interactive form's default resources. Every glyph the document still shows is
 then checked to keep its outline and place, or nothing is written: from the one
 reading of the pages, each code they showed must draw the same outline (a Type 3
