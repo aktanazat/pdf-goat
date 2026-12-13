@@ -107,7 +107,8 @@ fn set(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let out = out_path(matches, &src, "outlined")?;
     let path = paths::expanduser(required::<String>(matches, "data")?);
-    let text = std::fs::read_to_string(&path).map_err(|error| GoatError::os(&error, &path))?;
+    let text =
+        pdf_host::file::read_to_string(&path).map_err(|error| GoatError::os(&error, &path))?;
     let data: Value = serde_json::from_str(&text)
         .map_err(|error| GoatError::exception("JSONDecodeError", error.to_string()))?;
     let mut doc = open::load(&src, Lib::PyMuPdf)?;

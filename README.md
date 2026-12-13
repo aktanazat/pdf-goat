@@ -28,8 +28,12 @@ source changes.
 
 OCR uses Apple's Vision framework and requires macOS. Speech conversion uses
 the macOS speech tools. `convert from-office` needs `office2pdf` on `PATH`; it is
-stopped only after 180 seconds without progress (no CPU time used, nothing written
-to its output or messages), however long a conversion that keeps working takes.
+stopped after 180 seconds without progress, meaning nothing written to its output
+or its messages: a converter that only spins in a loop is stopped, one that keeps
+writing runs as long as it writes. Its messages go to a temporary file on disk,
+not memory, so one that writes without end is stopped by a full disk; the result
+keeps each distinct `Warning:` line once, and a failure shows the last line it
+wrote.
 The `office` family uses LibreOffice for macOS, installed with
 `brew install --cask libreoffice` in `/Applications/LibreOffice.app`.
 Ordinary PDF commands need neither Python, Ghostscript, qpdf, nor Tesseract.
@@ -97,7 +101,20 @@ Nothing an input decides (nesting, mesh sizes, table columns, buffer sizes) is
 capped by a fixed number. What needs memory checks the memory the machine has
 available first and fails saying both, as in `a shading's mesh needs 1.2 GiB of
 memory and 800.0 MiB is available`; nesting goes as deep as the thread's stack
-holds, and a structure that refers back to itself is caught as a loop.
+holds, and a structure that refers back to itself is caught as a loop. Content
+that ran out of either is never read as missing or drawn as a stand-in: the
+command fails, and a redaction fails on content it cannot read at all.
+
+A glyph's Type 1 or Type 2 charstring runs each subroutine once for each state
+it starts in, and its outline is sized before it is drawn. It may run at most
+ten times the bytes of the charstring and every subroutine it has reached since
+it last drew or hinted, or it fails naming the glyph. The ten is the subroutine
+nesting both formats allow (Adobe TN5177 and the Type 1 specification): a
+program that draws emits output, so running every byte at every depth the format
+allows without drawing anything is repetition with no result. The ten is not
+enforced as a depth; fonts that nest deeper still draw. Across the 211 Type 1
+and CFF fonts on a macOS 27 machine and in the test fixtures (1,083,448 glyphs),
+no glyph ran more than a tenth of what the bound allows.
 
 The CLI stores a derived text cache at `PDF_GOAT_HOME/cache.sqlite`. The
 `PDF_GOAT_CACHE_MB` setting limits cached row payloads to 256 MiB by default.

@@ -69,15 +69,23 @@ impl Drop for Claim {
 /// Claims `bytes` for a buffer that lives as long as the claim: granted when the memory the
 /// system has available now, less what the process's other claims hold, covers them.
 pub fn claim(bytes: u64) -> Result<Claim, Shortfall> {
+    // The system hands memory out in pages: less than one cannot be told apart from none, so
+    // asking how much is free, a system call, waits for a request of a page or more.
+    if bytes < page() {
+        CLAIMED.fetch_add(bytes, Ordering::SeqCst);
+        return Ok(Claim { bytes });
+    }
     let available = available();
     let mut held = CLAIMED.load(Ordering::SeqCst);
     loop {
         let left = available.saturating_sub(held);
         if bytes > left {
-            return Err(Shortfall {
+            let shortfall = Shortfall {
                 needed: bytes,
                 available: left,
-            });
+            };
+            crate::exhaustion::note(&shortfall);
+            return Err(shortfall);
         }
         match CLAIMED.compare_exchange_weak(held, held + bytes, Ordering::SeqCst, Ordering::SeqCst)
         {
@@ -98,10 +106,14 @@ pub fn check(bytes: u64) -> Result<(), Shortfall> {
 pub fn check_items(count: u64, size: u64) -> Result<(), Shortfall> {
     match count.checked_mul(size) {
         Some(bytes) => check(bytes),
-        None => Err(Shortfall {
-            needed: u64::MAX,
-            available: available().saturating_sub(CLAIMED.load(Ordering::SeqCst)),
-        }),
+        None => {
+            let shortfall = Shortfall {
+                needed: u64::MAX,
+                available: available().saturating_sub(CLAIMED.load(Ordering::SeqCst)),
+            };
+            crate::exhaustion::note(&shortfall);
+            Err(shortfall)
+        }
     }
 }
 
@@ -109,6 +121,15 @@ pub fn check_items(count: u64, size: u64) -> Result<(), Shortfall> {
 /// reclaims on demand, never more than is installed.
 pub fn available() -> u64 {
     system::available().min(installed())
+}
+
+/// The size of a page of memory.
+fn page() -> u64 {
+    // SAFETY: sysconf has no preconditions.
+    static PAGE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096)
+    });
+    *PAGE
 }
 
 /// Memory installed in the machine.
@@ -153,12 +174,7 @@ mod system {
         }
         // SAFETY: zeroed and then filled by the kernel, every field is initialized.
         let info = unsafe { info.assume_init() };
-        (u64::from(info.free_count) + u64::from(info.inactive_count)).saturating_mul(page_size())
-    }
-
-    fn page_size() -> u64 {
-        // SAFETY: sysconf has no preconditions.
-        u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096)
+        (u64::from(info.free_count) + u64::from(info.inactive_count)).saturating_mul(super::page())
     }
 
     pub(super) fn installed() -> u64 {

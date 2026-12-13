@@ -248,7 +248,7 @@ pub(crate) fn result(verb: &str, input: &str, outputs: Vec<String>) -> Map<Strin
 
 pub(crate) fn open(path: &str, command: &str) -> Result<(Document, String), GoatError> {
     let path = goat_common::paths::resolve(path)?;
-    let bytes = std::fs::read(&path).map_err(|e| GoatError::os(&e, &path))?;
+    let bytes = pdf_host::file::read(&path).map_err(|e| GoatError::os(&e, &path))?;
     let doc = Document::load(bytes).map_err(|e| match e {
         pdf_core::Error::Io(e) => GoatError::os(&e, &path),
         _ => GoatError::exception(

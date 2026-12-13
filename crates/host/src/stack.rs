@@ -27,6 +27,7 @@ impl std::error::Error for Exhausted {}
 /// Fails when the running thread has less stack left than one more level of recursion may need.
 pub fn check() -> Result<(), Exhausted> {
     if remaining() < RESERVE {
+        crate::exhaustion::note(&Exhausted);
         Err(Exhausted)
     } else {
         Ok(())

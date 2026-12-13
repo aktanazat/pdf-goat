@@ -120,7 +120,12 @@ the run would refuse: every selected
 `popup`; `parent` is the deleted annotation a reply or popup belongs to), the
 source digest, and the affected full field names. A region that removed nothing
 is named in `warnings`. `redact` refuses a document with XFA form data, with
-`--find` or `--region`.
+`--find` or `--region`. It also refuses, writing nothing, when part of what a page
+draws cannot be read whole: a damaged image, font, pattern, shading, soft mask or
+Type 3 glyph procedure, or content nested deeper than the stack or larger than
+the memory available holds, because what that part draws cannot be checked
+against the regions. `--find` refuses the same way when a page shows text in a
+font it cannot read, since then not every match can be found.
 Region removal uses the glyph, image-sample, path, hidden-content, soft-mask and
 nested form rewriter; it is not a black-overlay substitute. The glyphs removed
 between two kept ones leave one displacement or move, written in the units in
@@ -152,14 +157,19 @@ order (a simple font's code 32 stays 32 where word spacing applies to it, and a
 Type 0 font's codes become two-byte Identity CIDs), every show operation that uses
 it is rewritten to them, and its ToUnicode, `/W`, `/W2`, `/Widths`, `/FirstChar`,
 `/LastChar`, `/Differences`, `/CharSet`, `/CIDSet`, `/CIDToGIDMap` and subset tag
-are written anew for exactly those codes. A font shown where its codes cannot be
+are written anew for exactly those codes; a CID-keyed CFF program counts only the
+CIDs it now has. A Type 3 font keeps in its `/Resources` only the images, fonts,
+patterns, shadings and graphics states its remaining procedures name. A font shown where its codes cannot be
 rewritten (by an operation that shows another font elsewhere), whose CMap gives
 code 32 one byte, or whose program cannot be rebuilt keeps its numbering, and the
 receipt warns: it loses ToUnicode entries, widths, names, CIDSet bits and the
 glyphs only the removed text used, emptied in place. A font without an embedded
 program keeps the codes its encoding gives, which a viewer needs to find its
 glyphs, losing the same records, and the receipt names it too. A record several fonts share keeps what any of
-them still shows. A table that also covers glyphs the document never showed, such
+them still shows. Fonts that share an embedded program and read codes the same way
+(the copies of one font dictionary a producer writes per page) lose from each of
+their records what the program lost, though only one of them showed the removed
+text. A table that also covers glyphs the document never showed, such
 as a full font program or a `/Widths` array filled for every code, is left whole,
 so the removed glyphs leave no gap to read in it; so are the fonts of an
 interactive form's default resources. Every glyph the document still shows is
@@ -202,7 +212,8 @@ Redaction and exact-quad markup reopen the serialized candidate before publishin
 They refuse an existing destination, including source aliases and symlinks, and
 create the new file readable only by its owner (mode 0600), as the security
 commands below do. The candidate is written to a private temporary file beside
-the destination, `.pdf-goat.PID.N.part`, and flushed to disk, then given the
+the destination, `.pdf-goat.PID.TOKEN.part` (TOKEN sixteen random hex digits),
+and flushed to disk, then given the
 destination's name by a rename that refuses an existing one, or by a hard link
 where the volume has no such rename. The destination's own name is never
 resolved, so a dangling symlink there is refused rather than followed, and a
@@ -213,13 +224,17 @@ candidate renamed over it, so no partial file ever has the destination's name;
 the result warns that a run killed outright between the two steps leaves that
 empty file. A volume that cannot rename at all takes the candidate at that name
 directly, and warns that a write cut short there would leave a partial file.
-Each write records the files it makes in a journal under the state directory
-(`writes/`, held locked while it runs). A run stopped by a hangup, interrupt
-(Ctrl-C), quit, termination, CPU-time or file-size signal removes them, for every
-write running at that moment, such as the pages `render` writes at once; a later
-write removes those a run killed outright left, if each is still the file it made
-(the same device and inode). Nothing else is ever removed: a file that only looks
-like a temporary file is the user's.
+Each write records the name of each file it makes in a journal under the state
+directory (`writes/`, held locked while it runs) before creating it, and creates
+it only if nothing has that name. A run stopped by a hangup, interrupt (Ctrl-C),
+quit, termination, CPU-time or file-size signal removes them, for every write
+running at that moment, such as the pages `render` writes at once. The next
+command, whatever it is, removes what a run killed outright left: its temporary
+files, whose random names no other file has, and an empty file holding a
+destination's name while it is still empty, so the same command can run again.
+Names, not inodes, identify the files, because exFAT gives a file a new inode when
+it is written. Nothing else is ever removed: a file that only looks like a
+temporary file is the user's.
 
 A run over pages that takes longer than two seconds says how far it has come on
 stderr, `pdf-goat: 3 of 40 pages done after 12 s`, every five seconds until it ends,
@@ -308,7 +323,7 @@ Every `rect` a result carries is `[x0, y0, x1, y1]` in points on the page's crop
 
 `get images` preserves stored compression where possible: `.jpg` for DCT, `.jp2` for JPX, `.tif` for CCITT, `.tiff` for CMYK rasters, and `.png` otherwise. A stencil mask is written with the PDF's sample values, not its painted appearance. Other supported streams are decoded and re-encoded by the native codecs; an unsupported encoding returns an error.
 
-Every command that writes a file writes it the same way: through a new `.pdf-goat.PID.N.part` file beside the destination, recorded in the same journal, then given the destination's name only if nothing has it. An existing destination is refused, the command's own input among them, so no command writes over its input or another file. `convert audio`'s temporary file ends in the destination's extension (`.pdf-goat.PID.N.part.aiff`), because `say` picks the format from the name it writes; `convert from-office` has `office2pdf` write into its temporary file, and the `office` jobs copy LibreOffice's file whole into theirs. A command that writes several files into a directory (`split`, `render`, `get images`, `get attachments`, `compare visual`, `convert tables`) refuses a file there that has a name it writes. A failed run leaves neither file; one killed outright leaves the temporary file for the next write to remove.
+Every command that writes a file writes it the same way: through a new `.pdf-goat.PID.TOKEN.part` file beside the destination, recorded in the same journal, then given the destination's name only if nothing has it. An existing destination is refused, the command's own input among them, so no command writes over its input or another file. `convert audio`'s temporary file ends in the destination's extension (`.pdf-goat.PID.TOKEN.part.aiff`), because `say` picks the format from the name it writes; `convert from-office` has `office2pdf` write into its temporary file, and the `office` jobs copy LibreOffice's file whole into theirs. A command that writes several files into a directory (`split`, `render`, `get images`, `get attachments`, `compare visual`, `convert tables`) refuses a file there that has a name it writes. A failed run leaves neither file; one killed outright leaves the temporary file for the next command to remove.
 
 `reorder --order` accepts a full permutation or a partial, ordered subset of a document's pages. Named pages come first, in the requested order; every page the caller does not name follows once, in its original relative order. A full permutation keeps its existing result: the output page order is exactly `--order`. `--order` may not name a page outside the range 1 to the document's page count, may not name the same page twice, and must name at least one page: an empty list is an error rather than a copy of the input. The empty list is an error in `reorder` alone. `delete --pages ""` writes a resaved file with every page kept, and `extract --pages ""` writes a page-less file that most readers refuse. A repeated page also means something different in those two verbs, and neither rejects it: `delete --pages 2,2` drops page 2 once, and `extract --pages 1,1` writes page 1 twice. A page list part whose number cannot be read, such as `x` or `2-`, fails with that part quoted.
 

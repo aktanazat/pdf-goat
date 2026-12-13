@@ -76,8 +76,71 @@ impl GlyfTables {
     pub(crate) fn outline(&self, data: &[u8], gid: u16) -> Result<Outline> {
         #[cfg(test)]
         OUTLINE_LOADS.with(|loads| loads.set(loads.get() + 1));
+        // Every glyph the outline reaches is placed once and kept while it loads: their points
+        // must fit the memory available before any is placed.
+        let mut sizes = HashMap::new();
+        self.size(data, gid, &mut sizes, &mut Vec::new())?;
+        let (points, contours) = sizes.values().fold((0_u64, 0_u64), |sum, size| {
+            (sum.0.saturating_add(size.0), sum.1.saturating_add(size.1))
+        });
+        pdf_host::memory::check_items(points, size_of::<(f32, f32, bool)>() as u64)
+            .and_then(|()| pdf_host::memory::check_items(contours, size_of::<usize>() as u64))
+            .map_err(|_| {
+                FontError::LimitExceeded("composite glyph points beyond the memory available")
+            })?;
         let contours = self.load(data, gid, &mut LoadState::default())?;
         contours.to_outline()
+    }
+
+    /// How many points and contours glyph `gid` has with its components placed, counted
+    /// without placing them, into `sizes` for it and every glyph it reaches. Each glyph is
+    /// counted once, so this follows the font's size even where each level of a composite
+    /// uses the next twice.
+    fn size(
+        &self,
+        data: &[u8],
+        gid: u16,
+        sizes: &mut HashMap<u16, (u64, u64)>,
+        chain: &mut Vec<u16>,
+    ) -> Result<(u64, u64)> {
+        if let Some(&size) = sizes.get(&gid) {
+            return Ok(size);
+        }
+        if chain.contains(&gid) {
+            return Err(FontError::Malformed("composite glyph contains itself"));
+        }
+        pdf_host::stack::check().map_err(|_| {
+            FontError::LimitExceeded("composite glyphs nested deeper than the stack holds")
+        })?;
+        let glyph = self.glyph_data(data, gid)?;
+        let size = if glyph.is_empty() {
+            (0, 0)
+        } else {
+            let num_contours =
+                read_i16(glyph, 0).ok_or(FontError::Truncated("glyf glyph header"))?;
+            match usize::try_from(num_contours) {
+                Ok(0) => (0, 0),
+                Ok(contours) => {
+                    let last = read_u16(glyph, 10 + 2 * (contours - 1))
+                        .ok_or(FontError::Truncated("glyf contour end points"))?;
+                    (u64::from(last) + 1, contours as u64)
+                }
+                Err(_) => {
+                    chain.push(gid);
+                    let mut total = Ok((0_u64, 0_u64));
+                    for component in composite_refs(glyph)? {
+                        total = total.and_then(|(points, contours)| {
+                            let (p, c) = self.size(data, component.gid, sizes, chain)?;
+                            Ok((points.saturating_add(p), contours.saturating_add(c)))
+                        });
+                    }
+                    chain.pop();
+                    total?
+                }
+            }
+        };
+        sizes.insert(gid, size);
+        Ok(size)
     }
 
     pub(crate) fn bounds(&self, data: &[u8], gid: u16) -> Result<Option<Rect>> {

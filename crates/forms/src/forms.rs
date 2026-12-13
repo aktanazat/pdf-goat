@@ -123,7 +123,7 @@ pub(crate) fn next_name(
 
 fn data(matches: &ArgMatches, xml: bool) -> Result<Map<String, Value>, GoatError> {
     let path = paths::expanduser(required::<String>(matches, "data")?);
-    let source = std::fs::read_to_string(&path).map_err(|e| GoatError::os(&e, &path))?;
+    let source = pdf_host::file::read_to_string(&path).map_err(|e| GoatError::os(&e, &path))?;
     if xml
         && path
             .extension()

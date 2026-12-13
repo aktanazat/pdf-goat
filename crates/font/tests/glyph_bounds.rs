@@ -540,3 +540,100 @@ fn a_cmap_of_three_hundred_encodings_maps_through_its_last() {
     let font = Font::parse(sfnt(tables)).expect("valid sfnt fixture");
     assert_eq!(font.glyph_for_char('A'), Some(1));
 }
+
+/// Forty local subroutines, each calling the next twice, the last running `leaf`; the glyph
+/// runs `before`, calls the first, then draws the square.
+fn cff_subroutine_tree(before: &[u8], leaf: Vec<u8>, step: &[u8]) -> Font {
+    let mut subrs: Vec<Vec<u8>> = (0..40)
+        .map(|level| {
+            if level == 39 {
+                leaf.clone()
+            } else {
+                let next = cff_number(level + 1 - 107);
+                [step, &next, &[10], step, &next, &[10, 11]].concat()
+            }
+        })
+        .collect();
+    subrs.push(cff_square());
+    let glyph = [
+        before,
+        &cff_number(-107),
+        &[10],
+        &cff_number(40 - 107),
+        &[10, 14],
+    ]
+    .concat();
+    cff_with_subrs(glyph, &subrs)
+}
+
+#[test]
+fn cff_subroutines_that_call_each_other_twice_over_run_once_a_state() {
+    // 2^40 calls of subroutines that draw nothing: each runs once from the one state it is
+    // called in, and the glyph draws its square. They used to run every call.
+    let font = cff_subroutine_tree(&[], vec![11], &[]);
+    assert_eq!(font.glyph_bounds(1), Ok(Some(SQUARE)));
+}
+
+#[test]
+fn a_cff_glyph_that_would_draw_more_than_memory_holds_fails_before_drawing() {
+    // The same tree with a line at each leaf: 2^39 lines. Its size is known before any of it
+    // is drawn, so it fails at once instead of drawing until memory runs out.
+    let font = cff_subroutine_tree(
+        &[],
+        [cff_number(1), cff_number(0), vec![5, 11]].concat(),
+        &[],
+    );
+    let error = font
+        .glyph_bounds(1)
+        .expect_err("more than the memory available");
+    assert!(error.to_string().contains("memory"), "{error}");
+}
+
+#[test]
+fn cff_subroutines_that_never_repeat_a_state_and_draw_nothing_fail_naming_the_glyph() {
+    // Each call adds one to a counter first, so no call starts where another did: 2^40 calls,
+    // none drawing. Past ten operations per byte of code without drawing, the glyph fails.
+    let font = cff_subroutine_tree(
+        &cff_number(0),
+        vec![11],
+        &[cff_number(1), vec![12, 10]].concat(),
+    );
+    match font.glyph_bounds(1) {
+        Err(FontError::Unproductive {
+            glyph,
+            operations,
+            limit,
+        }) => {
+            assert_eq!(glyph, 1);
+            assert!(operations > limit, "{operations} > {limit}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_composite_whose_levels_double_fails_before_placing_a_point() {
+    // Each of forty levels uses the next twice: 2^40 rectangles from a font of a few hundred
+    // bytes. Counted before any is placed, it fails at once; it used to place points until
+    // the memory available ran out.
+    let mut glyphs = vec![rectangle()];
+    for child in 0..40_u16 {
+        let mut glyph = header(-1, [0, 0, 0, 0]);
+        for more in [0x0020_u16, 0] {
+            glyph.extend_from_slice(&(more | 3).to_be_bytes());
+            glyph.extend_from_slice(&child.to_be_bytes());
+            glyph.extend_from_slice(&0i16.to_be_bytes());
+            glyph.extend_from_slice(&0i16.to_be_bytes());
+        }
+        glyphs.push(glyph);
+    }
+    let bearings = vec![0; glyphs.len()];
+    let font = font(&glyphs, &bearings);
+    let error = font
+        .glyph_bounds(40)
+        .expect_err("more points than memory holds");
+    assert_eq!(
+        error,
+        FontError::LimitExceeded("composite glyph points beyond the memory available")
+    );
+}

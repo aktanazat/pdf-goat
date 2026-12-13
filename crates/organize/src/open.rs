@@ -40,7 +40,7 @@ pub(crate) fn out_path(
 /// password does not open; PyMuPDF opens it and fails later, where it first touches
 /// locked content (see [`closed_or_encrypted`] and [`still_encrypted`]).
 pub(crate) fn load(path: &Path, lib: Lib) -> Result<Document, GoatError> {
-    let bytes = std::fs::read(path).map_err(|error| GoatError::os(&error, path))?;
+    let bytes = pdf_host::file::read(path).map_err(|error| GoatError::os(&error, path))?;
     let doc = Document::load(bytes).map_err(|error| load_error(error, path, lib))?;
     if lib == Lib::PikePdf && doc.needs_password() {
         return Err(GoatError::exception(

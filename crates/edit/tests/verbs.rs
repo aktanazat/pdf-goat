@@ -2127,7 +2127,7 @@ fn indirect_form_matrices_and_mask_boxes_are_read_and_unreadable_masks_fail_clos
         } else {
             let error = outcome.expect_err("text paints through a mask that cannot be read");
             assert!(
-                error.to_string().contains("cannot read the soft mask"),
+                error.to_string().contains("the soft mask cannot be read"),
                 "{error}"
             );
             assert_eq!(fs::read_dir(dir.path()).expect("list").count(), 1);
@@ -3191,4 +3191,297 @@ fn a_table_cell_longer_than_excel_holds_is_named_and_kept_whole() {
     assert_eq!(whole.chars().count(), 40_039);
     assert!(whole.starts_with(cell.as_str()));
     assert!(whole.ends_with(&"n".repeat(1000)));
+}
+
+#[test]
+fn a_pattern_chain_deeper_than_the_stack_fails_the_redaction() {
+    // Each tiling pattern fills its cell with the next; the innermost shows a name inside the
+    // region. Where the stack ran out, the chain used to read as "not a pattern": the region's
+    // fill was cut as a plain fill and the redaction succeeded with the name still in the file.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = one_page();
+    let mut inner = pdf.stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 612 792] \
+         /XStep 612 /YStep 792 /Resources << /Font << /F1 4 0 R >> >>",
+        b"BT /F1 24 Tf 100 520 Td (SECRET-DEEP) Tj ET",
+    );
+    for _ in 0..3000 {
+        inner = pdf.stream(
+            &format!(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 612 792] \
+                 /XStep 612 /YStep 792 /Resources << /Pattern << /P {inner} 0 R >> >>"
+            ),
+            b"/Pattern cs /P scn 0 0 612 792 re f",
+        );
+    }
+    let content = pdf.stream("", b"/Pattern cs /P scn 0 0 612 792 re f");
+    let (src, digest) = pdf.finish(
+        &dir.path().join("chain.pdf"),
+        &format!("/Contents {content} 0 R /Resources << /Pattern << /P {inner} 0 R >> >>"),
+        "",
+    );
+    let home = dir.path().to_path_buf();
+    // A known stack, so how deep it holds does not depend on the test harness's.
+    let result = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || redact_regions(&home, &src, &digest, &["1:90,240,400,290"]))
+        .expect("thread")
+        .join()
+        .expect("no overflow");
+    let error = result.expect_err("a chain the stack cannot hold is not read as a plain fill");
+    assert!(
+        error
+            .to_string()
+            .contains("deeper than the thread's stack holds"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read_dir(dir.path()).expect("list").count(),
+        1,
+        "nothing written"
+    );
+}
+
+#[test]
+fn content_the_reader_cannot_read_fails_the_redaction() {
+    // Each page draws something damaged over the region: a viewer that reads it differently
+    // could show what this reader skipped. Each used to be passed over and the redaction
+    // reported success.
+    for (what, resources, content) in [
+        (
+            "pattern",
+            "/Pattern << /P 5 0 R >>",
+            "/Pattern cs /P scn 0 0 612 792 re f",
+        ),
+        (
+            "image",
+            "/XObject << /Im 6 0 R >>",
+            "q 300 0 0 100 90 500 cm /Im Do Q",
+        ),
+        (
+            "glyph procedure",
+            "/Font << /T3 8 0 R >>",
+            "BT /T3 50 Tf 100 520 Td (A) Tj ET",
+        ),
+        (
+            "font",
+            "/Font << /F0 9 0 R >>",
+            "BT /F0 24 Tf 100 520 Td <0041> Tj ET",
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut pdf = one_page();
+        // 5: a tiling pattern without its /BBox.
+        pdf.stream(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /XStep 612 /YStep 792 \
+             /Resources << /Font << /F1 4 0 R >> >>",
+            b"BT /F1 24 Tf 100 520 Td (SECRET-DAMAGED) Tj ET",
+        );
+        // 6: an image whose samples cannot be decoded.
+        pdf.stream(
+            "/Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceGray \
+             /BitsPerComponent 8 /Filter /FlateDecode",
+            b"not a deflate stream",
+        );
+        // 7, 8: a Type 3 font whose procedure for A is not a stream.
+        pdf.add("<< /Length 0 >>");
+        pdf.add(
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] \
+             /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 7 0 R >> \
+             /Encoding << /Type /Encoding /Differences [65 /a] >> /FirstChar 65 /LastChar 65 \
+             /Widths [1000] /Resources << >> >>",
+        );
+        // 9: a Type 0 font without its descendant.
+        pdf.add("<< /Type /Font /Subtype /Type0 /BaseFont /Damaged /Encoding /Identity-H >>");
+        let content = pdf.stream("", content.as_bytes());
+        let (src, digest) = pdf.finish(
+            &dir.path().join("damaged.pdf"),
+            &format!("/Contents {content} 0 R /Resources << {resources} >>"),
+            "",
+        );
+        let error = redact_regions(dir.path(), &src, &digest, &["1:90,240,400,290"])
+            .expect_err("content that cannot be read fails the redaction");
+        assert!(
+            error.to_string().contains(&format!("the {what} ")),
+            "{what}: {error}"
+        );
+        assert_eq!(
+            fs::read_dir(dir.path()).expect("list").count(),
+            1,
+            "{what}: nothing written"
+        );
+    }
+}
+
+#[test]
+fn find_fails_when_a_page_shows_text_in_a_font_it_cannot_read() {
+    // A page shows a name in a damaged font: its words cannot all be found, so a redaction
+    // that promises every match cannot run. It used to find the other words and succeed.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = one_page();
+    let damaged =
+        pdf.add("<< /Type /Font /Subtype /Type0 /BaseFont /Damaged /Encoding /Identity-H >>");
+    let mut content = b"BT /F0 24 Tf 100 520 Td <00530045> Tj ET ".to_vec();
+    content.extend_from_slice(UNRELATED);
+    let content = pdf.stream("", &content);
+    let (src, _) = pdf.finish(
+        &dir.path().join("find.pdf"),
+        &format!(
+            "/Contents {content} 0 R /Resources << /Font << /F0 {damaged} 0 R /F1 4 0 R >> >>"
+        ),
+        "",
+    );
+    let error = run(dir.path(), &["redact", &src, "--find", "unrelated"])
+        .expect_err("words that cannot all be read cannot all be found");
+    assert!(error.to_string().contains("cannot be read"), "{error}");
+    assert_eq!(
+        fs::read_dir(dir.path()).expect("list").count(),
+        1,
+        "nothing written"
+    );
+}
+
+#[test]
+fn an_image_only_a_removed_type3_glyph_drew_leaves_the_file() {
+    // Glyph a of a Type 3 font draws an image, glyph b a bar; the page shows both, and the
+    // region covers only a. The image went on sitting in the font's resources after its glyph
+    // was removed.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = one_page();
+    let image = pdf.stream(
+        "/Type /XObject /Subtype /Image /Width 4 /Height 2 /BitsPerComponent 8 \
+         /ColorSpace /DeviceGray",
+        b"SIGNATUR",
+    );
+    let a = pdf.stream(
+        "",
+        b"1000 0 0 0 0 0 1000 1000 d1 q 1000 0 0 1000 0 0 cm /Sig Do Q",
+    );
+    let b = pdf.stream("", b"1000 0 0 0 1000 1000 d1 0 0 1000 200 re f");
+    let font = pdf.add(&format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] \
+         /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a {a} 0 R /b {b} 0 R >> \
+         /Encoding << /Type /Encoding /Differences [65 /a /b] >> /FirstChar 65 /LastChar 66 \
+         /Widths [1000 1000] /Resources << /XObject << /Sig {image} 0 R >> >> >>"
+    ));
+    let content = pdf.stream(
+        "",
+        b"BT /T 40 Tf 100 520 Td (A) Tj ET BT /T 40 Tf 100 300 Td (B) Tj ET",
+    );
+    let (src, digest) = pdf.finish(
+        &dir.path().join("type3.pdf"),
+        &format!("/Contents {content} 0 R /Resources << /Font << /T {font} 0 R /F1 4 0 R >> >>"),
+        "",
+    );
+    let result = redact_regions(dir.path(), &src, &digest, &["1:90,210,150,280"]).expect("redact");
+    let bytes = fs::read(output(&result)).expect("output");
+    let doc = Document::load(bytes).expect("redacted PDF");
+    for id in doc.object_ids() {
+        if let Ok(Some(stream)) = doc.resolve_stream(&Object::Reference(id)) {
+            let data = doc.decode_stream(&stream).expect("decode").data;
+            assert!(
+                !data.windows(8).any(|window| window == b"SIGNATUR"),
+                "the image only the removed glyph drew is still in object {}",
+                id.num
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_font_sharing_a_pruned_program_loses_the_records_of_the_glyphs_it_lost() {
+    // Two font dictionaries, as a producer writes one per page, share one subset program and
+    // keep a ToUnicode and widths each. Font A shows "XQZvw", which goes; font B never showed
+    // it, and its records went on naming the letters the program no longer draws.
+    const KEPT: &str = "Patient name";
+    const GONE: &str = "XQZvw";
+    const OTHER: &str = "Monday";
+    let source =
+        pdf_font::Font::parse(fs::read("/System/Library/Fonts/Helvetica.ttc").expect("font"))
+            .expect("parse");
+    let mut letters: Vec<char> = Vec::new();
+    for letter in KEPT.chars().chain(GONE.chars()).chain(OTHER.chars()) {
+        if !letters.contains(&letter) {
+            letters.push(letter);
+        }
+    }
+    let gids: Vec<u16> = letters
+        .iter()
+        .map(|&letter| source.glyph_for_char(letter).expect("glyph"))
+        .collect();
+    let subset = pdf_font::subset_truetype(&source, &gids).expect("subset");
+    let widths_by_glyph = subset.pdf_widths();
+    let first = letters.iter().map(|&l| l as u32).min().expect("codes");
+    let last = letters.iter().map(|&l| l as u32).max().expect("codes");
+    let mut widths = vec!["0".to_owned(); (last - first) as usize + 1];
+    for (&letter, &gid) in letters.iter().zip(&gids) {
+        let new = subset.new_gid(gid).expect("subset glyph");
+        widths[(letter as u32 - first) as usize] =
+            format!("{}", widths_by_glyph[usize::from(new)].round());
+    }
+    let all: String = letters.iter().collect();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = Raw::default();
+    for _ in 0..3 {
+        pdf.reserve();
+    }
+    let file = pdf.stream(&format!("/Length1 {}", subset.data.len()), &subset.data);
+    let descriptor = pdf.add(&format!(
+        "<< /Type /FontDescriptor /FontName /ABCDEF+Helvetica /Flags 32 \
+         /FontBBox [-951 -481 1445 1122] /ItalicAngle 0 /Ascent 770 /Descent -230 \
+         /CapHeight 717 /StemV 80 /FontFile2 {file} 0 R >>"
+    ));
+    let mut fonts = Vec::new();
+    for _ in 0..2 {
+        let to_unicode = pdf.stream("", &letters_to_unicode(&all));
+        fonts.push(pdf.add(&format!(
+            "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Helvetica /FirstChar {first} \
+             /LastChar {last} /Widths [{}] /Encoding /WinAnsiEncoding \
+             /FontDescriptor {descriptor} 0 R /ToUnicode {to_unicode} 0 R >>",
+            widths.join(" ")
+        )));
+    }
+    let stream = pdf.stream(
+        "",
+        format!(
+            "BT /A 24 Tf 72 700 Td ({KEPT}) Tj 0 -60 Td ({GONE}) Tj ET \
+             BT /B 24 Tf 72 520 Td ({OTHER}) Tj ET"
+        )
+        .as_bytes(),
+    );
+    let (src, digest) = pdf.finish(
+        &dir.path().join("shared.pdf"),
+        &format!(
+            "/Contents {stream} 0 R /Resources << /Font << /A {} 0 R /B {} 0 R >> >>",
+            fonts[0], fonts[1]
+        ),
+        "",
+    );
+    let result = redact_regions(dir.path(), &src, &digest, &["1:66,128,250,162"]).expect("redact");
+    assert_eq!(result["removed"]["glyphs"], 5);
+    let candidate = Document::open(output(&result)).expect("candidate");
+    let other = page_font(&candidate, b"B");
+    let texts = font_texts(&candidate, &other);
+    for gone in GONE.chars() {
+        assert!(!texts.contains(&gone.to_string()), "{gone}: {texts:?}");
+    }
+    for kept in OTHER.chars() {
+        assert!(texts.contains(&kept.to_string()), "{kept}: {texts:?}");
+    }
+    let first = candidate
+        .resolve_key(&other, b"FirstChar")
+        .expect("first")
+        .as_i64()
+        .expect("number");
+    let widths = candidate.resolve_key(&other, b"Widths").expect("widths");
+    let widths = widths.as_array().expect("array");
+    for gone in GONE.chars() {
+        let width = usize::try_from(gone as i64 - first)
+            .ok()
+            .and_then(|at| widths.get(at))
+            .and_then(Object::as_f64)
+            .unwrap_or(0.0);
+        assert_eq!(width, 0.0, "{gone}'s width stays");
+    }
 }

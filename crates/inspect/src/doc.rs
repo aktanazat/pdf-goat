@@ -52,7 +52,8 @@ pub(crate) fn open_with(
     password: Option<&[u8]>,
 ) -> Result<Opened, GoatError> {
     let resolved = paths::resolve(path)?;
-    let bytes = std::fs::read(&resolved).map_err(|error| GoatError::os(&error, &resolved))?;
+    let bytes =
+        pdf_host::file::read(&resolved).map_err(|error| GoatError::os(&error, &resolved))?;
     let loaded = match password {
         Some(password) => Document::load_with_password(bytes, password),
         None => Document::load(bytes),

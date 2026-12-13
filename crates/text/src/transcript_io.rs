@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, Metadata};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -75,7 +75,7 @@ pub(crate) fn provenance(
     initial: &Metadata,
 ) -> Result<Value, GoatError> {
     let expected = fingerprint(initial);
-    let mut source = File::open(path).map_err(|e| GoatError::os(&e, path))?;
+    let mut source = pdf_host::file::open(path).map_err(|e| GoatError::os(&e, path))?;
     let opened = source.metadata().map_err(|e| GoatError::os(&e, path))?;
     let mut sha = Sha256::new();
     let mut chunk = vec![0_u8; 1024 * 1024];

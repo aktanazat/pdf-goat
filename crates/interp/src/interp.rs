@@ -10,7 +10,7 @@ use crate::ocg::OptionalContent;
 use crate::path::{FillRule, LineCap, LineJoin, Path, StrokeStyle};
 use crate::pattern::{Replay, ShadingPaint, SoftMask, TilingPaint};
 use crate::shading::Shading;
-use crate::{Intent, InterpError, RunOptions, page_transform};
+use crate::{Intent, InterpError, Lenient, RunOptions, page_transform};
 use pdf_core::{
     Dict, Document, Matrix, ObjRef, Object, Operation, Page, Point, Rect, Stream, parse_content,
 };
@@ -32,10 +32,17 @@ fn nesting(what: &str) -> Result<(), InterpError> {
 }
 static PAINT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// A font as a run uses it: the font loaded, or a stand-in and why the font cannot be read.
+#[derive(Clone)]
+struct LoadedFont {
+    font: Arc<PdfFont>,
+    unread: Option<Arc<str>>,
+}
+
 #[derive(Default)]
 pub(crate) struct Cache {
-    fonts: RefCell<HashMap<ObjRef, Arc<PdfFont>>>,
-    direct_fonts: RefCell<Vec<(Dict, Arc<PdfFont>)>>,
+    fonts: RefCell<HashMap<ObjRef, LoadedFont>>,
+    direct_fonts: RefCell<Vec<(Dict, LoadedFont)>>,
     fallback: RefCell<Option<Arc<PdfFont>>>,
     /// Decoded images by object, with the colour parameters and default
     /// colour spaces they were converted under.
@@ -51,15 +58,32 @@ pub(crate) struct Run<'a> {
     pub(crate) cache: &'a Cache,
     pub(crate) options: &'a RunOptions,
     pub(crate) oc: OptionalContent,
+    /// Where the thread's guards stood when the run began: once one refuses, the run cannot
+    /// stand for the page, so it stops at the next content stream instead of running on.
+    mark: pdf_host::exhaustion::Mark,
 }
 
 impl<'a> Run<'a> {
+    /// Fails once a guard of the thread's refused since the run began: the run can no longer
+    /// stand for the page. Kept out of the content stream loop, whose frame every nested form
+    /// adds to the stack.
+    #[inline(never)]
+    fn whole_so_far(&self) -> Result<(), InterpError> {
+        match self.mark.since() {
+            Some(what) => Err(InterpError::Limit(format!(
+                "the content could not be read whole: {what}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn new(doc: &'a Document, cache: &'a Cache, options: &'a RunOptions) -> Run<'a> {
         Run {
             doc,
             cache,
             options,
             oc: OptionalContent::load(doc),
+            mark: pdf_host::exhaustion::mark(),
         }
     }
     /// `pdf_load_default_colorspaces`: the page's DefaultGray, DefaultRGB
@@ -181,13 +205,15 @@ impl<'a> Run<'a> {
         Ok(Some(shading))
     }
 
-    fn font(&self, object: &Object, resources: &Dict) -> Arc<PdfFont> {
+    /// The font `object` names; a damaged one is a stand-in, with why it cannot be read. A
+    /// reader that runs out of stack or memory loading it is an error.
+    fn font(&self, object: &Object, resources: &Dict) -> Result<LoadedFont, InterpError> {
         if let Some(id) = object.as_reference()
             && let Some(f) = self.cache.fonts.borrow().get(&id)
         {
-            return f.clone();
+            return Ok(f.clone());
         }
-        let dict = self.doc.resolve_dict(object).ok().flatten();
+        let dict = self.doc.resolve_dict(object).lenient()?.flatten();
         if object.as_reference().is_none()
             && let Some(d) = &dict
             && let Some((_, font)) = self
@@ -197,27 +223,34 @@ impl<'a> Run<'a> {
                 .iter()
                 .find(|(key, _)| key == d)
         {
-            return font.clone();
+            return Ok(font.clone());
         }
         let id = FONT_ID.fetch_add(1, Ordering::Relaxed);
-        let font = match font::load(self.doc, object, resources, id) {
-            Ok(f) => Arc::new(f),
-            Err(_) => {
+        let loaded = match font::load(self.doc, object, resources, id) {
+            Ok(f) => LoadedFont {
+                font: Arc::new(f),
+                unread: None,
+            },
+            Err(InterpError::Pdf(error)) if !crate::fatal(&error) => {
                 let mut fallback = self.cache.fallback.borrow_mut();
-                fallback
-                    .get_or_insert_with(|| Arc::new(font::fallback(id)))
-                    .clone()
+                LoadedFont {
+                    font: fallback
+                        .get_or_insert_with(|| Arc::new(font::fallback(id)))
+                        .clone(),
+                    unread: Some(error.to_string().into()),
+                }
             }
+            Err(error) => return Err(error),
         };
         if let Some(id) = object.as_reference() {
-            self.cache.fonts.borrow_mut().insert(id, font.clone());
+            self.cache.fonts.borrow_mut().insert(id, loaded.clone());
         } else if let Some(dict) = dict {
             self.cache
                 .direct_fonts
                 .borrow_mut()
-                .push((dict, font.clone()));
+                .push((dict, loaded.clone()));
         }
-        font
+        Ok(loaded)
     }
 }
 
@@ -389,6 +422,12 @@ enum PatternDef {
     Shading(Arc<ShadingPaint>),
     Tile(Arc<TileDef>),
 }
+
+/// Content as a run reads it: the value, or why the object that holds it cannot be read.
+enum Read<T> {
+    Value(T),
+    Unread(&'static str),
+}
 struct TileDef {
     content: ReplayContent,
     matrix: Matrix,
@@ -508,6 +547,24 @@ struct Engine<'r, 'd> {
     force_isolated: bool,
 }
 impl<'r, 'd> Engine<'r, 'd> {
+    /// Tells `device` the `what` at `object` cannot be read, and why. Kept out of the
+    /// operators, whose frame every nested form, pattern and glyph procedure adds to the stack.
+    #[inline(never)]
+    fn unread(
+        &self,
+        device: &mut dyn Device,
+        what: &'static str,
+        object: Option<ObjRef>,
+        reason: &str,
+    ) {
+        device.unread(&UnreadEvent {
+            what,
+            object,
+            reason,
+            source: &self.source,
+        });
+    }
+
     fn new(run: &'r Run<'d>, ctm: Matrix, resources: Dict, defaults: Arc<DefaultSpaces>) -> Self {
         Self {
             run,
@@ -646,24 +703,25 @@ impl<'r, 'd> Engine<'r, 'd> {
         })
     }
 
-    /// The pattern `object` names, `None` when it is not a valid pattern; a shading
-    /// pattern whose mesh needs more memory than is available is an error.
+    /// The pattern `object` names, or why it cannot be read. A reader that runs out of stack
+    /// or memory on the way is an error, never a pattern that cannot be read.
     fn pattern(
         &self,
         object: &Object,
         material: &Material,
-    ) -> Result<Option<PatternDef>, InterpError> {
-        let Ok(value) = self.run.doc.resolve(object) else {
-            return Ok(None);
+    ) -> Result<Read<PatternDef>, InterpError> {
+        let doc = self.run.doc;
+        let Some(value) = doc.resolve(object).lenient()? else {
+            return Ok(Read::Unread("the object cannot be read"));
         };
         let Some(d) = value
             .as_dict()
             .or_else(|| value.as_stream().map(|s| &s.dict))
         else {
-            return Ok(None);
+            return Ok(Read::Unread("it is not a dictionary or a stream"));
         };
-        let Ok(numbers) = self.run.doc.resolve_numbers(d, b"Matrix") else {
-            return Ok(None);
+        let Some(numbers) = doc.resolve_numbers(d, b"Matrix").lenient()? else {
+            return Ok(Read::Unread("its /Matrix cannot be read"));
         };
         let matrix = numbers
             .as_deref()
@@ -672,14 +730,17 @@ impl<'r, 'd> Engine<'r, 'd> {
             .concat(&self.base_ctm);
         if d.get_i64(b"PatternType") == Some(2) {
             let Some(shading) = d.get(b"Shading") else {
-                return Ok(None);
+                return Ok(Read::Unread("it has no /Shading"));
             };
-            return Ok(self
-                .run
-                .shading(shading, self.resources())?
-                .map(|shading| PatternDef::Shading(Arc::new(ShadingPaint { shading, matrix }))));
+            return Ok(match self.run.shading(shading, self.resources())? {
+                Some(shading) => Read::Value(PatternDef::Shading(Arc::new(ShadingPaint {
+                    shading,
+                    matrix,
+                }))),
+                None => Read::Unread("its shading cannot be read"),
+            });
         }
-        Ok(self.tiling(object, &value, d, matrix, material))
+        self.tiling(object, &value, d, matrix, material)
     }
 
     /// The tiling pattern `object` names, its dictionary `d` and transform `matrix`.
@@ -690,19 +751,30 @@ impl<'r, 'd> Engine<'r, 'd> {
         d: &Dict,
         matrix: Matrix,
         material: &Material,
-    ) -> Option<PatternDef> {
+    ) -> Result<Read<PatternDef>, InterpError> {
         let doc = self.run.doc;
-        let stream = value.as_stream()?.clone();
-        let bbox = doc
+        let Some(stream) = value.as_stream().cloned() else {
+            return Ok(Read::Unread("a tiling pattern that is not a stream"));
+        };
+        let Some(bbox) = doc
             .resolve_numbers(d, b"BBox")
-            .ok()?
+            .lenient()?
+            .flatten()
             .as_deref()
-            .and_then(Rect::from_array)?;
-        let x_step = doc.resolve_key(d, b"XStep").ok()?.as_f64()?;
-        let y_step = doc.resolve_key(d, b"YStep").ok()?.as_f64()?;
-        if !x_step.is_finite() || !y_step.is_finite() || x_step == 0.0 || y_step == 0.0 {
-            return None;
-        }
+            .and_then(Rect::from_array)
+        else {
+            return Ok(Read::Unread("its /BBox cannot be read"));
+        };
+        let step = |key: &[u8]| -> Result<Option<f64>, InterpError> {
+            Ok(doc
+                .resolve_key(d, key)
+                .lenient()?
+                .and_then(|value| value.as_f64())
+                .filter(|step| step.is_finite() && *step != 0.0))
+        };
+        let (Some(x_step), Some(y_step)) = (step(b"XStep")?, step(b"YStep")?) else {
+            return Ok(Read::Unread("its /XStep or /YStep cannot be read"));
+        };
         let colored = d.get_i64(b"PaintType") != Some(2);
         let color = (!colored).then(|| {
             material.space.pattern_base().map_or([0.0; 3], |s| {
@@ -725,11 +797,12 @@ impl<'r, 'd> Engine<'r, 'd> {
             state.stroke = state.fill.clone();
         }
         let mut resources = self.resources.clone();
-        if let Some(r) = d
-            .get(b"Resources")
-            .and_then(|o| self.run.doc.resolve_dict(o).ok().flatten())
-        {
-            resources.push(r);
+        if let Some(r) = d.get(b"Resources") {
+            match doc.resolve_dict(r).lenient()? {
+                Some(Some(r)) => resources.push(r),
+                Some(None) => {}
+                None => return Ok(Read::Unread("its /Resources cannot be read")),
+            }
         }
         let id = object.as_reference().unwrap_or(ObjRef::new(0, 0));
         let mut source = self.source.clone();
@@ -746,7 +819,7 @@ impl<'r, 'd> Engine<'r, 'd> {
             form: false,
             uncolored: !colored,
         };
-        Some(PatternDef::Tile(Arc::new(TileDef {
+        Ok(Read::Value(PatternDef::Tile(Arc::new(TileDef {
             content,
             matrix,
             bbox,
@@ -755,7 +828,7 @@ impl<'r, 'd> Engine<'r, 'd> {
             colored,
             color,
             key: PAINT_ID.fetch_add(1, Ordering::Relaxed),
-        })))
+        }))))
     }
 
     fn stream(
@@ -764,6 +837,7 @@ impl<'r, 'd> Engine<'r, 'd> {
         id: Option<ObjRef>,
         device: &mut dyn Device,
     ) -> Result<(), InterpError> {
+        self.run.whole_so_far()?;
         let cached = id.and_then(|id| self.run.cache.contents.borrow().get(&id).cloned());
         let ops = if let Some(ops) = cached {
             ops
@@ -936,7 +1010,10 @@ impl<'r, 'd> Engine<'r, 'd> {
             b"Tf" => {
                 if let Some(name) = a.first().and_then(Object::as_name) {
                     let o = self.resource(b"Font", name).unwrap_or(Object::Null);
-                    let f = self.run.font(&o, self.resources());
+                    let LoadedFont { font: f, unread } = self.run.font(&o, self.resources())?;
+                    if let Some(reason) = unread {
+                        self.unread(device, "font", o.as_reference(), &reason);
+                    }
                     self.state.text.font = Some(if self.type3_fonts.contains(&f.id()) {
                         Arc::new(font::fallback(FONT_ID.fetch_add(1, Ordering::Relaxed)))
                     } else {
@@ -1033,14 +1110,20 @@ impl<'r, 'd> Engine<'r, 'd> {
                         })
                         .flatten();
                     let pattern = match named {
-                        Some(o) => self.pattern(
+                        Some(o) => match self.pattern(
                             &o,
                             if stroke {
                                 &self.state.stroke
                             } else {
                                 &self.state.fill
                             },
-                        )?,
+                        )? {
+                            Read::Value(pattern) => Some(pattern),
+                            Read::Unread(reason) => {
+                                self.unread(device, "pattern", o.as_reference(), reason);
+                                None
+                            }
+                        },
                         None => None,
                     };
                     if stroke {
@@ -1055,7 +1138,7 @@ impl<'r, 'd> Engine<'r, 'd> {
                     && let Some(o) = self.resource(b"ExtGState", name)
                     && let Some(d) = self.run.doc.resolve_dict(&o)?
                 {
-                    self.extgstate(&d);
+                    self.extgstate(&d, device)?;
                 }
             }
             b"Do" => {
@@ -1076,10 +1159,7 @@ impl<'r, 'd> Engine<'r, 'd> {
                             None,
                             device,
                         ),
-                        Some(b"Image") => {
-                            self.image(o.as_reference(), s, device);
-                            Ok(())
-                        }
+                        Some(b"Image") => self.image(o.as_reference(), s, device),
                         _ => Ok(()),
                     };
                     self.hidden -= hidden;
@@ -1088,7 +1168,7 @@ impl<'r, 'd> Engine<'r, 'd> {
             }
             b"BI" => {
                 if let Some(Object::Stream(s)) = a.first() {
-                    self.image(None, s.clone(), device);
+                    self.image(None, s.clone(), device)?;
                 }
             }
             b"BMC" | b"BDC" => {
@@ -1146,19 +1226,26 @@ impl<'r, 'd> Engine<'r, 'd> {
                         .first()
                         .and_then(Object::as_name)
                         .and_then(|n| self.resource(b"Shading", n))
-                    && let Some(shading) = self.run.shading(&o, self.resources())?
                 {
-                    self.with_mask(|soft_mask| {
-                        device.fill_shading(&ShadingEvent {
-                            shading: &shading,
-                            matrix: self.state.ctm,
-                            alpha: self.state.fill.alpha,
-                            blend: self.state.blend,
-                            alpha_is_shape: self.state.alpha_is_shape,
-                            soft_mask,
-                            source: &self.source,
-                        })
-                    });
+                    match self.run.shading(&o, self.resources())? {
+                        Some(shading) => self.with_mask(|soft_mask| {
+                            device.fill_shading(&ShadingEvent {
+                                shading: &shading,
+                                matrix: self.state.ctm,
+                                alpha: self.state.fill.alpha,
+                                blend: self.state.blend,
+                                alpha_is_shape: self.state.alpha_is_shape,
+                                soft_mask,
+                                source: &self.source,
+                            })
+                        }),
+                        None => self.unread(
+                            device,
+                            "shading",
+                            o.as_reference(),
+                            "it is not a shading this reader can draw",
+                        ),
+                    }
                 }
             }
             b"ri" => {
@@ -1386,8 +1473,17 @@ impl<'r, 'd> Engine<'r, 'd> {
             && let Some(t3) = &font.type3
         {
             for glyph in &glyphs {
-                if let Some(proc) = t3.procs.get(glyph.gid as usize).and_then(Option::as_ref) {
-                    self.type3_glyph(&font, glyph, proc, device)?;
+                let Some(proc) = t3.procs.get(glyph.gid as usize).and_then(Option::as_ref) else {
+                    continue;
+                };
+                match &proc.stream {
+                    Some(stream) => self.type3_glyph(&font, glyph, proc.object, stream, device)?,
+                    None => self.unread(
+                        device,
+                        "glyph procedure",
+                        (proc.object.num != 0).then_some(proc.object),
+                        "its /CharProcs entry is not a stream",
+                    ),
                 }
             }
         }
@@ -1398,7 +1494,8 @@ impl<'r, 'd> Engine<'r, 'd> {
         &mut self,
         font: &PdfFont,
         glyph: &Glyph,
-        proc: &font::CharProc,
+        object: ObjRef,
+        stream: &Stream,
         device: &mut dyn Device,
     ) -> Result<(), InterpError> {
         nesting("Type 3 glyphs")?;
@@ -1431,15 +1528,11 @@ impl<'r, 'd> Engine<'r, 'd> {
         self.base_ctm = matrix;
         self.state.ctm = matrix;
         self.state.text.font = None;
-        self.source.source = ContentSource::CharProc(proc.object);
+        self.source.source = ContentSource::CharProc(object);
         self.source.glyph = Some(glyph.pos);
         self.resources.push(t3.resources.clone());
         self.type3_fonts.push(font.id());
-        let result = self.stream(
-            &proc.stream,
-            (proc.object.num != 0).then_some(proc.object),
-            device,
-        );
+        let result = self.stream(stream, (object.num != 0).then_some(object), device);
         self.type3_fonts.pop();
         self.resources.pop();
         while self.marks.len() > marks {
@@ -1462,9 +1555,14 @@ impl<'r, 'd> Engine<'r, 'd> {
         result
     }
 
-    fn image(&self, id: Option<ObjRef>, stream: Stream, device: &mut dyn Device) {
+    fn image(
+        &self,
+        id: Option<ObjRef>,
+        stream: Stream,
+        device: &mut dyn Device,
+    ) -> Result<(), InterpError> {
         if self.hidden != 0 {
-            return;
+            return Ok(());
         }
         // pdf_show_image_imp: the image's own /Intent replaces the fill's.
         let mut params = self.state.params;
@@ -1484,8 +1582,13 @@ impl<'r, 'd> Engine<'r, 'd> {
                 params,
                 defaults,
             };
-            let Ok(image) = PdfImage::load(context, id, stream) else {
-                return;
+            let image = match PdfImage::load(context, id, stream) {
+                Ok(image) => image,
+                Err(error) if error.is_fatal() => return Err(error),
+                Err(error) => {
+                    self.unread(device, "image", id, &error.to_string());
+                    return Ok(());
+                }
             };
             let image = Arc::new(image);
             if let Some(key) = key {
@@ -1523,6 +1626,7 @@ impl<'r, 'd> Engine<'r, 'd> {
                 })
             });
         }
+        Ok(())
     }
 
     fn form(
@@ -1665,9 +1769,14 @@ impl<'r, 'd> Engine<'r, 'd> {
         result
     }
 
-    fn extgstate(&mut self, d: &Dict) {
+    fn extgstate(&mut self, d: &Dict, device: &mut dyn Device) -> Result<(), InterpError> {
         for (key, value) in d.iter() {
-            let value = self.run.doc.resolve(value).unwrap_or(Object::Null);
+            let value = self
+                .run
+                .doc
+                .resolve(value)
+                .lenient()?
+                .unwrap_or(Object::Null);
             let num = value.as_f64().unwrap_or(0.0);
             match key.as_bytes() {
                 b"LW" => self.state.style.width = num.abs(),
@@ -1704,7 +1813,20 @@ impl<'r, 'd> Engine<'r, 'd> {
                 b"CA" => self.state.stroke.alpha = num.clamp(0.0, 1.0) as f32,
                 b"ca" => self.state.fill.alpha = num.clamp(0.0, 1.0) as f32,
                 b"AIS" => self.state.alpha_is_shape = value.as_bool().unwrap_or(false),
-                b"SMask" => self.state.soft_mask = self.load_mask(&value),
+                b"SMask" => {
+                    self.state.soft_mask = match self.load_mask(&value)? {
+                        Read::Value(mask) => mask,
+                        Read::Unread(reason) => {
+                            self.unread(
+                                device,
+                                "soft mask",
+                                d.get(b"SMask").and_then(Object::as_reference),
+                                reason,
+                            );
+                            None
+                        }
+                    }
+                }
                 b"RI" => {
                     if let Some(name) = value.as_name() {
                         self.state.params.intent = RenderingIntent::from_pdf_name(name);
@@ -1725,7 +1847,11 @@ impl<'r, 'd> Engine<'r, 'd> {
                     if let Some(a) = value.as_array()
                         && let Some(o) = a.first()
                     {
-                        self.state.text.font = Some(self.run.font(o, self.resources()));
+                        let LoadedFont { font, unread } = self.run.font(o, self.resources())?;
+                        if let Some(reason) = unread {
+                            self.unread(device, "font", o.as_reference(), &reason);
+                        }
+                        self.state.text.font = Some(font);
                         self.state.text.size =
                             a.get(1).and_then(Object::as_f64).unwrap_or(0.0) as f32;
                     }
@@ -1733,27 +1859,40 @@ impl<'r, 'd> Engine<'r, 'd> {
                 _ => {}
             }
         }
+        Ok(())
     }
 
-    fn load_mask(&self, value: &Object) -> Option<Arc<MaskDef>> {
-        let d = value.as_dict()?;
-        let object = d.get(b"G")?;
-        let stream = self.run.doc.resolve_stream(object).ok()??;
+    /// The soft mask an ExtGState's `/SMask` sets: none for `/None`.
+    fn load_mask(&self, value: &Object) -> Result<Read<Option<Arc<MaskDef>>>, InterpError> {
+        let Some(d) = value.as_dict() else {
+            return Ok(Read::Value(None));
+        };
         let doc = self.run.doc;
-        let matrix = doc
-            .resolve_numbers(&stream.dict, b"Matrix")
-            .ok()?
+        let object = d.get(b"G").cloned().unwrap_or(Object::Null);
+        let Some(Some(stream)) = doc.resolve_stream(&object).lenient()? else {
+            return Ok(Read::Unread("its /G group cannot be read"));
+        };
+        let Some(matrix) = doc.resolve_numbers(&stream.dict, b"Matrix").lenient()? else {
+            return Ok(Read::Unread("its group's /Matrix cannot be read"));
+        };
+        let matrix = matrix
             .as_deref()
             .and_then(Matrix::from_array)
             .unwrap_or(Matrix::IDENTITY)
             .concat(&self.state.ctm);
-        let bbox = doc
+        let Some(bbox) = doc
             .resolve_numbers(&stream.dict, b"BBox")
-            .ok()?
+            .lenient()?
+            .flatten()
             .as_deref()
-            .and_then(Rect::from_array)?
-            .transform(&matrix);
-        let group = self.run.doc.resolve_key(&stream.dict, b"Group").ok()?;
+            .and_then(Rect::from_array)
+        else {
+            return Ok(Read::Unread("its group's /BBox cannot be read"));
+        };
+        let bbox = bbox.transform(&matrix);
+        let Some(group) = doc.resolve_key(&stream.dict, b"Group").lenient()? else {
+            return Ok(Read::Unread("its group's /Group cannot be read"));
+        };
         let space = group
             .as_dict()
             .and_then(|g| g.get(b"CS"))
@@ -1802,7 +1941,7 @@ impl<'r, 'd> Engine<'r, 'd> {
             form: true,
             uncolored: false,
         };
-        Some(Arc::new(MaskDef {
+        Ok(Read::Value(Some(Arc::new(MaskDef {
             content,
             luminosity: d.get_name(b"S") == Some(b"Luminosity"),
             backdrop: self
@@ -1812,7 +1951,7 @@ impl<'r, 'd> Engine<'r, 'd> {
             transfer,
             bbox,
             key: PAINT_ID.fetch_add(1, Ordering::Relaxed),
-        }))
+        }))))
     }
 }
 

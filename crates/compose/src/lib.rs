@@ -138,7 +138,7 @@ fn utf8_error(bytes: &[u8], error: &Utf8Error) -> GoatError {
 
 /// `Path.read_text(encoding="utf-8")`: strict UTF-8 with universal newlines.
 fn read_text(path: &Path) -> Result<String, GoatError> {
-    let bytes = std::fs::read(path).map_err(|error| GoatError::os(&error, path))?;
+    let bytes = pdf_host::file::read(path).map_err(|error| GoatError::os(&error, path))?;
     let text = std::str::from_utf8(&bytes).map_err(|error| utf8_error(&bytes, &error))?;
     Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
@@ -181,7 +181,7 @@ fn from_html(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, Goat
     let src = paths::resolve(required::<String>(matches, "file")?)?;
     let default_out = with_pdf_suffix(&src);
     let out = paths::new_output(output_arg(matches, &default_out)?)?;
-    let bytes = std::fs::read(&src).map_err(|error| GoatError::os(&error, &src))?;
+    let bytes = pdf_host::file::read(&src).map_err(|error| GoatError::os(&error, &src))?;
     let text = String::from_utf8_lossy(&bytes);
     let base = src.parent().unwrap_or(Path::new("/"));
     let pdf = html::render(&text, base)?;

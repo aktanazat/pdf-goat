@@ -281,8 +281,8 @@ fn load(
         defaults,
     } = context;
     if object.is_some_and(|id| masking.contains(&id)) {
-        return Err(InterpError::Limit(
-            "an image's masks come back to the image".into(),
+        return Err(InterpError::invalid(
+            "an image's masks come back to the image",
         ));
     }
     pdf_host::stack::check()
@@ -429,7 +429,7 @@ fn load(
                 sample_bits = 1;
                 components = 1;
             }
-            _ => return Err(InterpError::Limit("unsupported image filter".into())),
+            _ => return Err(InterpError::unsupported("unsupported image filter")),
         }
     }
     // How many samples there may be is up to the memory available: unpacking checks it.
@@ -439,8 +439,8 @@ fn load(
         || components == 0
         || components > MAX_COLORANTS
     {
-        return Err(InterpError::Limit(
-            "image dimensions or samples are invalid".into(),
+        return Err(InterpError::invalid(
+            "image dimensions or samples are invalid",
         ));
     }
     let samples =
@@ -521,7 +521,10 @@ fn load(
     })
 }
 fn codec(e: pdf_codec::CodecError) -> InterpError {
-    InterpError::Limit(e.to_string())
+    match e {
+        pdf_codec::CodecError::Limit { .. } => InterpError::Limit(e.to_string()),
+        _ => InterpError::invalid(e.to_string()),
+    }
 }
 fn byte(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8

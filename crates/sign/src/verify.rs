@@ -788,41 +788,116 @@ fn review(
     policy: &Policy,
 ) -> Result<Level, String> {
     let mut level = Level::None;
-    let mut old = load_revision(data, chain, signed_revision)?;
+    // One document moved on a revision at a time: loading each revision afresh read every
+    // older section again, so a file of many revisions took time growing with their square.
+    let mut doc = Document::load_revision(
+        data.to_vec(),
+        chain.sections[signed_revision].declared_offset,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut fresh = BTreeSet::new();
     for index in signed_revision + 1..chain.sections.len() {
-        let new = load_revision(data, chain, index)?;
-        let fresh: BTreeSet<u32> = chain.sections[signed_revision + 1..=index]
-            .iter()
-            .flat_map(|s| s.defined.iter().map(|id| id.num))
-            .collect();
+        let section = &chain.sections[index];
+        fresh.extend(section.defined.iter().map(|id| id.num));
+        let old = Before::read(&doc, section)?;
+        doc.advance(section.declared_offset)
+            .map_err(|e| e.to_string())?;
         let revision = RevisionDiff {
             old: &old,
-            new: &new,
+            new: &doc,
             index,
             chain,
-            fresh,
+            fresh: &fresh,
             policy,
         };
         level = level.max(revision.apply()?);
-        old = new;
     }
     Ok(level)
 }
 
-fn load_revision(data: &[u8], chain: &Chain, index: usize) -> Result<Document, String> {
-    let end = chain
-        .revision_end(data, index)
-        .ok_or("revision has no %%EOF")?;
-    Document::load(data[..end].to_vec()).map_err(|e| e.to_string())
+fn annot_refs(doc: &Document, page: &Dict) -> Result<BTreeSet<u32>, String> {
+    let Some(annots) = page.get(b"Annots") else {
+        return Ok(BTreeSet::new());
+    };
+    let items = doc
+        .resolve_array(annots)
+        .map_err(|e| e.to_string())?
+        .ok_or("Not an array object")?;
+    items
+        .iter()
+        .map(|item| {
+            item.as_reference()
+                .map(|id| id.num)
+                .ok_or_else(|| "Array contains direct objects".to_owned())
+        })
+        .collect()
+}
+
+/// What a revision's diff reads of the revision before it, taken before the document moves on.
+struct Before {
+    /// Each object the next section defines, when this revision has it.
+    objects: BTreeMap<u32, Option<Object>>,
+    info: Option<ObjRef>,
+    root: ObjRef,
+    catalog: Dict,
+    form: Option<Dict>,
+    fields: Vec<Field>,
+    pages: Result<Vec<ObjRef>, String>,
+    /// Each page's dictionary and the annotations it lists.
+    page_annots: BTreeMap<u32, (Dict, Result<BTreeSet<u32>, String>)>,
+    xref_size: u32,
+}
+
+impl Before {
+    fn read(doc: &Document, next: &crate::xref::Section) -> Result<Before, String> {
+        let objects = next
+            .defined
+            .iter()
+            .map(|id| {
+                let id = ObjRef::new(id.num, 0);
+                let object = doc.has_object(id).then(|| doc.get(id).ok()).flatten();
+                (id.num, object)
+            })
+            .collect();
+        let catalog = doc.catalog().map_err(|e| e.to_string())?;
+        let form = catalog
+            .get(b"AcroForm")
+            .map(|f| doc.resolve_dict(f))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .flatten();
+        let pages = doc.page_refs().map_err(|e| e.to_string());
+        let mut page_annots = BTreeMap::new();
+        for &page in pages.iter().flatten() {
+            let dict = doc
+                .get(page)
+                .ok()
+                .and_then(|p| p.as_dict().cloned())
+                .unwrap_or_default();
+            let annots = annot_refs(doc, &dict);
+            page_annots.insert(page.num, (dict, annots));
+        }
+        Ok(Before {
+            objects,
+            info: doc.trailer().get_ref(b"Info"),
+            root: doc.catalog_ref().map_err(|e| e.to_string())?,
+            catalog,
+            form,
+            fields: list_fields(doc)?,
+            pages,
+            page_annots,
+            xref_size: doc.xref_size(),
+        })
+    }
 }
 
 struct RevisionDiff<'a> {
-    old: &'a Document,
+    old: &'a Before,
     new: &'a Document,
     index: usize,
     chain: &'a Chain,
     /// Objects introduced after the signed revision, up to and including this one.
-    fresh: BTreeSet<u32>,
+    fresh: &'a BTreeSet<u32>,
     /// The DocMDP permission and field lock of the signature under review.
     policy: &'a Policy,
 }
@@ -844,8 +919,9 @@ impl RevisionDiff<'_> {
         }
         // Identical overrides carry no change.
         for &num in &new_xrefs {
-            let id = ObjRef::new(num, 0);
-            if self.old.has_object(id) && self.old.get(id).ok() == self.new.get(id).ok() {
+            if let Some(Some(old)) = self.old.objects.get(&num)
+                && self.new.get(ObjRef::new(num, 0)).ok().as_ref() == Some(old)
+            {
                 explain(num, Level::None);
             }
         }
@@ -858,20 +934,19 @@ impl RevisionDiff<'_> {
             }
         }
         if let Some(info) = self.new.trailer().get_ref(b"Info") {
-            let old_info = self.old.trailer().get_ref(b"Info");
+            let old_info = self.old.info;
             if self.ref_allowed(old_info, info) {
                 explain(info.num, Level::LtaUpdates);
             }
         }
         // The catalog.
-        let old_root = self.old.catalog_ref().map_err(|e| e.to_string())?;
         let new_root = self.new.catalog_ref().map_err(|e| e.to_string())?;
-        if old_root != new_root {
+        if self.old.root != new_root {
             return Err("Root reference changed".to_owned());
         }
-        let old_catalog = self.old.catalog().map_err(|e| e.to_string())?;
+        let old_catalog = &self.old.catalog;
         let new_catalog = self.new.catalog().map_err(|e| e.to_string())?;
-        compare_dicts(&old_catalog, &new_catalog, CATALOG_MODIFIABLE)?;
+        compare_dicts(old_catalog, &new_catalog, CATALOG_MODIFIABLE)?;
         explain(new_root.num, Level::LtaUpdates);
         for key in [b"Metadata".as_slice(), b"Extensions", b"MarkInfo", b"DSS"] {
             if let Some(new_ref) = new_catalog.get_ref(key)
@@ -886,12 +961,7 @@ impl RevisionDiff<'_> {
         // The form.
         let old_form = old_catalog.get(b"AcroForm").cloned();
         let new_form = new_catalog.get(b"AcroForm").cloned();
-        let old_form_dict = old_form
-            .as_ref()
-            .map(|f| self.old.resolve_dict(f))
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .flatten();
+        let old_form_dict = self.old.form.clone();
         let new_form_dict = new_form
             .as_ref()
             .map(|f| self.new.resolve_dict(f))
@@ -928,7 +998,7 @@ impl RevisionDiff<'_> {
             return Err("/AcroForm is not a dictionary".to_owned());
         }
         // Fields.
-        let old_fields = list_fields(self.old)?;
+        let old_fields = &self.old.fields;
         let new_fields = list_fields(self.new)?;
         let old_by_name: BTreeMap<&str, &Field> =
             old_fields.iter().map(|f| (f.name.as_str(), f)).collect();
@@ -1072,26 +1142,26 @@ impl RevisionDiff<'_> {
         }
         // Page annotations: only new signature widgets may be added.
         if !new_widgets.is_empty() {
-            let old_pages = self.old.page_refs().map_err(|e| e.to_string())?;
+            let old_pages = self.old.pages.clone()?;
             let new_pages = self.new.page_refs().map_err(|e| e.to_string())?;
             if old_pages != new_pages {
                 return Err("Unexpected change to page tree structure.".to_owned());
             }
             for page_ref in new_pages {
-                let old_page = self
+                let (old_page, old_annots) = self
                     .old
-                    .get(page_ref)
-                    .ok()
-                    .and_then(|p| p.as_dict().cloned())
-                    .unwrap_or_default();
+                    .page_annots
+                    .get(&page_ref.num)
+                    .cloned()
+                    .unwrap_or_else(|| (Dict::new(), Ok(BTreeSet::new())));
+                let old_annots = old_annots?;
                 let new_page = self
                     .new
                     .get(page_ref)
                     .ok()
                     .and_then(|p| p.as_dict().cloned())
                     .unwrap_or_default();
-                let old_annots = self.annot_refs(self.old, &old_page)?;
-                let new_annots = self.annot_refs(self.new, &new_page)?;
+                let new_annots = annot_refs(self.new, &new_page)?;
                 if old_annots == new_annots {
                     continue;
                 }
@@ -1162,7 +1232,7 @@ impl RevisionDiff<'_> {
     /// `safe_whitelist`: the same reference as before, or a number the old revision could
     /// not have assigned.
     fn ref_allowed(&self, old: Option<ObjRef>, new: ObjRef) -> bool {
-        old == Some(new) || new.num >= self.old.xref_size()
+        old == Some(new) || new.num >= self.old.xref_size
     }
 
     /// `collect_dependencies(obj, since_revision)`: fresh objects reachable from `value`.
@@ -1208,24 +1278,6 @@ impl RevisionDiff<'_> {
             }
         }
         seen
-    }
-
-    fn annot_refs(&self, doc: &Document, page: &Dict) -> Result<BTreeSet<u32>, String> {
-        let Some(annots) = page.get(b"Annots") else {
-            return Ok(BTreeSet::new());
-        };
-        let items = doc
-            .resolve_array(annots)
-            .map_err(|e| e.to_string())?
-            .ok_or("Not an array object")?;
-        items
-            .iter()
-            .map(|item| {
-                item.as_reference()
-                    .map(|id| id.num)
-                    .ok_or_else(|| "Array contains direct objects".to_owned())
-            })
-            .collect()
     }
 
     /// `is_field_visible`: the field's own widget or any kid has a rectangle with area.

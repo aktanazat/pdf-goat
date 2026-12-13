@@ -158,13 +158,13 @@ impl Document {
     /// Read and open the file at `path`, trying the empty user password when
     /// it is encrypted.
     pub fn open(path: impl AsRef<Path>) -> Result<Document> {
-        Document::load(std::fs::read(path)?)
+        Document::load(pdf_host::file::read(path.as_ref())?)
     }
 
     /// [`Document::open`] trying `password` first, then the empty password.
     /// Fails with [`Error::WrongPassword`] when neither opens the file.
     pub fn open_with_password(path: impl AsRef<Path>, password: &[u8]) -> Result<Document> {
-        Document::load_with_password(std::fs::read(path)?, password)
+        Document::load_with_password(pdf_host::file::read(path.as_ref())?, password)
     }
 
     /// Open a document held in memory. An encrypted document that the empty
@@ -209,6 +209,80 @@ impl Document {
             doc.catalog()?;
         }
         Ok(doc)
+    }
+
+    /// The document as it stood at the revision whose newest cross-reference section starts at
+    /// byte `startxref` of `data`: that section and those it follows by `/Prev`. Each revision
+    /// of a file can then be read in turn with [`Document::advance`], one section each, where
+    /// loading each one's bytes afresh reads every older section again.
+    ///
+    /// Fails where [`Document::load`] would rebuild a broken table: a revision is only what
+    /// its sections say.
+    pub fn load_revision(data: Vec<u8>, startxref: usize) -> Result<Document> {
+        let (header_offset, version) = parse_header(&data);
+        let data = Arc::new(data);
+        let mut doc = Document::empty(Arc::clone(&data), version);
+        let chain = read_chain_from(&data, header_offset, startxref)?;
+        if chain.incomplete {
+            return Err(Error::invalid(
+                "an older cross-reference section cannot be read",
+            ));
+        }
+        doc.xref = chain.entries;
+        doc.trailer = chain.trailer;
+        doc.xref_kind = chain.kind;
+        doc.startxref = Some(startxref);
+        if doc.fix_offsets(header_offset) {
+            return Err(Error::invalid(
+                "a cross-reference entry points at no object",
+            ));
+        }
+        doc.xref.remove(&0);
+        doc.update_next_num();
+        doc.setup_security(None)?;
+        if !doc.needs_password() {
+            doc.catalog()?;
+        }
+        Ok(doc)
+    }
+
+    /// Moves a document from [`Document::load_revision`] on to the revision whose
+    /// cross-reference section starts at byte `startxref`: its entries and trailer keys
+    /// replace the older ones.
+    pub fn advance(&mut self, startxref: usize) -> Result<()> {
+        let (header_offset, _) = parse_header(&self.data);
+        let section = read_section(&self.data, startxref, header_offset)?;
+        let cache = self.cache.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for (num, mut entry) in section.entries {
+            if num == 0 {
+                continue;
+            }
+            if let XrefEntry::Offset { offset, .. } = &mut entry
+                && header_number(&self.data, *offset) != Some(num)
+            {
+                if header_offset > 0
+                    && header_number(&self.data, *offset + header_offset) == Some(num)
+                {
+                    *offset += header_offset;
+                } else {
+                    return Err(Error::invalid(
+                        "a cross-reference entry points at no object",
+                    ));
+                }
+            }
+            cache.remove(&num);
+            self.xref.insert(num, entry);
+        }
+        for (key, value) in section.trailer {
+            if is_trailer_key(&key) {
+                self.trailer.insert(key, value);
+            }
+        }
+        self.xref_kind = section.kind;
+        self.startxref = Some(startxref);
+        self.update_next_num();
+        self.invalidate_pages();
+        Ok(())
     }
 
     fn update_next_num(&mut self) {
@@ -1202,6 +1276,11 @@ fn find_startxref(data: &[u8]) -> Option<usize> {
 /// Read the newest section and follow `/Prev`; newer entries win.
 fn read_xref_chain(data: &Arc<Vec<u8>>, header_offset: usize) -> Result<Chain> {
     let startxref = find_startxref(data).ok_or_else(|| Error::invalid("no startxref"))?;
+    read_chain_from(data, header_offset, startxref)
+}
+
+/// Read the section at `startxref` and follow `/Prev`; newer entries win.
+fn read_chain_from(data: &Arc<Vec<u8>>, header_offset: usize, startxref: usize) -> Result<Chain> {
     let mut chain = Chain {
         entries: BTreeMap::new(),
         trailer: Dict::new(),
@@ -1242,7 +1321,15 @@ fn read_xref_chain(data: &Arc<Vec<u8>>, header_offset: usize) -> Result<Chain> {
     Ok(chain)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Cross-reference sections read on this thread.
+    static SECTIONS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn read_section(data: &Arc<Vec<u8>>, offset: usize, header_offset: usize) -> Result<Section> {
+    #[cfg(test)]
+    SECTIONS_READ.with(|read| read.set(read.get() + 1));
     let candidates = if header_offset > 0 {
         vec![offset, offset + header_offset]
     } else {
@@ -1528,4 +1615,67 @@ fn scan_file(data: &Arc<Vec<u8>>) -> Scan {
         }
     }
     scan
+}
+
+#[cfg(test)]
+mod revisions {
+    use super::{Document, SECTIONS_READ};
+    use crate::ObjRef;
+
+    /// A one-page file followed by `count` incremental updates, each rewriting object 5, and
+    /// the offset of each revision's cross-reference section, oldest first.
+    fn revised(count: usize) -> (Vec<u8>, Vec<usize>) {
+        let mut data = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (num, body) in [
+            (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"),
+            (4, "<< >>"),
+            (5, "(revision 0)"),
+        ] {
+            offsets.push(data.len());
+            data.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+        }
+        let mut sections = vec![data.len()];
+        data.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for offset in &offsets {
+            data.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        data.extend_from_slice(b"trailer\n<< /Size 6 /Root 1 0 R >>\n");
+        for revision in 1..=count {
+            let at = data.len();
+            data.extend_from_slice(format!("5 0 obj\n(revision {revision})\nendobj\n").as_bytes());
+            let prev = *sections.last().expect("a section");
+            sections.push(data.len());
+            data.extend_from_slice(
+                format!(
+                    "xref\n5 1\n{at:010} 00000 n \ntrailer\n<< /Size 6 /Root 1 0 R /Prev {prev} >>\n"
+                )
+                .as_bytes(),
+            );
+        }
+        let last = *sections.last().expect("a section");
+        data.extend_from_slice(format!("startxref\n{last}\n%%EOF\n").as_bytes());
+        (data, sections)
+    }
+
+    #[test]
+    fn reading_every_revision_in_turn_reads_each_section_once() {
+        // Loading each revision afresh read all the sections before it again: 500 revisions
+        // took 125,000 section reads, and twenty thousand took a minute to verify.
+        let (data, sections) = revised(500);
+        SECTIONS_READ.with(|read| read.set(0));
+        let mut doc = Document::load_revision(data, sections[0]).expect("first revision");
+        let text = |doc: &Document| doc.get(ObjRef::new(5, 0)).expect("object 5");
+        assert_eq!(text(&doc), crate::Object::string(b"revision 0".to_vec()));
+        for (revision, &section) in sections.iter().enumerate().skip(1) {
+            doc.advance(section).expect("next revision");
+            assert_eq!(
+                text(&doc),
+                crate::Object::string(format!("revision {revision}").into_bytes())
+            );
+        }
+        assert_eq!(SECTIONS_READ.with(std::cell::Cell::get), sections.len());
+    }
 }

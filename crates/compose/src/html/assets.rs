@@ -59,7 +59,7 @@ impl Assets {
         match url.scheme() {
             "file" => Some(Asset {
                 url: url.clone(),
-                bytes: read_whole(std::fs::File::open(url.to_file_path().ok()?).ok()?)?,
+                bytes: pdf_host::file::read(&url.to_file_path().ok()?).ok()?,
             }),
             "http" | "https" => {
                 let mut response = self.agent.get(url.as_str()).call().ok()?;
@@ -98,6 +98,14 @@ mod tests {
     use url::Url;
 
     use super::Assets;
+
+    #[test]
+    fn a_device_a_file_url_names_is_left_out_without_being_read() {
+        // /dev/zero has no length and no end: reading it used to fill memory.
+        let assets = Assets::new();
+        let base = Url::parse("file:///private/var/tmp/page.html").expect("base");
+        assert!(assets.fetch(&base, "file:///dev/zero").is_none());
+    }
 
     const HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n";
 

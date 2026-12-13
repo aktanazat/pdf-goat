@@ -890,7 +890,8 @@ fn attach(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatErr
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let data = std::fs::read(&attachment).map_err(|error| GoatError::os(&error, &attachment))?;
+    let data =
+        pdf_host::file::read(&attachment).map_err(|error| GoatError::os(&error, &attachment))?;
     embfile_add(&mut opened.doc, &name, data)?;
     doc::save(ctx, &opened.doc, &out, &doc::mupdf_save_options())?;
     let mut result = doc::result("attach", opened.inputs(), vec![out]);

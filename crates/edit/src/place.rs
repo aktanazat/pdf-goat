@@ -8,7 +8,6 @@
 //! colour it leaves set cannot move or hide the addition.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 
 use goat_common::GoatError;
@@ -467,7 +466,7 @@ fn face(spec: &str, face: Option<&str>) -> Result<Face, GoatError> {
     let lower = spec.to_ascii_lowercase();
     if spec.contains('/') || FONT_FILES.iter().any(|ext| lower.ends_with(ext)) {
         let path = resolve(spec)?;
-        let data = fs::read(&path).map_err(|e| GoatError::os(&e, &path))?;
+        let data = pdf_host::file::read(&path).map_err(|e| GoatError::os(&e, &path))?;
         let index = match face {
             Some(face) => collection_face(&data, &path, face)?,
             None => 0,

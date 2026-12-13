@@ -94,7 +94,7 @@ fn image_error(error: CodecError) -> GoatError {
 /// `_normalize_image`: Pillow opens the file, and modes RGBA, LA, and P are pasted onto
 /// white and saved as a PNG.
 fn normalize(path: &Path) -> Result<Normalized, GoatError> {
-    let data = std::fs::read(path).map_err(|error| GoatError::os(&error, path))?;
+    let data = pdf_host::file::read(path).map_err(|error| GoatError::os(&error, path))?;
     let unidentified = || {
         GoatError::exception(
             "UnidentifiedImageError",

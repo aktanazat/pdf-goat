@@ -11,6 +11,15 @@ pub enum FontError {
     Unsupported(&'static str),
     /// A bound on recursion depth, operand count, work or allocation size was hit.
     LimitExceeded(&'static str),
+    /// Glyph `glyph`'s charstring ran `operations` operations since it last drew or hinted:
+    /// more than `limit`, ten times the bytes of the charstring and every subroutine it reached.
+    /// Type 1 and Type 2 nest subroutines ten deep, so code that draws can run every byte at
+    /// every depth the formats allow and still have drawn; past that it only repeats itself.
+    Unproductive {
+        glyph: u32,
+        operations: u64,
+        limit: u64,
+    },
     /// A required table, entry or glyph is absent.
     Missing(&'static str),
     /// Reading a font file from disk failed.
@@ -24,6 +33,16 @@ impl fmt::Display for FontError {
             FontError::Malformed(what) => write!(f, "malformed font data: {what}"),
             FontError::Unsupported(what) => write!(f, "unsupported font feature: {what}"),
             FontError::LimitExceeded(what) => write!(f, "font limit exceeded: {what}"),
+            FontError::Unproductive {
+                glyph,
+                operations,
+                limit,
+            } => write!(
+                f,
+                "glyph {glyph} ran {operations} charstring operations without drawing or hinting; \
+                 its code, run at each of the ten subroutine levels the format allows, runs at \
+                 most {limit}"
+            ),
             FontError::Missing(what) => write!(f, "missing font data: {what}"),
             FontError::Io(msg) => write!(f, "font file error: {msg}"),
         }

@@ -35,10 +35,12 @@ impl<'a> ArithmeticDecoder<'a> {
         decoder
     }
 
-    /// Whether every byte of the data has been read: what it decodes now comes from the
-    /// 0xFF bytes the coder is extended with, not from the stream.
+    /// Whether every byte of the data has been read, up to its end or the marker that ends
+    /// it: what it decodes now comes from the 0xFF bytes the coder is extended with, not from
+    /// the stream.
     pub(crate) fn exhausted(&self) -> bool {
         self.base_pointer as usize >= self.data.len()
+            || (self.current_byte() == 0xff && self.next_byte() > 0x8f)
     }
 
     /// Feeds the registers that, with the contexts, decide everything it decodes next.
@@ -220,6 +222,12 @@ impl<'a> ArithmeticDecoder<'a> {
 pub(crate) struct ArithmeticDecoderContext(u8);
 
 impl ArithmeticDecoderContext {
+    /// The context's state index and MPS as stored.
+    #[inline(always)]
+    pub(crate) fn bits(self) -> u8 {
+        self.0
+    }
+
     #[inline(always)]
     pub(crate) fn index(self) -> u32 {
         (self.0 & 0x7F) as u32

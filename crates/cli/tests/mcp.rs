@@ -1,9 +1,10 @@
 //! `pdf-goat-mcp` driven over stdio the way an MCP client drives it. Expected results
 //! come from running the `pdf-goat` CLI itself on the same arguments.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -48,17 +49,6 @@ impl Scratch {
             .env("PDF_GOAT_HOME", self.home())
             .output()
             .expect("pdf-goat runs")
-    }
-
-    /// A FIFO nobody writes to: `pdf-goat info` on it blocks until it is stopped.
-    fn fifo(&self, name: &str) -> PathBuf {
-        let path = self.path(name);
-        let status = Command::new("mkfifo")
-            .arg(&path)
-            .status()
-            .expect("mkfifo runs");
-        assert!(status.success(), "mkfifo {}", path.display());
-        path
     }
 
     /// A copy of the server, in directory `name`, whose `pdf-goat` is [`STAND_IN`].
@@ -332,39 +322,6 @@ fn compact_len(value: &Value) -> usize {
 
 fn path_arg(path: &Path) -> String {
     path.to_str().expect("UTF-8 path").to_owned()
-}
-
-/// Opens `fifo` for writing once a reader holds it, which proves the reader started.
-fn open_when_read(fifo: &Path) -> File {
-    let deadline = Instant::now() + DEADLINE;
-    loop {
-        match OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(fifo)
-        {
-            Ok(file) => return file,
-            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
-                assert!(
-                    Instant::now() < deadline,
-                    "nothing opened {}",
-                    fifo.display()
-                );
-                thread::sleep(POLL);
-            }
-            Err(error) => panic!("open {}: {error}", fifo.display()),
-        }
-    }
-}
-
-/// Whether anything still holds the FIFO behind `writer` open for reading.
-fn still_read(writer: &mut File) -> bool {
-    match writer.write(b"x") {
-        Ok(_) => true,
-        Err(error) if error.kind() == ErrorKind::BrokenPipe => false,
-        Err(error) if error.kind() == ErrorKind::WouldBlock => true,
-        Err(error) => panic!("write to the FIFO: {error}"),
-    }
 }
 
 /// Whether process `pid` exists; a zombie nobody has reaped yet counts.
@@ -661,14 +618,25 @@ fn image_outputs_come_back_inline_up_to_four_of_at_most_5_mib() {
 
 #[test]
 fn cancelling_a_call_stops_its_pdf_goat_and_the_server_keeps_serving() {
+    // pdf-goat waits on an image a local server takes and never answers: a pipe in its place
+    // no longer serves, since pdf-goat reads only regular files.
     let scratch = Scratch::new();
-    let fifo = scratch.fifo("stuck.pdf");
+    let server = TcpListener::bind("127.0.0.1:0").expect("listen");
+    server.set_nonblocking(true).expect("nonblocking");
+    let port = server.local_addr().expect("address").port();
+    let page = scratch.path("stuck.html");
+    fs::write(
+        &page,
+        format!("<p>stuck</p><img src=\"http://127.0.0.1:{port}/stuck.png\">"),
+    )
+    .expect("page");
+    let out = scratch.path("stuck.pdf");
     let mut client = Client::start(&scratch.home());
     let id = client.start_request(
         "tools/call",
-        json!({ "name": "run", "arguments": { "command": "info", "args": [path_arg(&fifo)] } }),
+        json!({ "name": "run", "arguments": { "command": "from-html", "args": [path_arg(&page), "-o", path_arg(&out)] } }),
     );
-    let mut writer = open_when_read(&fifo);
+    let mut asked = accept_when_asked(&server);
 
     client.notify(
         "notifications/cancelled",
@@ -676,15 +644,45 @@ fn cancelling_a_call_stops_its_pdf_goat_and_the_server_keeps_serving() {
     );
 
     let deadline = Instant::now() + DEADLINE;
-    while still_read(&mut writer) {
+    while still_asking(&mut asked) {
         assert!(
             Instant::now() < deadline,
-            "pdf-goat still reads after the cancel"
+            "pdf-goat still waits after the cancel"
         );
-        thread::sleep(POLL);
     }
     let result = client.call("capabilities", json!({}));
     assert!(!result.is_error(), "{}", result.0);
+}
+
+/// The first connection to `server`, which proves the client started.
+fn accept_when_asked(server: &TcpListener) -> TcpStream {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        match server.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).expect("blocking");
+                stream.set_read_timeout(Some(POLL)).expect("timeout");
+                return stream;
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "nothing asked for the image");
+                thread::sleep(POLL);
+            }
+            Err(error) => panic!("accept: {error}"),
+        }
+    }
+}
+
+/// Whether the client behind `stream` still holds it open, waiting up to [`POLL`] to see.
+fn still_asking(stream: &mut TcpStream) -> bool {
+    let mut request = [0; 1024];
+    match stream.read(&mut request) {
+        Ok(0) => false,
+        Ok(_) => true,
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => true,
+        Err(error) if error.kind() == ErrorKind::ConnectionReset => false,
+        Err(error) => panic!("read the request: {error}"),
+    }
 }
 
 #[test]

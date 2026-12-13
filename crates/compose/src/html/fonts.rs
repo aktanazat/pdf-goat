@@ -159,7 +159,7 @@ fn is_condensed(name: &str) -> bool {
 /// Reads the usable faces of a font file: TrueType outlines, normal width. Faces are read
 /// one at a time, so a collection of any size holds one face beside the file.
 fn scan_faces(path: &str) -> Vec<FaceInfo> {
-    let Ok(data) = std::fs::read(path) else {
+    let Ok(data) = pdf_host::file::read(std::path::Path::new(path)) else {
         return Vec::new();
     };
     let usable = |index: u32, font: Font| {
@@ -272,7 +272,7 @@ impl Fonts {
         if let Some(&id) = self.loaded.get(&key) {
             return id;
         }
-        let font = std::fs::read(path)
+        let font = pdf_host::file::read(std::path::Path::new(path))
             .ok()
             .and_then(|data| Font::parse_face(data, index).ok());
         let id = font.and_then(|font| self.append_font(font));

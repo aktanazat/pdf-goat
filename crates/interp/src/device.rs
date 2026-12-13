@@ -71,6 +71,33 @@ pub trait Device {
     }
     fn begin_type3_glyph(&mut self, _event: &Type3GlyphEvent<'_>) {}
     fn end_type3_glyph(&mut self) {}
+    /// Content the run could not read, so drew nothing for, or drew with a stand-in font: a
+    /// damaged pattern, shading, image, font, glyph procedure or soft mask. A viewer goes on
+    /// without it; a device that must account for everything a page can show refuses to.
+    fn unread(&mut self, _event: &UnreadEvent<'_>) {}
+}
+
+/// Content [`Device::unread`] reports.
+#[derive(Clone, Copy, Debug)]
+pub struct UnreadEvent<'a> {
+    /// What it is: `pattern`, `shading`, `image`, `font`, `glyph procedure` or `soft mask`.
+    pub what: &'static str,
+    /// Its object, when it has one.
+    pub object: Option<ObjRef>,
+    /// Why it could not be read.
+    pub reason: &'a str,
+    /// The operation that used it.
+    pub source: &'a Provenance,
+}
+
+impl fmt::Display for UnreadEvent<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the {}", self.what)?;
+        if let Some(id) = self.object {
+            write!(f, " {} {} R", id.num, id.generation)?;
+        }
+        write!(f, " cannot be read: {}", self.reason)
+    }
 }
 
 /// The content stream an operation sits in.

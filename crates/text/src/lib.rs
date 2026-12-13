@@ -66,6 +66,10 @@ impl TextFlags {
     pub const PRESERVE_SPANS: u32 = 32;
     pub const MEDIABOX_CLIP: u32 = 64;
     pub const CID_FOR_UNKNOWN_UNICODE: u32 = 128;
+    /// Fail when the page draws content that cannot be read (a damaged font, pattern, image,
+    /// glyph procedure or soft mask), so the words are every word the page can show. Not a
+    /// PyMuPDF flag.
+    pub const ALL_CONTENT: u32 = 1 << 16;
 
     /// PyMuPDF `TEXTFLAGS_TEXT`.
     pub const TEXT: TextFlags = TextFlags(195);
@@ -217,7 +221,8 @@ pub struct FontInfo {
 #[derive(Debug)]
 pub enum TextError {
     Pdf(pdf_core::Error),
-    /// The interpreter stopped at a work bound.
+    /// The interpreter ran out of stack or memory, or the page draws content that cannot be
+    /// read and the extraction had to find every word.
     Interp(String),
     /// The document needs a password.
     Locked,
@@ -319,6 +324,14 @@ pub fn page_words(doc: &Document, index: usize) -> Result<WordColumns, TextError
         index,
         TextFlags::WORDS.without(TextFlags::PRESERVE_LIGATURES),
     )?;
+    Ok(word_columns(&page.words()))
+}
+
+/// [`page_words`], failing instead when the page draws content that cannot be read: a
+/// caller that must find every word the page can show, as redaction must, cannot pass over it.
+pub fn every_page_word(doc: &Document, index: usize) -> Result<WordColumns, TextError> {
+    let flags = TextFlags::WORDS.without(TextFlags::PRESERVE_LIGATURES);
+    let page = extract_page(doc, index, TextFlags(flags.0 | TextFlags::ALL_CONTENT))?;
     Ok(word_columns(&page.words()))
 }
 

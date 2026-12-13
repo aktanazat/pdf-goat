@@ -45,7 +45,7 @@ use pdf_font::{BaseEncoding, Encoding, Font, FontKind, Selection, ToUnicodeMap};
 use pdf_interp::{
     Brush, ContentSource, Device, FillEvent, FontSubtype, GlyphPos, GroupEvent, ImageEvent,
     ImageMaskEvent, InterpError, Interpreter, Paint, Path, PathEl, RunOptions, ShadingEvent,
-    SoftMask, StrokeEvent, TextRun,
+    SoftMask, StrokeEvent, TextRun, UnreadEvent,
 };
 
 use crate::EditError;
@@ -201,6 +201,12 @@ impl Usage<'_> {
 }
 
 impl Device for Usage<'_> {
+    /// Content that cannot be read may show glyphs this reading would miss.
+    fn unread(&mut self, event: &UnreadEvent<'_>) {
+        self.error
+            .get_or_insert_with(|| InterpError::Pdf(pdf_core::Error::Invalid(event.to_string())));
+    }
+
     fn fill_path(&mut self, _path: &Path, event: &FillEvent<'_>) {
         self.brush(&event.brush);
     }
@@ -609,6 +615,20 @@ fn font_parts(doc: &Document, font: ObjRef) -> Result<Option<Parts>, EditError> 
     }))
 }
 
+/// Whether two fonts turn the same codes into the same glyphs: the same kind of font with the
+/// same encoding, and for a Type 0 font the same CID to glyph map.
+fn same_codes(a: &Parts, b: &Parts) -> bool {
+    let cid_map = |parts: &Parts| {
+        parts
+            .descendant
+            .as_ref()
+            .and_then(|(_, descendant)| descendant.get(b"CIDToGIDMap").cloned())
+    };
+    a.font.get(b"Subtype") == b.font.get(b"Subtype")
+        && a.font.get(b"Encoding") == b.font.get(b"Encoding")
+        && cid_map(a) == cid_map(b)
+}
+
 /// The length of a subset tag (`ABCDEF+`) `name` starts with: 7, or 0 without one.
 fn tag_len(name: &[u8]) -> usize {
     if name.len() > 7 && name[6] == b'+' && name[..6].iter().all(u8::is_ascii_uppercase) {
@@ -796,9 +816,31 @@ pub(crate) fn forget(
     }
     rewrite_shows(doc, &reading.shows, &plans)?;
 
+    // Fonts that share an embedded program and read codes the same way: what leaves the
+    // program leaves each one's records too, the copies of a font dictionary a producer
+    // writes per page among them.
+    let mut peers: HashMap<ObjRef, BTreeSet<ObjRef>> = HashMap::new();
+    for (&(table, _), fonts) in &users {
+        if table != Table::Program {
+            continue;
+        }
+        for &font in fonts {
+            peers.entry(font).or_default().extend(
+                fonts
+                    .iter()
+                    .copied()
+                    .filter(|&peer| same_codes(&parts[&font], &parts[&peer])),
+            );
+        }
+    }
+
     // The records fonts that kept their numbering, and fonts sharing records with renumbered
     // ones, still name.
-    for (&(table, place), fonts) in &users {
+    for (&(table, place), named_by) in &users {
+        let mut fonts: BTreeSet<ObjRef> = named_by.iter().copied().collect();
+        for font in named_by {
+            fonts.extend(peers.get(font).into_iter().flatten().copied());
+        }
         if !fonts
             .iter()
             .any(|font| removed.contains_key(font) || plans.contains_key(font))
@@ -806,7 +848,7 @@ pub(crate) fn forget(
         {
             continue;
         }
-        let remaining: Vec<ObjRef> = fonts
+        let remaining: Vec<ObjRef> = named_by
             .iter()
             .copied()
             .filter(|font| !plans.contains_key(font))
@@ -819,7 +861,7 @@ pub(crate) fn forget(
         // font that left the record, showed.
         let (mut before, mut still, mut gone) =
             (Glyphs::default(), Glyphs::default(), Glyphs::default());
-        for font in fonts {
+        for font in &fonts {
             let shown = &reading.fonts.get(font).unwrap_or(&none).glyphs;
             before.add(shown);
             if plans.contains_key(font) {
@@ -857,6 +899,13 @@ pub(crate) fn forget(
             }
             (Table::CharProcs, _) => {
                 forget_char_procs(doc, place, &remaining, &parts, &before, &unused)?;
+                for &font in &remaining {
+                    if let Some(mut font_dict) = doc.resolve_dict(&Object::Reference(font))?
+                        && keep_used_resources(doc, &mut font_dict)?
+                    {
+                        doc.set(font, font_dict);
+                    }
+                }
             }
             (Table::Differences, _) => forget_differences(doc, place, subset, &before, &unused)?,
         }
@@ -1388,6 +1437,7 @@ fn renumber(
                 names.push((new, new_name));
             }
             font_dict.insert("CharProcs", Object::Dict(procs));
+            keep_used_resources(doc, &mut font_dict)?;
             if let Some(bbox) = type3_bbox(doc, &font_dict)? {
                 font_dict.insert("FontBBox", bbox);
             }
@@ -2006,6 +2056,63 @@ fn forget_char_procs(
         }
         Ok(true)
     })
+}
+
+/// A Type 3 font's `/Resources` with only what its glyph procedures still name, put in the
+/// font itself: an image, font, pattern, shading or graphics state that only removed glyphs
+/// drew goes with them. `true` when something went.
+fn keep_used_resources(doc: &Document, font_dict: &mut Dict) -> Result<bool, EditError> {
+    const NAMED_BY: [(&[u8], &[&[u8]]); 5] = [
+        (b"XObject", &[b"Do"]),
+        (b"Font", &[b"Tf"]),
+        (b"ExtGState", &[b"gs"]),
+        (b"Shading", &[b"sh"]),
+        (b"Pattern", &[b"scn", b"SCN"]),
+    ];
+    let Some(mut resources) = doc.resolve_key(font_dict, b"Resources")?.as_dict().cloned() else {
+        return Ok(false);
+    };
+    let procs = doc.resolve_key(font_dict, b"CharProcs")?;
+    let mut used: HashSet<(&[u8], Vec<u8>)> = HashSet::new();
+    for (_, procedure) in procs.as_dict().map(Dict::iter).into_iter().flatten() {
+        let Some(stream) = doc.resolve_stream(procedure)? else {
+            continue;
+        };
+        for op in parse_content(&doc.decode_stream(&stream)?.data)? {
+            for (kind, operators) in NAMED_BY {
+                if operators.contains(&op.operator.as_slice()) {
+                    used.extend(
+                        op.operands
+                            .iter()
+                            .filter_map(Object::as_name)
+                            .map(|name| (kind, name.to_vec())),
+                    );
+                }
+            }
+        }
+    }
+    let mut changed = false;
+    for (kind, _) in NAMED_BY {
+        let Some(mut entries) = doc.resolve_key(&resources, kind)?.as_dict().cloned() else {
+            continue;
+        };
+        let unused: Vec<Name> = entries
+            .keys()
+            .filter(|name| !used.contains(&(kind, name.as_bytes().to_vec())))
+            .cloned()
+            .collect();
+        for name in &unused {
+            entries.remove(name.as_bytes());
+        }
+        if !unused.is_empty() {
+            resources.insert(kind, Object::Dict(entries));
+            changed = true;
+        }
+    }
+    if changed {
+        font_dict.insert("Resources", Object::Dict(resources));
+    }
+    Ok(changed)
 }
 
 /// A simple font's `/Differences`, code to glyph name.

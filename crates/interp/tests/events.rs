@@ -771,3 +771,62 @@ fn a_fill_after_a_hundred_unknown_operators_is_painted() {
         vec![([1.0, 0.0, 0.0], Rect::new(0.0, 95.0, 5.0, 100.0))]
     );
 }
+
+/// Paints a tiling pattern by running its cell, as a renderer does.
+struct Tiles;
+impl Device for Tiles {
+    fn fill_path(&mut self, _path: &Path, event: &FillEvent<'_>) {
+        if let Paint::Tiling(tile) = event.brush.paint {
+            let _ = tile.run_cell(self);
+        }
+    }
+}
+
+#[test]
+fn a_run_that_ran_out_of_stack_anywhere_fails() {
+    // Three thousand tiling patterns, each filling its cell with the next. Loading the one at
+    // the depth where the stack ran out read it as "not a pattern", painted a plain colour, and
+    // the run succeeded as if the page were whole.
+    let pattern = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                   /BBox [0 0 10 10] /XStep 10 /YStep 10";
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        Vec::new(),
+        stream("", b"/Pattern cs /P scn 0 0 10 10 re f"),
+        stream(pattern, b"0 0 1 1 re f"),
+    ];
+    for _ in 0..3000 {
+        let inner = objects.len();
+        objects.push(stream(
+            &format!("{pattern} /Resources << /Pattern << /P {inner} 0 R >> >>"),
+            b"/Pattern cs /P scn 0 0 10 10 re f",
+        ));
+    }
+    objects[2] = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 4 0 R \
+         /Resources << /Pattern << /P {} 0 R >> >> >>",
+        objects.len()
+    )
+    .into_bytes();
+    let doc = file_of(&objects);
+    let error = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            run_page_contents(
+                &doc,
+                &doc.page(0).expect("page"),
+                &mut Tiles,
+                &RunOptions::default(),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .expect("thread")
+        .join()
+        .expect("no overflow")
+        .expect_err("a run cut short by the stack is not the page");
+    assert!(
+        error.contains("deeper than the thread's stack holds"),
+        "{error}"
+    );
+}

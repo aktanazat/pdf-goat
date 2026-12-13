@@ -1,10 +1,11 @@
 //! Type 1 font programs: PFA, PFB, and PDF `FontFile` streams, with eexec and charstring decryption.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use crate::charstring::NESTING;
 use crate::encoding::BaseEncoding;
 use crate::error::{FontError, Result};
-use crate::outline::{Outline, OutlineBuilder};
+use crate::outline::{Outline, OutlineBuilder, PathOp};
 use crate::ps::{Lexer, Token};
 
 pub(crate) const EEXEC_KEY: u16 = 55665;
@@ -381,7 +382,6 @@ impl Type1 {
             font: self,
             stack: Vec::new(),
             results: Vec::new(),
-            b: OutlineBuilder::new(),
             x: 0.0,
             y: 0.0,
             lsb: 0.0,
@@ -389,10 +389,31 @@ impl Type1 {
             flex: None,
             seac: None,
             calls: Vec::new(),
+            frames: vec![Frame::default()],
+            effects: Vec::new(),
+            memo: HashMap::new(),
+            recorded: 0,
+            glyph: u32::from(gid),
+            code: code.len() as u64,
+            reached: HashSet::new(),
+            quiet: 0,
+            #[cfg(test)]
+            loudest: 0.0,
         };
         m.exec(code)?;
+        #[cfg(test)]
+        crate::charstring::QUIETEST.with(|quietest| quietest.set(quietest.get().max(m.loudest)));
+        let steps = m.frames.pop().unwrap_or_default().steps;
+        // Each step draws at most two segments: a move can close the contour before it.
+        let segments = steps
+            .iter()
+            .fold(0_u64, |sum, step| sum.saturating_add(m.segments(step)));
+        pdf_host::memory::check_items(segments.saturating_mul(2), size_of::<PathOp>() as u64)
+            .map_err(|_| {
+                FontError::LimitExceeded("Type 1 glyph outline larger than the memory available")
+            })?;
         let width = m.width;
-        let mut outline = m.b.finish()?;
+        let mut outline = m.draw(&steps)?;
         if let Some(s) = m.seac
             && allow_seac
         {
@@ -433,6 +454,7 @@ fn read_number_array(lx: &mut Lexer<'_>) -> Vec<f64> {
     out
 }
 
+#[derive(Clone, Copy)]
 struct SeacArgs {
     asb: f64,
     adx: f64,
@@ -441,12 +463,71 @@ struct SeacArgs {
     achar: f64,
 }
 
+/// One thing a charstring does to the outline.
+enum Step {
+    Move(f64, f64),
+    Line(f64, f64),
+    Curve([f64; 6]),
+    Close,
+    /// `hsbw`, `sbw` or `setcurrentpoint` puts the pen at a place.
+    Point(f64, f64),
+    /// A flex's two curves, through the points it collected.
+    Flex([(f64, f64); 6]),
+    /// Everything the subroutine call recorded as this effect did.
+    Call(usize),
+}
+
+/// The steps a charstring or subroutine records while it runs.
+#[derive(Default)]
+struct Frame {
+    steps: Vec<Step>,
+    /// Whether it drew or hinted, itself or through its calls.
+    output: bool,
+    /// Whether it read or set where the pen is (flex, `hsbw`, `sbw`, `setcurrentpoint`).
+    placed: bool,
+}
+
+/// What a subroutine call did from the state it started in.
+struct Effect {
+    steps: Vec<Step>,
+    /// Segments its steps draw, with those of the calls among them.
+    segments: u64,
+    output: bool,
+    /// Where the pen was when it ran, for an effect that read or set where the pen is: it
+    /// replays only from there.
+    placed: Option<(u64, u64)>,
+    exit: Exit,
+}
+
+/// The state a subroutine call left, and how it ended.
+#[derive(Clone)]
+struct Exit {
+    flow: Flow,
+    stack: Vec<f64>,
+    results: Vec<f64>,
+    flex: Option<Vec<(f64, f64)>>,
+    lsb: f64,
+    width: f64,
+    seac: Option<SeacArgs>,
+    /// How far the pen moved.
+    moved: (f64, f64),
+}
+
+/// Everything a subroutine's run depends on, besides where the pen is: which one, the operand
+/// stack, what `pop` would take, and the flex points being collected.
+#[derive(PartialEq, Eq, Hash)]
+struct Entry {
+    index: usize,
+    stack: Vec<u64>,
+    results: Vec<u64>,
+    flex: Option<Vec<(u64, u64)>>,
+}
+
 struct Machine<'a> {
     font: &'a Type1,
     stack: Vec<f64>,
     /// Values returned by the last `callothersubr`, taken by `pop` in order.
     results: Vec<f64>,
-    b: OutlineBuilder,
     x: f64,
     y: f64,
     lsb: f64,
@@ -455,8 +536,24 @@ struct Machine<'a> {
     seac: Option<SeacArgs>,
     /// The subroutines running, outermost first: calling one of them again would never end.
     calls: Vec<usize>,
+    /// The steps the charstring and the subroutines running record, outermost first.
+    frames: Vec<Frame>,
+    effects: Vec<Effect>,
+    memo: HashMap<Entry, usize>,
+    /// Steps recorded so far, which the memory available must hold.
+    recorded: u64,
+    glyph: u32,
+    /// Bytes of the charstring and of every subroutine it has reached.
+    code: u64,
+    reached: HashSet<usize>,
+    /// Operations run since the glyph last drew or hinted.
+    quiet: u64,
+    /// The most `quiet` came to, as a share of what it may.
+    #[cfg(test)]
+    loudest: f64,
 }
 
+#[derive(Clone, Copy)]
 enum Flow {
     Continue,
     Return,
@@ -489,19 +586,75 @@ impl Machine<'_> {
         Ok(out)
     }
 
+    /// Counts one operation run since the glyph last drew or hinted, failing past ten per byte
+    /// of the code it has reached (see [`crate::charstring`]).
+    fn tick(&mut self) -> Result<()> {
+        self.quiet += 1;
+        let limit = self.code.saturating_mul(NESTING);
+        #[cfg(test)]
+        {
+            self.loudest = self.loudest.max(self.quiet as f64 / limit as f64);
+        }
+        if self.quiet > limit {
+            let error = FontError::Unproductive {
+                glyph: self.glyph,
+                operations: self.quiet,
+                limit,
+            };
+            pdf_host::exhaustion::note(&error);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The glyph drew or hinted.
+    fn produced(&mut self) {
+        self.quiet = 0;
+        if let Some(frame) = self.frames.last_mut() {
+            frame.output = true;
+        }
+    }
+
+    /// The run read or set where the pen is.
+    fn placed(&mut self) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.placed = true;
+        }
+    }
+
+    /// Records a step; the steps recorded grow while the memory available holds them.
+    fn record(&mut self, step: Step) -> Result<()> {
+        self.recorded += 1;
+        if self.recorded.is_power_of_two() {
+            pdf_host::memory::check_items(self.recorded, size_of::<Step>() as u64).map_err(
+                |_| FontError::LimitExceeded("Type 1 glyph steps beyond the memory available"),
+            )?;
+        }
+        if let Some(frame) = self.frames.last_mut() {
+            frame.steps.push(step);
+        }
+        Ok(())
+    }
+
+    fn draws(&mut self, step: Step) -> Result<()> {
+        self.produced();
+        self.record(step)
+    }
+
     fn move_rel(&mut self, dx: f64, dy: f64) -> Result<()> {
         self.x += dx;
         self.y += dy;
         if self.flex.is_some() {
+            self.placed();
             return Ok(());
         }
-        self.b.move_to(self.x as f32, self.y as f32)
+        self.draws(Step::Move(dx, dy))
     }
 
     fn line_rel(&mut self, dx: f64, dy: f64) -> Result<()> {
         self.x += dx;
         self.y += dy;
-        self.b.line_to(self.x as f32, self.y as f32)
+        self.draws(Step::Line(dx, dy))
     }
 
     fn curve_rel(&mut self, d: [f64; 6]) -> Result<()> {
@@ -509,17 +662,121 @@ impl Machine<'_> {
         let c2 = (c1.0 + d[2], c1.1 + d[3]);
         self.x = c2.0 + d[4];
         self.y = c2.1 + d[5];
-        self.b.curve_to(
-            (c1.0 as f32, c1.1 as f32),
-            (c2.0 as f32, c2.1 as f32),
-            self.x as f32,
-            self.y as f32,
-        )
+        self.draws(Step::Curve(d))
+    }
+
+    /// Puts the pen at `(x, y)`.
+    fn point(&mut self, x: f64, y: f64) -> Result<()> {
+        self.x = x;
+        self.y = y;
+        self.placed();
+        self.record(Step::Point(x, y))
+    }
+
+    fn segments(&self, step: &Step) -> u64 {
+        match step {
+            Step::Call(id) => self.effects[*id].segments,
+            Step::Flex(_) => 2,
+            _ => 1,
+        }
+    }
+
+    fn call_subr(&mut self) -> Result<Flow> {
+        let n = usize::try_from(self.pop()? as i64)
+            .map_err(|_| FontError::Malformed("Type 1 subroutine index"))?;
+        let font = self.font;
+        let subr = font
+            .subrs
+            .get(&n)
+            .ok_or(FontError::Malformed("Type 1 subroutine index"))?;
+        let entry = Entry {
+            index: n,
+            stack: self.stack.iter().map(|value| value.to_bits()).collect(),
+            results: self.results.iter().map(|value| value.to_bits()).collect(),
+            flex: self.flex.as_ref().map(|points| {
+                points
+                    .iter()
+                    .map(|(x, y)| (x.to_bits(), y.to_bits()))
+                    .collect()
+            }),
+        };
+        let here = (self.x.to_bits(), self.y.to_bits());
+        if let Some(&id) = self.memo.get(&entry)
+            && self.effects[id].placed.is_none_or(|placed| placed == here)
+        {
+            if self.effects[id].output {
+                self.produced();
+            }
+            if self.effects[id].placed.is_some() {
+                self.placed();
+            }
+            let exit = self.effects[id].exit.clone();
+            self.stack = exit.stack;
+            self.results = exit.results;
+            self.flex = exit.flex;
+            self.lsb = exit.lsb;
+            self.width = exit.width;
+            self.seac = exit.seac;
+            self.x += exit.moved.0;
+            self.y += exit.moved.1;
+            self.record(Step::Call(id))?;
+            return Ok(exit.flow);
+        }
+        if self.calls.contains(&n) {
+            return Err(FontError::Malformed("Type 1 subroutine calls itself"));
+        }
+        pdf_host::stack::check().map_err(|_| {
+            FontError::LimitExceeded("Type 1 subroutines nested deeper than the stack holds")
+        })?;
+        if self.reached.insert(n) {
+            self.code += subr.len() as u64;
+        }
+        let from = (self.x, self.y);
+        self.calls.push(n);
+        self.frames.push(Frame::default());
+        let flow = self.exec(subr);
+        let Frame {
+            steps,
+            output,
+            placed,
+        } = self.frames.pop().unwrap_or_default();
+        self.calls.pop();
+        let flow = flow?;
+        if output {
+            self.produced();
+        }
+        if placed {
+            self.placed();
+        }
+        let segments = steps
+            .iter()
+            .fold(0_u64, |sum, step| sum.saturating_add(self.segments(step)));
+        let id = self.effects.len();
+        self.effects.push(Effect {
+            steps,
+            segments,
+            output,
+            placed: placed.then_some(here),
+            exit: Exit {
+                flow,
+                stack: self.stack.clone(),
+                results: self.results.clone(),
+                flex: self.flex.clone(),
+                lsb: self.lsb,
+                width: self.width,
+                seac: self.seac,
+                moved: (self.x - from.0, self.y - from.1),
+            },
+        });
+        self.memo.entry(entry).or_insert(id);
+        self.record(Step::Call(id))?;
+        Ok(flow)
     }
 
     fn exec(&mut self, code: &[u8]) -> Result<Flow> {
         let mut i = 0usize;
         while i < code.len() {
+            self.tick()?;
             let v = code[i];
             i += 1;
             let next = |i: &mut usize| -> Result<u8> {
@@ -543,7 +800,11 @@ impl Machine<'_> {
                     let bytes = [next(&mut i)?, next(&mut i)?, next(&mut i)?, next(&mut i)?];
                     self.push(f64::from(i32::from_be_bytes(bytes)))?;
                 }
-                1 | 3 => self.stack.clear(),
+                // hstem, vstem
+                1 | 3 => {
+                    self.stack.clear();
+                    self.produced();
+                }
                 4 => {
                     let [dy] = self.args()?;
                     self.move_rel(0.0, dy)?;
@@ -566,28 +827,10 @@ impl Machine<'_> {
                 }
                 9 => {
                     self.stack.clear();
-                    self.b.close()?;
+                    self.draws(Step::Close)?;
                 }
                 10 => {
-                    let n = usize::try_from(self.pop()? as i64)
-                        .map_err(|_| FontError::Malformed("Type 1 subroutine index"))?;
-                    let font = self.font;
-                    let subr = font
-                        .subrs
-                        .get(&n)
-                        .ok_or(FontError::Malformed("Type 1 subroutine index"))?;
-                    if self.calls.contains(&n) {
-                        return Err(FontError::Malformed("Type 1 subroutine calls itself"));
-                    }
-                    pdf_host::stack::check().map_err(|_| {
-                        FontError::LimitExceeded(
-                            "Type 1 subroutines nested deeper than the stack holds",
-                        )
-                    })?;
-                    self.calls.push(n);
-                    let flow = self.exec(subr);
-                    self.calls.pop();
-                    if let Flow::End = flow? {
+                    if let Flow::End = self.call_subr()? {
                         return Ok(Flow::End);
                     }
                 }
@@ -596,12 +839,11 @@ impl Machine<'_> {
                     let [sbx, wx] = self.args()?;
                     self.lsb = sbx;
                     self.width = wx;
-                    self.x = sbx;
-                    self.y = 0.0;
+                    self.point(sbx, 0.0)?;
                 }
                 14 => {
                     self.stack.clear();
-                    self.b.close()?;
+                    self.draws(Step::Close)?;
                     return Ok(Flow::End);
                 }
                 21 => {
@@ -635,7 +877,10 @@ impl Machine<'_> {
     fn escape(&mut self, op: u8) -> Result<Flow> {
         match op {
             // dotsection, vstem3, hstem3
-            0..=2 => self.stack.clear(),
+            0..=2 => {
+                self.stack.clear();
+                self.produced();
+            }
             6 => {
                 let [asb, adx, ady, bchar, achar] = self.args()?;
                 self.seac = Some(SeacArgs {
@@ -645,15 +890,14 @@ impl Machine<'_> {
                     bchar,
                     achar,
                 });
-                self.b.close()?;
+                self.draws(Step::Close)?;
                 return Ok(Flow::End);
             }
             7 => {
                 let [sbx, sby, wx, _wy] = self.args()?;
                 self.lsb = sbx;
                 self.width = wx;
-                self.x = sbx;
-                self.y = sby;
+                self.point(sbx, sby)?;
             }
             12 => {
                 let b = self.pop()?;
@@ -671,8 +915,7 @@ impl Machine<'_> {
             }
             33 => {
                 let [x, y] = self.args()?;
-                self.x = x;
-                self.y = y;
+                self.point(x, y)?;
             }
             _ => self.stack.clear(),
         }
@@ -693,28 +936,91 @@ impl Machine<'_> {
             0 => {
                 let points = self.flex.take().unwrap_or_default();
                 if let [_, p1, p2, p3, p4, p5, p6] = points.as_slice() {
-                    let c = |p: &(f64, f64)| (p.0 as f32, p.1 as f32);
-                    self.b.curve_to(c(p1), c(p2), p3.0 as f32, p3.1 as f32)?;
-                    self.b.curve_to(c(p4), c(p5), p6.0 as f32, p6.1 as f32)?;
                     self.x = p6.0;
                     self.y = p6.1;
+                    self.placed();
+                    self.draws(Step::Flex([*p1, *p2, *p3, *p4, *p5, *p6]))?;
                 } else {
                     return Err(FontError::Malformed("Type 1 flex point count"));
                 }
                 self.results = vec![self.x, self.y];
             }
             1 => {
+                self.placed();
                 self.flex = Some(Vec::with_capacity(7));
             }
             2 => {
+                self.placed();
                 if let Some(points) = self.flex.as_mut()
                     && points.len() < 16
                 {
                     points.push((self.x, self.y));
                 }
             }
+            // Hint replacement.
+            3 => {
+                self.produced();
+                self.results = args;
+            }
             _ => self.results = args,
         }
         Ok(())
+    }
+
+    /// Draws the recorded steps, replaying each call's effect where it was recorded.
+    fn draw(&self, steps: &[Step]) -> Result<Outline> {
+        let mut b = OutlineBuilder::new();
+        let (mut x, mut y) = (0.0_f64, 0.0_f64);
+        let mut pending = vec![steps.iter()];
+        while let Some(steps) = pending.last_mut() {
+            let Some(step) = steps.next() else {
+                pending.pop();
+                continue;
+            };
+            match step {
+                Step::Move(dx, dy) => {
+                    x += dx;
+                    y += dy;
+                    b.move_to(x as f32, y as f32)?;
+                }
+                Step::Line(dx, dy) => {
+                    x += dx;
+                    y += dy;
+                    b.line_to(x as f32, y as f32)?;
+                }
+                Step::Curve(d) => {
+                    let c1 = (x + d[0], y + d[1]);
+                    let c2 = (c1.0 + d[2], c1.1 + d[3]);
+                    x = c2.0 + d[4];
+                    y = c2.1 + d[5];
+                    b.curve_to(
+                        (c1.0 as f32, c1.1 as f32),
+                        (c2.0 as f32, c2.1 as f32),
+                        x as f32,
+                        y as f32,
+                    )?;
+                }
+                Step::Close => b.close()?,
+                Step::Point(px, py) => (x, y) = (*px, *py),
+                Step::Flex([p1, p2, p3, p4, p5, p6]) => {
+                    let c = |p: &(f64, f64)| (p.0 as f32, p.1 as f32);
+                    b.curve_to(c(p1), c(p2), p3.0 as f32, p3.1 as f32)?;
+                    b.curve_to(c(p4), c(p5), p6.0 as f32, p6.1 as f32)?;
+                    (x, y) = *p6;
+                }
+                // A call that draws nothing and puts the pen nowhere costs nothing to replay.
+                Step::Call(id)
+                    if self.effects[*id].segments > 0 || self.effects[*id].placed.is_some() =>
+                {
+                    pending.push(self.effects[*id].steps.iter());
+                }
+                Step::Call(id) => {
+                    let (dx, dy) = self.effects[*id].exit.moved;
+                    x += dx;
+                    y += dy;
+                }
+            }
+        }
+        b.finish()
     }
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::lexer::{Lexer, Token, find, is_whitespace};
-use crate::object::{Dict, ObjRef, Object, Stream};
+use crate::object::{Dict, Name, ObjRef, Object, Stream};
 
 /// Keywords that end any open array or dictionary: the object around them
 /// is malformed and the rest of the file must stay readable.
@@ -119,6 +119,18 @@ impl<'a> Parser<'a> {
         pdf_host::stack::check().map_err(|_| Error::nesting(&format!("objects at byte {start}")))
     }
 
+    /// Fails when an array or dictionary at byte `start` that is about to hold `count` items
+    /// of `size` bytes each grows past the memory available: checked as it doubles, so a
+    /// small stream that decodes to a huge array stops where memory does.
+    fn grow(start: usize, count: usize, size: usize) -> Result<()> {
+        if count.is_power_of_two() {
+            pdf_host::memory::check_items(count as u64, size as u64).map_err(|shortfall| {
+                Error::memory(&format!("the object at byte {start}"), shortfall)
+            })?;
+        }
+        Ok(())
+    }
+
     fn array(&mut self, start: usize) -> Result<Vec<Object>> {
         Self::nest(start)?;
         let mut items = Vec::new();
@@ -135,11 +147,15 @@ impl<'a> Parser<'a> {
                     return Ok(items);
                 }
                 Token::Keyword(b"true" | b"false" | b"null") => {
-                    items.push(self.token_object(token, item_start)?)
+                    Self::grow(start, items.len() + 1, size_of::<Object>())?;
+                    items.push(self.token_object(token, item_start)?);
                 }
                 // Stray `>>`, braces, and unknown keywords are skipped.
                 Token::Keyword(_) | Token::DictClose | Token::BraceOpen | Token::BraceClose => {}
-                token => items.push(self.token_object(token, item_start)?),
+                token => {
+                    Self::grow(start, items.len() + 1, size_of::<Object>())?;
+                    items.push(self.token_object(token, item_start)?);
+                }
             }
         }
     }
@@ -186,6 +202,7 @@ impl<'a> Parser<'a> {
                     dict.insert(key, Object::Null);
                 }
                 token => {
+                    Self::grow(start, dict.len() + 1, size_of::<(Name, Object)>())?;
                     let value = self.token_object(token, value_start)?;
                     dict.insert(key, value);
                 }

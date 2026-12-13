@@ -450,4 +450,53 @@ mod tests {
         assert_eq!(image.data[0], 0x7F);
         assert!(image.data[1..].iter().all(|&byte| byte == 0xFF));
     }
+
+    #[test]
+    fn a_text_region_asking_for_more_instances_than_its_data_holds_fails() {
+        // A 98-byte stream: a one-pixel symbol, then a text region that asks for 4,294,967,295
+        // instances and encodes 100. Fed only the 0xFF bytes the coder is extended with, the
+        // decoder went on placing the symbol for minutes.
+        let segment = |out: &mut Vec<u8>, number: u32, kind: u8, refers: &[u8], body: &[u8]| {
+            out.extend_from_slice(&number.to_be_bytes());
+            out.push(kind);
+            out.push(u8::try_from(refers.len()).expect("few") << 5);
+            out.extend_from_slice(refers);
+            out.push(1); // page 1
+            out.extend_from_slice(&u32::try_from(body.len()).expect("small").to_be_bytes());
+            out.extend_from_slice(body);
+        };
+        let mut stream = Vec::new();
+        let mut page = Vec::new();
+        page.extend_from_slice(&64u32.to_be_bytes());
+        page.extend_from_slice(&64u32.to_be_bytes());
+        page.extend_from_slice(&[0; 8]);
+        page.push(0);
+        page.extend_from_slice(&[0, 0]);
+        segment(&mut stream, 0, 48, &[], &page);
+        let mut dictionary = vec![0, 1];
+        dictionary.extend_from_slice(&1u32.to_be_bytes());
+        dictionary.extend_from_slice(&1u32.to_be_bytes());
+        dictionary.extend_from_slice(&[0b0101_1111, 0b1000_0000, 0x80, 0b0000_0000, 0b0100_0000]);
+        segment(&mut stream, 1, 0, &[], &dictionary);
+        let mut encoder = Encoder::new();
+        let mut delta_t = vec![(0, 0); 512];
+        let mut first_s = vec![(0, 0); 512];
+        let mut delta_s = vec![(0, 0); 512];
+        encode_integer(&mut encoder, &mut delta_t, Some(0));
+        encode_integer(&mut encoder, &mut delta_t, Some(0));
+        encode_integer(&mut encoder, &mut first_s, Some(0));
+        for _ in 0..100 {
+            encode_integer(&mut encoder, &mut delta_s, Some(0));
+        }
+        let mut region = Vec::new();
+        region.extend_from_slice(&64u32.to_be_bytes());
+        region.extend_from_slice(&64u32.to_be_bytes());
+        region.extend_from_slice(&[0; 8]);
+        region.push(0);
+        region.extend_from_slice(&[0x00, 0x10]); // arithmetic coding, top-left corner
+        region.extend_from_slice(&u32::MAX.to_be_bytes());
+        region.extend_from_slice(&encoder.finish());
+        segment(&mut stream, 2, 6, &[1], &region);
+        assert!(decode_jbig2(&stream, None).is_err());
+    }
 }

@@ -137,6 +137,105 @@ fn t1_encrypted() -> Vec<u8> {
     encrypt(&private, 55665)
 }
 
+/// A Type 1 font whose glyph `A` runs `glyph` and whose `/Subrs` are `subrs`.
+fn t1_with_subrs(glyph: &[Cs], subrs: &[Vec<Cs>]) -> Font {
+    let mut private = vec![0u8; 4];
+    private.extend_from_slice(
+        format!(
+            "dup /Private 8 dict dup begin\n/RD {{string currentfile exch readstring pop}} executeonly def\n\
+/ND {{noaccess def}} executeonly def\n/NP {{noaccess put}} executeonly def\n/lenIV 4 def\n/Subrs {} array\n",
+            subrs.len()
+        )
+        .as_bytes(),
+    );
+    for (index, subr) in subrs.iter().enumerate() {
+        let code = charstring(subr);
+        private.extend_from_slice(format!("dup {index} {} RD ", code.len()).as_bytes());
+        private.extend_from_slice(&code);
+        private.extend_from_slice(b" NP\n");
+    }
+    private.extend_from_slice(b"ND\n2 index /CharStrings 2 dict dup begin\n");
+    for (name, items) in [
+        (
+            ".notdef",
+            &[Cs::N(0), Cs::N(250), Cs::Op(13), Cs::Op(14)][..],
+        ),
+        ("A", glyph),
+    ] {
+        let code = charstring(items);
+        private.extend_from_slice(format!("/{name} {} RD ", code.len()).as_bytes());
+        private.extend_from_slice(&code);
+        private.extend_from_slice(b" ND\n");
+    }
+    private.extend_from_slice(b"end\nend\nreadonly put\nnoaccess put\ndup /FontName get exch definefont pop\nmark currentfile closefile\n");
+    let data = [
+        T1_CLEAR.as_bytes().to_vec(),
+        encrypt(&private, 55665),
+        t1_trailer(),
+    ]
+    .concat();
+    Font::parse(data).expect("Type 1 with subroutines")
+}
+
+/// Forty subroutines, each running `step` before each of its two calls of the next, the last
+/// running `leaf`, then one drawing a square from (0, 0) to (100, 100); glyph `A` runs
+/// `before`, calls the first and then the square.
+fn t1_subroutine_tree(before: &[Cs], leaf: Vec<Cs>, step: &[Cs]) -> Font {
+    use Cs::{N, Op};
+    let mut subrs: Vec<Vec<Cs>> = (0..40)
+        .map(|level| {
+            if level == 39 {
+                leaf.iter().map(Cs::copy).collect()
+            } else {
+                let mut subr = Vec::new();
+                for _ in 0..2 {
+                    subr.extend(step.iter().map(Cs::copy));
+                    subr.extend([N(level + 1), Op(10)]);
+                }
+                subr.push(Op(11));
+                subr
+            }
+        })
+        .collect();
+    subrs.push(vec![
+        N(0),
+        N(0),
+        Op(21),
+        N(100),
+        N(0),
+        Op(5),
+        N(0),
+        N(100),
+        Op(5),
+        N(-100),
+        N(0),
+        Op(5),
+        Op(9),
+        Op(11),
+    ]);
+    let mut glyph = vec![N(0), N(600), Op(13)];
+    glyph.extend(before.iter().map(Cs::copy));
+    glyph.extend([N(0), Op(10), N(40), Op(10), Op(14)]);
+    t1_with_subrs(&glyph, &subrs)
+}
+
+impl Cs {
+    fn copy(&self) -> Cs {
+        match *self {
+            Cs::N(v) => Cs::N(v),
+            Cs::Op(op) => Cs::Op(op),
+            Cs::Esc(op) => Cs::Esc(op),
+        }
+    }
+}
+
+const T1_SQUARE: Rect = Rect {
+    x_min: 0.0,
+    y_min: 0.0,
+    x_max: 100.0,
+    y_max: 100.0,
+};
+
 fn t1_trailer() -> Vec<u8> {
     let mut t = Vec::new();
     for _ in 0..8 {
@@ -897,4 +996,43 @@ fn a_collection_of_three_hundred_faces_is_indexed_whole() {
     let root = tempfile::tempdir().expect("directory");
     std::fs::write(root.path().join("many.ttc"), collection).expect("collection");
     assert_eq!(FontLocator::scan(&[root.path()]).face_count(), 300);
+}
+
+#[test]
+fn type1_subroutines_that_call_each_other_twice_over_run_once_a_state() {
+    // 2^40 calls of subroutines that draw nothing: each runs once from the one state it is
+    // called in, and the glyph draws its square. They used to run every call.
+    let font = t1_subroutine_tree(&[], vec![Cs::Op(11)], &[]);
+    let gid = font.glyph_by_name("A").expect("A");
+    assert_eq!(font.glyph_bounds(gid), Ok(Some(T1_SQUARE)));
+}
+
+#[test]
+fn a_type1_glyph_that_would_draw_more_than_memory_holds_fails_before_drawing() {
+    // A line at each leaf of the same tree: 2^39 lines, known before any is drawn.
+    let font = t1_subroutine_tree(&[], vec![Cs::N(1), Cs::N(0), Cs::Op(5), Cs::Op(11)], &[]);
+    let gid = font.glyph_by_name("A").expect("A");
+    let error = font
+        .glyph_bounds(gid)
+        .expect_err("more than the memory available");
+    assert!(error.to_string().contains("memory"), "{error}");
+}
+
+#[test]
+fn type1_subroutines_that_keep_computing_without_drawing_fail_naming_the_glyph() {
+    // Each call halves a number first, so calls start from new states until it reaches zero:
+    // past ten operations per byte of code without drawing, the glyph fails.
+    let font = t1_subroutine_tree(&[Cs::N(1000)], vec![Cs::Op(11)], &[Cs::N(2), Cs::Esc(12)]);
+    let gid = font.glyph_by_name("A").expect("A");
+    match font.glyph_bounds(gid) {
+        Err(pdf_font::FontError::Unproductive {
+            glyph,
+            operations,
+            limit,
+        }) => {
+            assert_eq!(glyph, u32::from(gid));
+            assert!(operations > limit, "{operations} > {limit}");
+        }
+        other => panic!("{other:?}"),
+    }
 }

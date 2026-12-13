@@ -7,6 +7,8 @@
 //! This is a crate of its own because the codecs, the rasterizer and the PDF core, which share
 //! no other crate, all guard their allocations and recursion with it.
 
+pub mod exhaustion;
+pub mod file;
 pub mod memory;
 pub mod process;
 pub mod stack;

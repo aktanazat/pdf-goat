@@ -11,6 +11,11 @@ pub(crate) struct SymbolIdDecoder {
 }
 
 impl SymbolIdDecoder {
+    /// Feeds the context memory, which decides with the decoder's registers what it decodes.
+    pub(crate) fn hash_state(&self, state: &mut impl core::hash::Hasher) {
+        crate::limits::hash_contexts(&self.contexts, state);
+    }
+
     pub(crate) fn new(code_len: u32) -> Self {
         // A.3: "The number of contexts required is 2^SBSYMCODELEN, which is less
         // than twice the maximum symbol ID."

@@ -22,8 +22,7 @@ impl IntegerDecoder {
 
     /// Feeds the context memory, which decides with the decoder's registers what it decodes.
     pub(crate) fn hash_state(&self, state: &mut impl core::hash::Hasher) {
-        use core::hash::Hash;
-        self.contexts.hash(state);
+        crate::limits::hash_contexts(&self.contexts, state);
     }
 
     /// The integer arithmetic decoding procedure (A.2, Figure A.1).

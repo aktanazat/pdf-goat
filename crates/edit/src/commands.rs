@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
@@ -78,6 +77,9 @@ fn save(ctx: &Ctx, doc: &Document, path: &Path) -> Result<(), GoatError> {
 }
 
 pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+    // Anything a guard refused, wherever the code that met the refusal went on without it,
+    // is something this redaction did not read: it cannot vouch for the result.
+    let mark = pdf_host::exhaustion::mark();
     let find = optional::<String>(matches, "find")?;
     let pattern = find.map(|find| pdf_text::hit_pattern(find)).transpose()?;
     let src = source(matches)?;
@@ -119,7 +121,7 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
         }
     } else if let Some(pattern) = &pattern {
         for (index, rects) in hits.iter_mut().enumerate() {
-            *rects = pdf_text::page_hits(&pdf_text::page_words(&doc, index)?, pattern)?;
+            *rects = pdf_text::page_hits(&pdf_text::every_page_word(&doc, index)?, pattern)?;
         }
     }
     // Find mode clears the field values the pattern matches. Region mode deletes the widgets a
@@ -304,6 +306,11 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
     }
     warnings.extend(font_warnings);
     warnings.push("This is region removal, not document sanitization. Unselected content, metadata, bookmarks and attachments need separate review.".to_owned());
+    if let Some(what) = mark.since() {
+        return Err(GoatError::message(format!(
+            "cannot redact: part of the document could not be read whole ({what}); nothing was written"
+        )));
+    }
     let requested = requested(matches, &src, "redacted", "pdf")?;
     if matches.get_flag("dry_run") {
         // The run it previews would refuse an existing output; so does the preview.
@@ -725,7 +732,7 @@ pub(crate) fn add_image(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, V
         opacity: *required::<f64>(matches, "opacity")?,
         stretch: matches.get_flag("stretch"),
     };
-    let data = fs::read(&image).map_err(|e| GoatError::os(&e, &image))?;
+    let data = pdf_host::file::read(&image).map_err(|e| GoatError::os(&e, &image))?;
     let mut doc = open(&src)?;
     let pages = page_list(matches, &doc)?;
     let placements = place::add_image(&mut doc, &pages, &data, &picture)?;

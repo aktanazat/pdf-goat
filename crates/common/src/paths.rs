@@ -374,7 +374,7 @@ impl Published {
         match self {
             Published::Whole => None,
             Published::Reserved => Some(
-                "This volume cannot rename a file without replacing another, so an empty file held the output's name until the finished file replaced it: a run killed outright in between leaves that empty file, and the next pdf-goat command that writes a file removes it.",
+                "This volume cannot rename a file without replacing another, so an empty file held the output's name until the finished file replaced it: a run killed outright in between leaves that empty file, and the next pdf-goat command removes it.",
             ),
             Published::InPlace => Some(
                 "This volume cannot rename files, so the output was written at its name directly: a write cut short there would leave a partial file.",
@@ -407,10 +407,14 @@ pub enum Access {
 /// rename at all gets the bytes copied in at the name itself. The last two warn in the receipt.
 ///
 /// A write removes only files it made itself: on every error, and when a signal ends the
-/// process, every write running then. Each write records the files it makes, with their
-/// device and inode, in a journal of its own under the state directory, locked while the write
-/// runs; a later write removes the files a journal nobody holds names, when they are still
-/// those files, and then the journal: what a write killed outright (SIGKILL) left.
+/// process, every write running then. Each write records the name of each file it makes in a
+/// journal of its own under the state directory, locked while the write runs, before it
+/// creates the file with `O_EXCL`: a temporary file's name holds a random token, so no file of
+/// anyone else's has it, and the empty file that takes an output's name on exFAT is recorded
+/// as that. The next command removes what a journal nobody holds names, the empty file only
+/// while it is still empty, and then the journal: what a write killed outright (SIGKILL) left.
+/// Names, not inodes, identify the files, because exFAT gives a file a new inode when it is
+/// written.
 pub struct Output {
     path: PathBuf,
     temporary: PathBuf,
@@ -448,6 +452,10 @@ impl Output {
     }
 
     fn plan(ctx: &Ctx, path: PathBuf, access: Access, extension: bool) -> Result<Self, GoatError> {
+        // What a write killed outright left goes first: an empty file holding this very name
+        // among it, so the same command can run again.
+        let journals = ctx.home().join(JOURNALS);
+        sweep(&journals);
         if fs::symlink_metadata(&path).is_ok() {
             return Err(GoatError::os(
                 &io::Error::from_raw_os_error(libc::EEXIST),
@@ -459,8 +467,6 @@ impl Output {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."))
             .to_path_buf();
-        let journals = ctx.home().join(JOURNALS);
-        sweep(&journals);
         let mut guard = cleanup::Guard::arm();
         let mut journal = Journal::open(&journals);
         if let Some(journal) = &journal {
@@ -471,11 +477,8 @@ impl Output {
             Access::Default => 0o666,
         };
         let extension = path.extension().filter(|_| extension);
-        let (temporary, file) = temporary_in(&directory, &path, mode, extension)?;
+        let (temporary, file) = temporary_in(&directory, &path, mode, extension, journal.as_mut())?;
         guard.add(&temporary);
-        if let Some(journal) = &mut journal {
-            journal.record(&temporary);
-        }
         Ok(Self {
             path,
             temporary,
@@ -542,19 +545,24 @@ impl Output {
             Err(error) => return Err(self.fail(&error)),
         }
         // Take the name with an empty file of this write's own, which a signal may then remove:
-        // nothing that was there before is ever pointed at.
+        // nothing that was there before is ever pointed at. It is recorded first, so a write
+        // killed between the two leaves a record of a name it may not have taken, and a sweep
+        // removes the file there only while it is empty.
+        if let Some(journal) = &mut self.journal {
+            journal.record(Record::Reserve, &self.path);
+        }
         if let Err(error) = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&self.path)
         {
+            if let Some(journal) = &mut self.journal {
+                journal.record(Record::Taken, &self.path);
+            }
             return Err(self.fail(&error));
         }
         self.guard.add(&self.path);
-        if let Some(journal) = &mut self.journal {
-            journal.record(&self.path);
-        }
         match fs::rename(&self.temporary, &self.path) {
             Ok(()) => Ok(self.placed(Published::Reserved)),
             Err(error) if unsupported(&error) => {
@@ -621,33 +629,74 @@ fn unsupported(error: &io::Error) -> bool {
     )
 }
 
-/// A new file `.pdf-goat.{pid}.{n}.part` in `directory` with `mode` (before the umask),
-/// created only if no file has the name: short, so any name the volume allows for the output
-/// can be published. With an `extension`, the name ends in it: `.pdf-goat.{pid}.{n}.part.aiff`.
+/// A new file `.pdf-goat.{pid}.{token}.part` in `directory` with `mode` (before the umask),
+/// `token` sixteen random hex digits: recorded in `journal` before it is created, and created
+/// only if no file has the name, so the name is this write's alone. Short, so any name the
+/// volume allows for the output can be published. With an `extension`, the name ends in it:
+/// `.pdf-goat.{pid}.{token}.part.aiff`.
 fn temporary_in(
     directory: &Path,
     path: &Path,
     mode: u32,
     extension: Option<&std::ffi::OsStr>,
+    mut journal: Option<&mut Journal>,
 ) -> Result<(PathBuf, fs::File), GoatError> {
-    let mut attempt = 0_u64;
+    use std::hash::{BuildHasher, Hasher};
+
     loop {
-        let mut name =
-            std::ffi::OsString::from(format!(".pdf-goat.{}.{attempt}.part", std::process::id()));
+        // Each RandomState is seeded from the system's randomness.
+        let token = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let mut name = std::ffi::OsString::from(format!(
+            ".pdf-goat.{}.{token:016x}.part",
+            std::process::id()
+        ));
         if let Some(extension) = extension {
             name.push(".");
             name.push(extension);
         }
         let temporary = directory.join(name);
-        match fs::OpenOptions::new()
+        if let Some(journal) = journal.as_deref_mut() {
+            journal.record(Record::Made, &temporary);
+        }
+        let created = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(mode)
-            .open(&temporary)
+            .open(&temporary);
+        if created.is_err()
+            && let Some(journal) = journal.as_deref_mut()
         {
+            journal.record(Record::Taken, &temporary);
+        }
+        match created {
             Ok(file) => return Ok((temporary, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(GoatError::os(&error, path)),
+        }
+    }
+}
+
+/// What a journal line says about the file at a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Record {
+    /// A temporary file the write is about to create, at a name no one else's file has.
+    Made,
+    /// The empty file the write is about to create at an output's own name.
+    Reserve,
+    /// A name the write's create found taken, or could not create: not the write's file.
+    Taken,
+}
+
+impl Record {
+    const ALL: [Record; 3] = [Record::Made, Record::Reserve, Record::Taken];
+
+    fn word(self) -> &'static str {
+        match self {
+            Record::Made => "made",
+            Record::Reserve => "reserve",
+            Record::Taken => "taken",
         }
     }
 }
@@ -707,13 +756,8 @@ impl Journal {
         }
     }
 
-    /// Records `path` with its device and inode, as an absolute path.
-    fn record(&mut self, path: &Path) {
-        use std::os::unix::fs::MetadataExt;
-
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            return;
-        };
+    /// Records what the write is about to do or found at `path`, as an absolute path.
+    fn record(&mut self, record: Record, path: &Path) {
         let path = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -728,7 +772,7 @@ impl Journal {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        let _ = writeln!(self.file, "{} {} {hex}", meta.dev(), meta.ino());
+        let _ = writeln!(self.file, "{} {hex}", record.word());
     }
 }
 
@@ -742,12 +786,18 @@ impl Drop for Journal {
     }
 }
 
+/// Removes what writes killed outright left, from the state directory `home`: what each
+/// command does first.
+pub(crate) fn sweep_writes(home: &Path) {
+    sweep(&home.join(JOURNALS));
+}
+
 /// Removes what writes killed outright left: for each journal in `directory` that no live
-/// write holds, the files it records that are still the files that write made (a regular file
-/// with the recorded device and inode), then the journal.
+/// write holds, the files it records making (a regular file at a temporary name of its own,
+/// and an output's name while the file there is still empty) unless it found the name taken,
+/// then the journal.
 fn sweep(directory: &Path) {
     use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
 
     let Ok(entries) = fs::read_dir(directory) else {
@@ -769,28 +819,35 @@ fn sweep(directory: &Path) {
         }
         let mut text = String::new();
         if journal && file.read_to_string(&mut text).is_ok() {
-            for line in text.lines() {
-                let mut fields = line.split(' ');
-                let (Some(dev), Some(ino), Some(hex), None) =
-                    (fields.next(), fields.next(), fields.next(), fields.next())
-                else {
-                    continue;
+            let records: Vec<(Record, PathBuf)> = text
+                .lines()
+                .filter_map(|line| {
+                    let (word, hex) = line.split_once(' ')?;
+                    let record = Record::ALL
+                        .into_iter()
+                        .find(|record| record.word() == word)?;
+                    let bytes = (0..hex.len())
+                        .step_by(2)
+                        .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+                        .collect::<Option<Vec<u8>>>()?;
+                    Some((record, PathBuf::from(OsString::from_vec(bytes))))
+                })
+                .collect();
+            for (record, recorded) in &records {
+                let taken = records
+                    .iter()
+                    .any(|(other, name)| *other == Record::Taken && name == recorded);
+                let ours = match record {
+                    Record::Made => !taken,
+                    Record::Reserve => {
+                        !taken && fs::symlink_metadata(recorded).is_ok_and(|meta| meta.len() == 0)
+                    }
+                    Record::Taken => false,
                 };
-                let (Ok(dev), Ok(ino)) = (dev.parse::<u64>(), ino.parse::<u64>()) else {
-                    continue;
-                };
-                let Some(bytes) = (0..hex.len())
-                    .step_by(2)
-                    .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
-                    .collect::<Option<Vec<u8>>>()
-                else {
-                    continue;
-                };
-                let recorded = PathBuf::from(OsString::from_vec(bytes));
-                if fs::symlink_metadata(&recorded).is_ok_and(|meta| {
-                    meta.file_type().is_file() && meta.dev() == dev && meta.ino() == ino
-                }) {
-                    let _ = fs::remove_file(&recorded);
+                if ours
+                    && fs::symlink_metadata(recorded).is_ok_and(|meta| meta.file_type().is_file())
+                {
+                    let _ = fs::remove_file(recorded);
                 }
             }
         }
@@ -1009,28 +1066,48 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// Leaves `journal` as a write killed outright leaves it: on disk, unlocked.
+    fn killed(journal: Journal, journals: &Path) {
+        let record = fs::read(&journal.path).expect("journal bytes");
+        let journal_path = journal.path.clone();
+        drop(journal);
+        fs::create_dir_all(journals).expect("journal directory");
+        fs::write(&journal_path, record).expect("unlocked journal");
+    }
+
     #[test]
     fn a_write_removes_only_the_files_a_write_killed_outright_recorded() {
         let home = tempfile::tempdir().expect("state directory");
         let out = tempfile::tempdir().expect("output directory");
         let ctx = Ctx::new(home.path());
-        // What a write killed outright leaves: its temporary file, and its journal unlocked.
         let journals = home.path().join(JOURNALS);
         let mut journal = Journal::open(&journals).expect("journal");
-        let (left, _) =
-            temporary_in(out.path(), &out.path().join("a.pdf"), 0o600, None).expect("temporary");
-        journal.record(&left);
-        // A recorded name that now holds another file: the user's, which stays.
-        let (replaced, _) =
-            temporary_in(out.path(), &out.path().join("b.pdf"), 0o600, None).expect("temporary");
-        journal.record(&replaced);
-        let record = fs::read(&journal.path).expect("journal bytes");
-        let journal_path = journal.path.clone();
-        drop(journal);
-        fs::create_dir_all(&journals).expect("journal directory");
-        fs::write(&journal_path, record).expect("unlocked journal");
-        fs::remove_file(&replaced).expect("remove");
-        fs::write(&replaced, b"the user's own file").expect("another file");
+        // Its temporary file, written since: exFAT gives a file a new inode when it is written,
+        // so only the name says it is the write's.
+        let (left, _) = temporary_in(
+            out.path(),
+            &out.path().join("a.pdf"),
+            0o600,
+            None,
+            Some(&mut journal),
+        )
+        .expect("temporary");
+        fs::remove_file(&left).expect("remove");
+        fs::write(&left, b"half a page").expect("rewritten");
+        // A name the write found taken: the file there is someone else's and stays.
+        let taken = out.path().join(".pdf-goat.1.00000000000000aa.part");
+        fs::write(&taken, b"user data").expect("taken");
+        journal.record(Record::Made, &taken);
+        journal.record(Record::Taken, &taken);
+        // An output's name it took with an empty file: the empty file goes, and a finished
+        // output that replaced it stays.
+        let reserved = out.path().join("reserved.pdf");
+        journal.record(Record::Reserve, &reserved);
+        fs::write(&reserved, b"").expect("reservation");
+        let finished = out.path().join("finished.pdf");
+        journal.record(Record::Reserve, &finished);
+        fs::write(&finished, b"%PDF-1.7 finished").expect("finished");
+        killed(journal, &journals);
         // Files that look like temporaries but no journal names: the user's.
         let lookalikes = [".notes.2024-01-02.part", ".pdf-goat.99999999.0.part"];
         for name in lookalikes {
@@ -1044,11 +1121,33 @@ mod tests {
         )
         .expect("publish");
         assert!(!left.exists(), "the killed write's temporary file stays");
-        assert_eq!(fs::read(&replaced).expect("kept"), b"the user's own file");
+        assert_eq!(fs::read(&taken).expect("kept"), b"user data");
+        assert!(
+            !reserved.exists(),
+            "the killed write's empty reservation stays"
+        );
+        assert_eq!(fs::read(&finished).expect("kept"), b"%PDF-1.7 finished");
         for name in lookalikes {
             assert!(out.path().join(name).exists(), "{name} was removed");
         }
         assert!(!journals.exists(), "journals left behind");
+    }
+
+    #[test]
+    fn the_same_write_runs_again_over_the_empty_file_a_killed_run_left_at_its_name() {
+        // On exFAT a run killed between taking the output's name and filling it leaves an
+        // empty file there; running the command again used to fail on it as an existing file.
+        let home = tempfile::tempdir().expect("state directory");
+        let out = tempfile::tempdir().expect("output directory");
+        let ctx = Ctx::new(home.path());
+        let journals = home.path().join(JOURNALS);
+        let destination = out.path().join("redacted.pdf");
+        let mut journal = Journal::open(&journals).expect("journal");
+        journal.record(Record::Reserve, &destination);
+        fs::write(&destination, b"").expect("reservation");
+        killed(journal, &journals);
+        write_new(&ctx, &destination, Access::Owner, b"complete").expect("runs again");
+        assert_eq!(fs::read(&destination).expect("output"), b"complete");
     }
 
     #[test]

@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
@@ -116,7 +115,7 @@ pub(crate) struct OpenDoc {
 }
 
 pub(crate) fn open(source: &Path, command: Option<&str>) -> Result<OpenDoc, GoatError> {
-    let bytes = fs::read(source).map_err(|e| GoatError::os(&e, source))?;
+    let bytes = pdf_host::file::read(source).map_err(|e| GoatError::os(&e, source))?;
     let doc = Document::load(bytes).map_err(|_| {
         GoatError::exception(
             "FileDataError",

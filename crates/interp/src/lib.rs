@@ -33,7 +33,7 @@ pub use device::{
     AnnotationEvent, BlendMode, Brush, ClipEvent, ClipOrigin, ContentSource, Device, FillEvent,
     FormCall, FormEvent, Glyph, GlyphPos, GlyphText, GroupEvent, ImageEvent, ImageMaskEvent,
     MarkedContentEvent, Paint, Provenance, Quad, Rgb, ShadingEvent, StrokeEvent, TextRun,
-    Type3GlyphEvent,
+    Type3GlyphEvent, UnreadEvent,
 };
 pub use font::{FontFlags, FontSubtype, GlyphOutline, PdfFont};
 pub use image::{AlphaChannel, ColorFamily, ImagePixels, ImageSamples, PdfImage, StencilPixels};
@@ -48,7 +48,8 @@ pub enum InterpError {
     /// The document could not be read: [`pdf_core::Error::NeedsPassword`]
     /// for a locked document, a missing page content, a decode bound.
     Pdf(pdf_core::Error),
-    /// A nesting bound was exceeded.
+    /// The reader ran out: content nests deeper than the stack holds, or needs more memory
+    /// than is available.
     Limit(String),
 }
 
@@ -73,6 +74,67 @@ impl std::error::Error for InterpError {
 impl From<pdf_core::Error> for InterpError {
     fn from(error: pdf_core::Error) -> InterpError {
         InterpError::Pdf(error)
+    }
+}
+
+impl InterpError {
+    /// Content that is damaged: it says something no valid file says.
+    pub(crate) fn invalid(message: impl Into<String>) -> InterpError {
+        InterpError::Pdf(pdf_core::Error::Invalid(message.into()))
+    }
+
+    /// Content in a form this reader does not draw.
+    pub(crate) fn unsupported(message: impl Into<String>) -> InterpError {
+        InterpError::Pdf(pdf_core::Error::Unsupported(message.into()))
+    }
+
+    /// A font program or CMap that cannot be read: damaged, or the reader ran out reading it.
+    pub(crate) fn font(error: &pdf_font::FontError) -> InterpError {
+        match error {
+            pdf_font::FontError::LimitExceeded(_)
+            | pdf_font::FontError::Unproductive { .. }
+            | pdf_font::FontError::Io(_) => InterpError::Limit(error.to_string()),
+            _ => InterpError::invalid(error.to_string()),
+        }
+    }
+
+    /// Whether the run stopped because the reader ran out (of stack, of memory) or could not
+    /// read the file, rather than because the document is damaged where it read.
+    pub(crate) fn is_fatal(&self) -> bool {
+        match self {
+            InterpError::Pdf(error) => fatal(error),
+            InterpError::Limit(_) => true,
+        }
+    }
+}
+
+/// Whether `error` says the reader ran out (of stack, of memory) or could not read the file,
+/// rather than that the document is damaged there.
+pub(crate) fn fatal(error: &pdf_core::Error) -> bool {
+    matches!(
+        error,
+        pdf_core::Error::LimitExceeded(_)
+            | pdf_core::Error::Io(_)
+            | pdf_core::Error::NeedsPassword
+            | pdf_core::Error::WrongPassword
+    )
+}
+
+/// A read where a damaged or missing object is expected and passed over.
+pub(crate) trait Lenient<T> {
+    /// The value, `None` for an object that is damaged or missing, and the error itself when
+    /// the reader ran out: what it would have read is not known to be damaged, so the run
+    /// cannot go on without it.
+    fn lenient(self) -> Result<Option<T>, InterpError>;
+}
+
+impl<T> Lenient<T> for pdf_core::Result<T> {
+    fn lenient(self) -> Result<Option<T>, InterpError> {
+        match self {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if fatal(&error) => Err(error.into()),
+            Err(_) => Ok(None),
+        }
     }
 }
 
@@ -159,6 +221,20 @@ fn crop_box(page: &Page) -> Rect {
     }
 }
 
+/// Runs `run`, failing it when a guard refused it memory or stack, even where the code that met
+/// the refusal went on without what it was reading: the run skipped content, so it cannot stand
+/// for the page.
+fn whole<T>(run: impl FnOnce() -> Result<T, InterpError>) -> Result<T, InterpError> {
+    let mark = pdf_host::exhaustion::mark();
+    let value = run()?;
+    match mark.since() {
+        Some(what) => Err(InterpError::Limit(format!(
+            "the content could not be read whole: {what}"
+        ))),
+        None => Ok(value),
+    }
+}
+
 /// Runs the page's content, then its annotation appearances when
 /// `options.annotations` is set.
 pub fn run_page(
@@ -236,8 +312,7 @@ impl Interpreter {
         device: &mut dyn Device,
         options: &RunOptions,
     ) -> Result<(), InterpError> {
-        let run = interp::Run::new(doc, &self.cache, options);
-        run.page_contents(page, device)
+        whole(|| interp::Run::new(doc, &self.cache, options).page_contents(page, device))
     }
 
     pub fn run_annotations(
@@ -247,8 +322,7 @@ impl Interpreter {
         device: &mut dyn Device,
         options: &RunOptions,
     ) -> Result<(), InterpError> {
-        let run = interp::Run::new(doc, &self.cache, options);
-        annot::run_all(&run, page, device)
+        whole(|| annot::run_all(&interp::Run::new(doc, &self.cache, options), page, device))
     }
 
     pub fn run_annotation_appearance(
@@ -259,8 +333,14 @@ impl Interpreter {
         device: &mut dyn Device,
         options: &RunOptions,
     ) -> Result<bool, InterpError> {
-        let run = interp::Run::new(doc, &self.cache, options);
-        annot::run_one(&run, page, annot, device)
+        whole(|| {
+            annot::run_one(
+                &interp::Run::new(doc, &self.cache, options),
+                page,
+                annot,
+                device,
+            )
+        })
     }
 
     /// Runs `appearance`, one appearance stream of annotation `annot` on `page`, whatever
@@ -275,10 +355,12 @@ impl Interpreter {
         device: &mut dyn Device,
         options: &RunOptions,
     ) -> Result<(), InterpError> {
-        let Some(stream) = doc.resolve_stream(&Object::Reference(appearance))? else {
-            return Ok(());
-        };
-        let run = interp::Run::new(doc, &self.cache, options);
-        run.appearance(page, annot, appearance, &stream, Matrix::IDENTITY, device)
+        whole(|| {
+            let Some(stream) = doc.resolve_stream(&Object::Reference(appearance))? else {
+                return Ok(());
+            };
+            let run = interp::Run::new(doc, &self.cache, options);
+            run.appearance(page, annot, appearance, &stream, Matrix::IDENTITY, device)
+        })
     }
 }

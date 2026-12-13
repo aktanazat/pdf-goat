@@ -260,6 +260,9 @@ impl Invocation<'_> {
 
     /// Runs the handler, adding to its receipt's `warnings` those its published files carry.
     pub fn run(&self, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+        // A file a run killed outright left, decrypted pages among them, goes at the next
+        // command, whatever that command is.
+        crate::paths::sweep_writes(ctx.home());
         let mut result = (self.traits.handler)(&self.matches, ctx)?;
         let notes = ctx.take_notes();
         if !notes.is_empty()

@@ -2,7 +2,7 @@
 //! pdf-goat (`cmd_sec_sign`, `cmd_sec_verify`, `cmd_convert_ocr`, `cmd_convert_from_office`).
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use std::process::{Child, Command as Process, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -204,7 +204,7 @@ fn path_text(path: &Path) -> Value {
 }
 
 fn read_source(path: &Path) -> Result<Vec<u8>, GoatError> {
-    fs::read(path).map_err(|error| GoatError::os(&error, path))
+    pdf_host::file::read(path).map_err(|error| GoatError::os(&error, path))
 }
 
 fn sec_sign(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
@@ -455,31 +455,26 @@ fn convert_from_office(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Va
         .map_err(|error| GoatError::os(&error, Path::new(&office2pdf)))?;
     let Some(Converted {
         status,
-        stdout,
-        stderr,
+        last_line,
+        warnings,
     }) = converted(child, output.temporary(), OFFICE_STALL)
         .map_err(|error| GoatError::os_unnamed(&error))?
     else {
         return Err(GoatError::message(format!(
-            "office2pdf made no progress for {} s: it used no CPU time, wrote no message and \
-             did not grow its output",
+            "office2pdf made no progress for {} s: it wrote no message and did not grow its \
+             output",
             OFFICE_STALL.as_secs()
         )));
     };
     let written = fs::metadata(output.temporary()).is_ok_and(|meta| meta.len() > 0);
     if !status.success() || !written {
-        let text = if stderr.is_empty() { &stdout } else { &stderr };
         return Err(GoatError::message(format!(
             "office2pdf failed: {}",
-            strip(text)
+            strip(&last_line)
         )));
     }
     output.publish(ctx)?;
-    let warnings: Vec<Value> = stderr
-        .lines()
-        .filter_map(|line| line.strip_prefix("Warning: "))
-        .map(Value::from)
-        .collect();
+    let warnings: Vec<Value> = warnings.into_iter().map(Value::from).collect();
     let pages = Document::open(&out)
         .and_then(|doc| doc.page_count())
         .map_err(|error| GoatError::message(format!("cannot open {}: {error}", out.display())))?;
@@ -493,39 +488,52 @@ fn convert_from_office(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Va
     Ok(result)
 }
 
-/// What a converter left when it ended: its exit status and what it wrote to its streams.
+/// What a converter left when it ended: its exit status, the last line it wrote (on stderr,
+/// or stdout when stderr is empty), and each distinct `Warning:` line on stderr in order.
 struct Converted {
     status: ExitStatus,
-    stdout: String,
-    stderr: String,
+    last_line: String,
+    warnings: Vec<String>,
 }
 
 /// Waits for `child`, a converter writing `output`, reading its stdout and stderr at once,
-/// so one that fills either stream cannot block. Progress is CPU time it used, bytes on
-/// either stream, or growth of `output`; after `stall` without any, the child is killed
-/// and `None` returned.
+/// so one that fills either stream cannot block. What it writes to them goes to files on disk,
+/// not memory, so a converter that writes without end is stopped by a full disk. Progress is
+/// output: bytes on either stream, or growth of `output`; CPU time alone is not, so a
+/// converter spinning in a loop is stopped too. After `stall` without progress, the child is
+/// killed and `None` returned.
 fn converted(mut child: Child, output: &Path, stall: Duration) -> io::Result<Option<Converted>> {
     let carried = Arc::new(AtomicU64::new(0));
+    // Why a stream could not be kept, such as a full disk.
+    let failed: Arc<std::sync::Mutex<Option<io::Error>>> = Arc::default();
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         let carried = Arc::clone(&carried);
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let mut chunk = [0u8; 8192];
-                while let Ok(n @ 1..) = pipe.read(&mut chunk) {
-                    bytes.extend_from_slice(&chunk[..n]);
-                    carried.fetch_add(n as u64, Ordering::Relaxed);
+        let failed = Arc::clone(&failed);
+        thread::spawn(move || -> io::Result<fs::File> {
+            let kept = (|| -> io::Result<fs::File> {
+                let mut file = tempfile::tempfile()?;
+                if let Some(mut pipe) = pipe {
+                    let mut chunk = [0u8; 8192];
+                    while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                        file.write_all(&chunk[..n])?;
+                        carried.fetch_add(n as u64, Ordering::Relaxed);
+                    }
                 }
+                file.seek(io::SeekFrom::Start(0))?;
+                Ok(file)
+            })();
+            if let Err(error) = &kept
+                && let Ok(mut failed) = failed.lock()
+            {
+                failed.get_or_insert_with(|| io::Error::new(error.kind(), error.to_string()));
             }
-            String::from_utf8_lossy(&bytes).into_owned()
+            kept
         })
     };
     let stdout = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
     let stderr = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
-    let pid = child.id();
     let progress = || {
         (
-            pdf_host::process::cpu_used(pid),
             carried.load(Ordering::Relaxed),
             fs::metadata(output).map_or(0, |meta| meta.len()),
         )
@@ -535,6 +543,11 @@ fn converted(mut child: Child, output: &Path, stall: Duration) -> io::Result<Opt
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break Some(status);
+        }
+        if failed.lock().is_ok_and(|failed| failed.is_some()) {
+            child.kill()?;
+            child.wait()?;
+            break None;
         }
         let now = progress();
         if now != last {
@@ -546,12 +559,56 @@ fn converted(mut child: Child, output: &Path, stall: Duration) -> io::Result<Opt
         }
         thread::sleep(OFFICE_POLL);
     };
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
-    Ok(status.map(|status| Converted {
+    if let Some(error) = failed.lock().ok().and_then(|mut failed| failed.take()) {
+        return Err(error);
+    }
+    let joined = |drain: thread::JoinHandle<io::Result<fs::File>>| {
+        drain
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("a converter stream reader stopped")))
+    };
+    let stdout = joined(stdout)?;
+    let stderr = joined(stderr)?;
+    let Some(status) = status else {
+        return Ok(None);
+    };
+    let mut warnings = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut last_err = None;
+    for line in io::BufRead::split(io::BufReader::new(stderr), b'\n') {
+        let line = String::from_utf8_lossy(&line?).into_owned();
+        if let Some(warning) = line.strip_prefix("Warning: ")
+            && seen.insert(warning.to_owned())
+        {
+            if seen.len().is_power_of_two() {
+                pdf_host::memory::check_items(seen.len() as u64, (2 * warning.len()) as u64)
+                    .map_err(|shortfall| {
+                        io::Error::other(format!("office2pdf's warnings {shortfall}"))
+                    })?;
+            }
+            warnings.push(warning.to_owned());
+        }
+        if !line.trim().is_empty() {
+            last_err = Some(line);
+        }
+    }
+    let last_line = match last_err {
+        Some(line) => line,
+        None => {
+            let mut last_out = String::new();
+            for line in io::BufRead::split(io::BufReader::new(stdout), b'\n') {
+                let line = String::from_utf8_lossy(&line?).into_owned();
+                if !line.trim().is_empty() {
+                    last_out = line;
+                }
+            }
+            last_out
+        }
+    };
+    Ok(Some(Converted {
         status,
-        stdout,
-        stderr,
+        last_line,
+        warnings,
     }))
 }
 
@@ -633,20 +690,42 @@ mod tests {
         )
         .expect("finishes");
         assert!(done.status.success());
-        assert_eq!(done.stderr.lines().count(), 15);
+        assert_eq!(done.last_line, "working");
     }
 
     #[test]
-    fn a_converter_using_the_processor_runs_past_the_stall_window() {
-        // A million additions in the shell, about two seconds here, five times the 400 ms
-        // window, with no output and no message.
+    fn a_converter_spinning_without_output_is_stopped_after_the_stall_window() {
+        // A million additions in the shell, about two seconds here, with no output and no
+        // message: CPU time alone used to count as progress, so a converter stuck in a loop
+        // ran forever.
         let directory = tempfile::tempdir().expect("directory");
-        let done = finished(
+        let started = Instant::now();
+        let result = finished(
             "i=0; while [ $i -lt 1000000 ]; do i=$((i+1)); done",
             &directory.path().join("out.pdf"),
             Duration::from_millis(400),
+        );
+        assert!(result.is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_converter_repeating_a_warning_reports_it_once() {
+        // Ten thousand copies of one warning and one of another: each distinct warning once,
+        // in the order they came, read back from disk.
+        let directory = tempfile::tempdir().expect("directory");
+        let done = finished(
+            "i=0; while [ $i -lt 10000 ]; do echo 'Warning: font substituted' >&2; i=$((i+1)); done; \
+             echo 'Warning: image skipped' >&2",
+            &directory.path().join("out.pdf"),
+            Duration::from_secs(5),
         )
         .expect("finishes");
-        assert!(done.status.success());
+        assert_eq!(done.warnings, ["font substituted", "image skipped"]);
+        assert_eq!(done.last_line, "Warning: image skipped");
     }
 }

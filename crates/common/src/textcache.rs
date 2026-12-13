@@ -4,7 +4,6 @@
 //! installations. Every failure disables or skips the cache and never fails the verb.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -68,19 +67,20 @@ pub struct DocumentKey {
     pub digest: Vec<u8>,
 }
 
-/// `document_key(path)`: the key, or `None` when the file cannot be read.
+/// `document_key(path)`: the key, or `None` when the file cannot be read or is not a regular
+/// file.
 pub fn document_key(path: &Path) -> Option<DocumentKey> {
-    let metadata = fs::metadata(path).ok()?;
+    let mut file = pdf_host::file::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
     let size = metadata.len();
     let mtime_ns = metadata
         .mtime()
         .checked_mul(1_000_000_000)?
         .checked_add(metadata.mtime_nsec())?;
-    let mut file = File::open(path).ok()?;
     let mut digest = Blake2b512::new();
     let mut buffer = Vec::new();
     if size <= HASH_WINDOW {
-        file.read_to_end(&mut buffer).ok()?;
+        (&mut file).take(size).read_to_end(&mut buffer).ok()?;
         digest.update(&buffer);
     } else {
         (&mut file).take(MIB).read_to_end(&mut buffer).ok()?;

@@ -12,7 +12,8 @@ use pdf_interp::{
     AnnotationEvent, Brush, ClipEvent, ClipOrigin, ContentSource, Device, FillEvent, FillRule,
     FormCall, FormEvent, Glyph, GlyphPos, GroupEvent, ImageEvent, ImageMaskEvent, InterpError,
     LineCap, LineJoin, Paint, Path, PdfImage, Provenance, RunOptions, Shading, ShadingEvent,
-    SoftMask, StrokeEvent, StrokeStyle, TextRun, TilingPaint, Type3GlyphEvent, unrotated_transform,
+    SoftMask, StrokeEvent, StrokeStyle, TextRun, TilingPaint, Type3GlyphEvent, UnreadEvent,
+    unrotated_transform,
 };
 
 use crate::path_redact::Pen;
@@ -288,6 +289,19 @@ impl Device for Probe {
     fn begin_group(&mut self, event: &GroupEvent<'_>) {
         self.mask(event.soft_mask);
     }
+
+    /// What content that cannot be read would draw is not known, so it may be text or images.
+    fn unread(&mut self, _event: &UnreadEvent<'_>) {
+        self.found = true;
+    }
+}
+
+/// Why a redaction stops at content `event` reports it could not read: what that content
+/// draws, where, cannot be checked.
+pub(crate) fn unreadable(event: &UnreadEvent<'_>) -> EditError {
+    EditError::Message(format!(
+        "cannot redact: {event}, so what it draws cannot be checked; nothing was written"
+    ))
 }
 
 fn draws_content(tile: &TilingPaint<'_>) -> Result<bool, InterpError> {
@@ -353,6 +367,9 @@ struct Collector<'a> {
     /// in content the rewrite cuts.
     type3: Vec<(Provenance, GlyphPos)>,
     error: Option<EditError>,
+    /// Bytes the shows and images held take: a page whose forms draw each other twice over
+    /// holds twice as many at every level, so they must fit the memory available as they come.
+    held: u64,
 }
 
 impl Device for Collector<'_> {
@@ -422,7 +439,15 @@ impl Device for Collector<'_> {
                     program: run.font.program_glyph(glyph.gid),
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        if !self.hold(
+            (size_of::<Provenance>()
+                + size_of::<Show>()
+                + glyphs.len() * size_of::<GlyphEdit>()
+                + run.source.forms.len() * size_of::<FormCall>()) as u64,
+        ) {
+            return;
+        }
         self.shows.insert(
             run.source.clone(),
             Show {
@@ -496,6 +521,10 @@ impl Device for Collector<'_> {
     fn end_type3_glyph(&mut self) {
         self.type3.pop();
     }
+
+    fn unread(&mut self, event: &UnreadEvent<'_>) {
+        self.error.get_or_insert_with(|| unreadable(event));
+    }
 }
 
 impl Collector<'_> {
@@ -534,7 +563,10 @@ impl Collector<'_> {
         }
         match image_redact::redact(image, ctm, self.rects) {
             Ok(replacement) => {
-                self.images.insert(source.clone(), (replacement, regions));
+                let bytes = replacement.as_ref().map_or(0, |stream| stream.raw().len());
+                if self.hold((size_of::<Provenance>() + bytes) as u64) {
+                    self.images.insert(source.clone(), (replacement, regions));
+                }
             }
             Err(error) => self.error = Some(error),
         }
@@ -575,6 +607,23 @@ impl Collector<'_> {
         }
     }
 
+    /// Counts `bytes` more held, failing the collection when they pass the memory available.
+    fn hold(&mut self, bytes: u64) -> bool {
+        let before = self.held;
+        self.held = self.held.saturating_add(bytes);
+        if self.held.checked_ilog2() > before.checked_ilog2()
+            && let Err(shortfall) = pdf_host::memory::check(self.held)
+        {
+            self.error.get_or_insert_with(|| {
+                EditError::Message(format!(
+                    "cannot redact: what the page shows {shortfall}; nothing was written"
+                ))
+            });
+            return false;
+        }
+        true
+    }
+
     fn fail(&mut self, what: &str) {
         self.error.get_or_insert(EditError::Message(format!(
             "cannot cut {what} at a region's edge; nothing was written. Extend the region over all of it"
@@ -608,6 +657,7 @@ pub(crate) fn apply(
         clips: Clips::new(page.crop_box()),
         type3: Vec::new(),
         error: None,
+        held: 0,
     };
     let transform = pdf_interp::page_transform(&page)
         .invert()
@@ -650,6 +700,7 @@ pub(crate) fn apply(
         page_struct_parent: page.dict.get_i64(b"StructParents"),
         parents: None,
         edited_structure: HashSet::new(),
+        written: 0,
     };
     for (part, value) in streams.into_iter().enumerate() {
         let stream = value
@@ -753,6 +804,10 @@ struct Context<'a> {
     page_struct_parent: Option<i64>,
     parents: Option<HashMap<i64, Object>>,
     edited_structure: HashSet<ObjRef>,
+    /// Bytes of the forms rewritten so far: a form drawn through each of its callers is
+    /// rewritten once per call, so forms that draw each other twice over double at every level
+    /// and must fit the memory available as they come.
+    written: u64,
 }
 
 /// Structure and marked-content keys that carry a reading of the content.
@@ -2158,9 +2213,19 @@ impl<'a> Filter<'a> {
         dict.remove(b"Filter");
         dict.remove(b"DecodeParms");
         dict.insert("Resources", nested.resources);
-        let reference = context
-            .doc
-            .add(Stream::new(dict, write_content(&nested.out)));
+        let content = write_content(&nested.out);
+        let before = context.written;
+        context.written = context
+            .written
+            .saturating_add((content.len() + size_of::<Stream>()) as u64);
+        if context.written.checked_ilog2() > before.checked_ilog2() {
+            pdf_host::memory::check(context.written).map_err(|shortfall| {
+                EditError::Message(format!(
+                    "cannot redact: the forms rewritten {shortfall}; nothing was written"
+                ))
+            })?;
+        }
+        let reference = context.doc.add(Stream::new(dict, content));
         Ok((reference, removed))
     }
 
@@ -2536,6 +2601,10 @@ impl Device for Checker<'_> {
 
     fn end_type3_glyph(&mut self) {
         self.glyphs -= 1;
+    }
+
+    fn unread(&mut self, event: &UnreadEvent<'_>) {
+        self.report(unreadable(event));
     }
 }
 

@@ -318,7 +318,8 @@ fn repair(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatErr
     let resolved = goat_common::paths::resolve(source)?;
     let out = doc::output_path(matches, &resolved.to_string_lossy(), "repaired")?;
     let display = resolved.to_string_lossy().into_owned();
-    let bytes = std::fs::read(&resolved).map_err(|error| GoatError::os(&error, &resolved))?;
+    let bytes =
+        pdf_host::file::read(&resolved).map_err(|error| GoatError::os(&error, &resolved))?;
     let document = match Document::load(bytes) {
         Ok(document) => document,
         Err(PdfError::Io(error)) => return Err(GoatError::os(&error, &resolved)),

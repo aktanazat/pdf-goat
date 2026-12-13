@@ -1384,3 +1384,47 @@ fn a_failing_say_is_quoted_whole() {
     assert_eq!(body["error"], format!("say failed: {message}"), "{body}");
     assert!(!out.exists());
 }
+
+#[test]
+fn a_device_or_a_pipe_given_as_the_input_is_refused_at_once() {
+    // /dev/zero never ends, and a pipe nobody writes to never answers: reading either used to
+    // fill memory or wait forever.
+    let home = home();
+    let fifo = home.path().join("pipe");
+    let name = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).expect("path");
+    // SAFETY: `name` is a NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+    for input in ["/dev/zero", fifo.to_str().expect("path")] {
+        let (code, body) = run(home.path(), &["text", input]);
+        assert_eq!(code, 1, "{input}: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("is not a regular file")),
+            "{input}: {body}"
+        );
+    }
+}
+
+#[test]
+fn a_command_that_writes_nothing_still_removes_what_a_killed_write_left() {
+    // A decrypted temporary file a run killed outright left used to stay until some later
+    // command wrote a file.
+    let home = home();
+    let journals = home.path().join("writes");
+    std::fs::create_dir_all(&journals).expect("journals");
+    let left = home.path().join(".pdf-goat.1.0123456789abcdef.part");
+    std::fs::write(&left, b"%PDF-1.7 decrypted pages").expect("left");
+    let hex: String = left
+        .to_str()
+        .expect("path")
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    std::fs::write(journals.join("1.0.journal"), format!("made {hex}\n")).expect("journal");
+    let source = source_pdf(home.path());
+    let (code, body) = run(home.path(), &["info", &source]);
+    assert_eq!(code, 0, "{body}");
+    assert!(!left.exists(), "the killed write's temporary file stays");
+    assert!(!journals.join("1.0.journal").exists(), "the journal stays");
+}

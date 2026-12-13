@@ -97,6 +97,11 @@ pub(crate) fn decode_with(
         .ok_or(OverflowError::PlacementCoordinate)?;
     let mut first_s: i32 = 0;
     let mut instance_count = 0;
+    // Once the data has run out, the decoder is fed only the 0xFF bytes it is extended with:
+    // back in a state it was in, it decodes the instances since then again and again, the
+    // same symbols at the same offsets, as many times as the region asks. Only where they
+    // land differs, and nothing in the data decides it, so that is a broken stream.
+    let mut stalls = crate::limits::Stalls::default();
 
     // Every strip places at least its first symbol, so the strips end within the count.
     while instance_count < header.num_instances {
@@ -112,6 +117,20 @@ pub(crate) fn decode_with(
             // Prevent infinite loop for invalid files.
             if instance_count > header.num_instances {
                 bail!(SymbolError::TooManySymbols);
+            }
+            if let DecodeContext::Arithmetic {
+                decoder,
+                contexts,
+                gr_contexts,
+            } = &ctx
+            {
+                stalls.note(false, decoder.exhausted(), |state| {
+                    use core::hash::Hasher;
+                    decoder.hash_state(state);
+                    contexts.hash_state(state);
+                    crate::limits::hash_contexts(gr_contexts, state);
+                    state.write_u8(u8::from(first_symbol_in_strip));
+                })?;
             }
 
             if first_symbol_in_strip {
@@ -238,6 +257,24 @@ pub(crate) struct TextRegionContexts {
 }
 
 impl TextRegionContexts {
+    /// Feeds every context memory, which decide with the decoder's registers what it decodes.
+    pub(crate) fn hash_state(&self, state: &mut impl core::hash::Hasher) {
+        for decoder in [
+            &self.iadt,
+            &self.iafs,
+            &self.iads,
+            &self.iait,
+            &self.iari,
+            &self.iardw,
+            &self.iardh,
+            &self.iardx,
+            &self.iardy,
+        ] {
+            decoder.hash_state(state);
+        }
+        self.iaid.hash_state(state);
+    }
+
     /// Create new text region contexts with the given symbol code length.
     pub(crate) fn new(symbol_code_length: u32) -> Self {
         Self {

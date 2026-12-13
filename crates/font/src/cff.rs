@@ -632,7 +632,7 @@ impl Cff {
             global_subrs: &self.global_subrs,
             local_subrs: private.subrs.as_ref(),
         };
-        let out = run_type2(&ctx, code)?;
+        let out = run_type2(&ctx, code, u32::from(gid))?;
         let mut width = out
             .width
             .map_or(private.default_width, |w| w + private.nominal_width);

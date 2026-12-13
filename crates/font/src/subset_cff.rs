@@ -23,6 +23,7 @@ const OP_CHARSTRINGS: u16 = 17;
 const OP_PRIVATE: u16 = 18;
 const OP_SUBRS: u16 = 19;
 const OP_ROS: u16 = 0x0C1E;
+const OP_CID_COUNT: u16 = 0x0C22;
 const OP_FDARRAY: u16 = 0x0C24;
 const OP_FDSELECT: u16 = 0x0C25;
 const OP_FONT_NAME: u16 = 0x0C26;
@@ -1067,6 +1068,12 @@ pub(crate) fn renumber_cff(
         .chain([(OP_ROS, 2)])
         .collect();
     let mut top_values = renamed(&source.top, &top_ops, &mut strings)?;
+    // CIDCount follows the CIDs the program now has, not the ones its source had: two
+    // documents that differed only in removed text then carry the same program.
+    if let Some(cids) = cids {
+        let count = cids.iter().max().map_or(1, |&cid| i64::from(cid) + 1);
+        top_values.push((OP_CID_COUNT, vec![count]));
+    }
     let fd_values = source
         .font_dicts
         .iter()
@@ -1172,4 +1179,31 @@ pub(crate) fn cff_closure(
         .collect();
     source.walk(&mut glyphs, seac_glyph)?;
     Ok(glyphs.into_iter().collect())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod cid_count {
+    use super::{Source, entry, renumber_cff};
+    use crate::font::Font;
+
+    #[test]
+    fn a_renumbered_cid_program_counts_only_the_cids_it_has() {
+        // Apple SD Gothic Neo's program counts 18,662 CIDs. Renumbered to three glyphs at
+        // CIDs 1 to 3 it used to keep that count, which differs from document to document with
+        // the glyphs a producer's subset had.
+        let data = std::fs::read("/System/Library/Fonts/AppleSDGothicNeo.ttc").expect("font");
+        let font = Font::parse_face(data, 0).expect("face");
+        let (program, _) = renumber_cff(
+            font.cff_bytes(),
+            &[10, 20, 30],
+            Some(&[1, 2, 3]),
+            &|_| None,
+            "Test",
+        )
+        .expect("renumbered");
+        let source = Source::parse(&program).expect("program");
+        let count =
+            entry(&source.top, 0x0C22).and_then(|count| count.ints.first().copied().flatten());
+        assert_eq!(count, Some(4));
+    }
 }

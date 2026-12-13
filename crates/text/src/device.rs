@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use pdf_core::{Document, Page};
-use pdf_interp::{Brush, Device, FontSubtype, Paint, PdfFont, TextRun};
+use pdf_interp::{Brush, Device, FontSubtype, Paint, PdfFont, TextRun, UnreadEvent};
 
 use crate::geom::{M, P, Q, R};
 use crate::{Block, Char, FontInfo, GlyphSource, ImageBlock, Line, TextBlock, TextFlags, TextPage};
@@ -71,6 +71,9 @@ pub(crate) struct StextDevice<'a> {
     pub parents: Vec<i64>,
     pub parent_tree: Option<Vec<(i64, pdf_core::Object)>>,
     error: Option<crate::TextError>,
+    /// Characters held: a page whose forms draw each other twice over holds twice as many at
+    /// every level, so they must fit the memory available as they come.
+    held: u64,
 }
 
 impl<'a> StextDevice<'a> {
@@ -101,6 +104,7 @@ impl<'a> StextDevice<'a> {
             parents: vec![page.dict.get_i64(b"StructParents").unwrap_or(-1)],
             parent_tree: None,
             error: None,
+            held: 0,
         }
     }
 
@@ -437,6 +441,22 @@ impl<'a> StextDevice<'a> {
         }
         let size = item.trm.expansion();
         let quad = crate::output::char_quad(raw, p, size, info, line.wmode, line.dir).quad();
+        self.held += 1;
+        if self.held.is_power_of_two()
+            && let Err(shortfall) =
+                pdf_host::memory::check_items(self.held, size_of::<RawChar>() as u64)
+        {
+            self.error.get_or_insert_with(|| {
+                crate::TextError::Interp(format!("the page's characters {shortfall}"))
+            });
+            return;
+        }
+        let Some(RawBlock::Text(lines)) = self.blocks.last_mut() else {
+            return;
+        };
+        let Some(line) = lines.last_mut() else {
+            return;
+        };
         line.chars.push(RawChar {
             raw,
             value: Char {
@@ -544,6 +564,14 @@ impl<'a> StextDevice<'a> {
 }
 
 impl Device for StextDevice<'_> {
+    fn unread(&mut self, event: &UnreadEvent<'_>) {
+        if self.options.contains(TextFlags::ALL_CONTENT) {
+            self.error.get_or_insert_with(|| {
+                crate::TextError::Interp(format!("the page's words cannot all be found: {event}"))
+            });
+        }
+    }
+
     fn text(&mut self, run: &TextRun<'_>) {
         if run.glyphs.is_empty() {
             return;

@@ -9,10 +9,10 @@ use pdf_font::{
     FontRequest, PathOp, Script, Standard14, ToUnicodeMap,
 };
 
-use crate::InterpError;
 use crate::device::GlyphText;
 use crate::font_data::{AGL_DUPLICATES, GLYPH_NAMES_EXTRA, TRUETYPE_UCS2};
 use crate::path::Path;
+use crate::{InterpError, Lenient};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FontSubtype {
@@ -105,7 +105,8 @@ struct VMetric {
 #[derive(Debug)]
 pub(crate) struct CharProc {
     pub(crate) object: ObjRef,
-    pub(crate) stream: Stream,
+    /// The procedure, `None` when its /CharProcs entry cannot be read as a stream.
+    pub(crate) stream: Option<Stream>,
 }
 #[derive(Debug)]
 pub(crate) struct Type3 {
@@ -784,18 +785,18 @@ fn load_type0(doc: &Document, dict: &Dict, font: &mut PdfFont) -> Result<(), Int
     let first = descendants
         .as_array()
         .and_then(|a| a.first())
-        .ok_or_else(|| InterpError::Limit("cid font is missing descendant fonts".into()))?;
+        .ok_or_else(|| InterpError::invalid("cid font is missing descendant fonts"))?;
     let child = doc
         .resolve_dict(first)?
-        .ok_or_else(|| InterpError::Limit("invalid descendant font".into()))?;
+        .ok_or_else(|| InterpError::invalid("invalid descendant font"))?;
     let fftype: &[u8] = match child.get_name(b"Subtype") {
         Some(b"CIDFontType0") => b"FontFile3",
         Some(b"CIDFontType2") => b"FontFile2",
-        _ => return Err(InterpError::Limit("unknown cid font type".into())),
+        _ => return Err(InterpError::unsupported("unknown cid font type")),
     };
     let encoding = dict
         .get(b"Encoding")
-        .ok_or_else(|| InterpError::Limit("font missing encoding".into()))?;
+        .ok_or_else(|| InterpError::invalid("font missing encoding"))?;
     let cmap = load_cmap(doc, encoding, &mut Vec::new())?;
     font.wmode = u8::from(cmap.is_vertical());
     let identity = cmap.name().is_some_and(|n| n.contains("Identity-"));
@@ -814,7 +815,7 @@ fn load_type0(doc: &Document, dict: &Dict, font: &mut PdfFont) -> Result<(), Int
         .unwrap_or_else(|| "Adobe-Identity".into());
     let desc = child
         .get(b"FontDescriptor")
-        .ok_or_else(|| InterpError::Limit("missing font descriptor".into()))?;
+        .ok_or_else(|| InterpError::invalid("missing font descriptor"))?;
     let desc = doc.resolve_dict(desc)?.unwrap_or_default();
     let child_name = name(&child, b"BaseFont");
     if !child_name.is_empty() {
@@ -950,7 +951,7 @@ fn load_type3(
     font.descender = font.bbox.y0;
     let enc = dict
         .get(b"Encoding")
-        .ok_or_else(|| InterpError::Limit("Type3 font missing Encoding".into()))?;
+        .ok_or_else(|| InterpError::invalid("Type3 font missing Encoding"))?;
     let names = load_encoding(doc, Some(enc), None)?;
     font.cid_to_ucs = names
         .iter()
@@ -968,7 +969,7 @@ fn load_type3(
     let widths = doc.resolve_key(dict, b"Widths")?;
     let widths = widths
         .as_array()
-        .ok_or_else(|| InterpError::Limit("Type3 font missing Widths".into()))?;
+        .ok_or_else(|| InterpError::invalid("Type3 font missing Widths"))?;
     let first = dict.get(b"FirstChar").map_or(0, integer).clamp(0, 255) as usize;
     let last = dict.get(b"LastChar").map_or(0, integer).clamp(0, 255) as usize;
     let mut advances = [0.0; 256];
@@ -989,23 +990,22 @@ fn load_type3(
     let procs = doc.resolve_key(dict, b"CharProcs")?;
     let procs = procs
         .as_dict()
-        .ok_or_else(|| InterpError::Limit("Type3 font missing CharProcs".into()))?;
+        .ok_or_else(|| InterpError::invalid("Type3 font missing CharProcs"))?;
     let procs = names
         .iter()
         .map(|name| {
-            name.as_ref()
-                .and_then(|n| procs.get(n.as_bytes()))
-                .and_then(|o| {
-                    doc.resolve_stream(o).ok().flatten().map(|stream| CharProc {
-                        object: o.as_reference().unwrap_or(ObjRef {
-                            num: 0,
-                            generation: 0,
-                        }),
-                        stream,
-                    })
-                })
+            let Some(o) = name.as_ref().and_then(|n| procs.get(n.as_bytes())) else {
+                return Ok(None);
+            };
+            Ok(Some(CharProc {
+                object: o.as_reference().unwrap_or(ObjRef {
+                    num: 0,
+                    generation: 0,
+                }),
+                stream: doc.resolve_stream(o).lenient()?.flatten(),
+            }))
         })
-        .collect();
+        .collect::<Result<_, InterpError>>()?;
     let resources = dict
         .get(b"Resources")
         .map(|o| doc.resolve_dict(o))
@@ -1218,7 +1218,7 @@ fn substitute(font: &mut PdfFont, collection: Option<&str>) -> Result<(), Interp
                 script,
             })
             .and_then(|s| s.load().ok())
-            .ok_or_else(|| InterpError::Limit("no CJK substitute font found".into()))?;
+            .ok_or_else(|| InterpError::unsupported("no CJK substitute font found"))?;
         set_face(font, Arc::new(face));
     } else {
         let family = if flags.mono {
@@ -1388,17 +1388,17 @@ fn load_cmap(
         _ => None,
     };
     if id.is_some_and(|id| chain.contains(&id)) {
-        return Err(InterpError::Limit("recursive CMap".into()));
+        return Err(InterpError::invalid("recursive CMap"));
     }
     pdf_host::stack::check()
         .map_err(|_| InterpError::Limit("CMaps used deeper than the stack holds".into()))?;
     let object = doc.resolve(object)?;
     match object {
         Object::Name(n) => CMap::predefined(&String::from_utf8_lossy(n.as_bytes()))
-            .map_err(|e| InterpError::Limit(e.to_string())),
+            .map_err(|e| InterpError::font(&e)),
         Object::Stream(s) => {
-            let mut cmap = CMap::parse(&doc.decode_stream(&s)?.data)
-                .map_err(|e| InterpError::Limit(e.to_string()))?;
+            let mut cmap =
+                CMap::parse(&doc.decode_stream(&s)?.data).map_err(|e| InterpError::font(&e))?;
             if let Some(base) = s.dict.get(b"UseCMap") {
                 chain.extend(id);
                 let base = load_cmap(doc, base, chain);
@@ -1409,7 +1409,7 @@ fn load_cmap(
             }
             Ok(cmap)
         }
-        _ => Err(InterpError::Limit("font missing encoding".into())),
+        _ => Err(InterpError::invalid("font missing encoding")),
     }
 }
 fn metric(table: &[HMetric], cid: u32) -> Option<&HMetric> {
