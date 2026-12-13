@@ -730,6 +730,21 @@ def corrupt_compiled_model(cache):
     return None
 
 
+def remove_set_aside(source, target, fresh):
+    """Removes `target`, where pdf-goat moved the model at `source` aside, when both are what
+    that move makes: a model in this check's own cache under `fresh`, and a directory in the
+    system temporary directory named for that model. Anything else stays."""
+    build, model = os.path.normpath(source).split(os.sep)[-2:]
+    name = os.path.basename(os.path.normpath(target))
+    ours = (os.path.realpath(source).startswith(os.path.realpath(fresh) + os.sep)
+            and os.path.dirname(os.path.realpath(target)) == os.path.realpath(tempfile.gettempdir())
+            and name.startswith("pdf-goat-damaged-recognizer-")
+            and name.endswith(f"-{build}-{model}")
+            and os.path.isdir(target) and not os.path.islink(target))
+    if ours:
+        shutil.rmtree(target)
+
+
 def forced_rerun(text, fx, work, env):
     """ocr.md's OCR command on a fresh state directory: a new PDF_GOAT_HOME and a new user home,
     so macOS compiles the recognizer anew. The model it compiles is damaged while the scan is
@@ -777,10 +792,8 @@ def forced_rerun(text, fx, work, env):
             repairs = [w for w in warnings if re.search(OCR_REPAIRED, w)]
             for warning in repairs:
                 moved = re.search(r"moved (\S+) to (\S+) so macOS compiles it again", warning)
-                # The copy aside of a model from this check's own cache goes; nothing else.
-                if moved and os.path.realpath(moved.group(1)).startswith(
-                        os.path.realpath(fresh) + os.sep):
-                    shutil.rmtree(moved.group(2), ignore_errors=True)
+                if moved:
+                    remove_set_aside(moved.group(1), moved.group(2), fresh)
             others = [w for w in warnings if not re.search(OCR_REPAIRED, w) and not RERUN.search(w)]
             if not repairs or others:
                 status, rerun = "FAIL", f"the rerun should repair the model it was named for: {warnings}"
