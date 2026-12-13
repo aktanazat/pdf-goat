@@ -114,13 +114,14 @@ command fails, and a redaction fails on content it cannot read at all.
 A glyph's Type 1 or Type 2 charstring runs each subroutine once for each state
 it starts in, and its outline is sized before it is drawn. It may run at most
 ten times the bytes of the charstring and every subroutine it has reached since
-it last drew or hinted, or it fails naming the glyph. The ten is the subroutine
-nesting both formats allow (Adobe TN5177 and the Type 1 specification): a
-program that draws emits output, so running every byte at every depth the format
-allows without drawing anything is repetition with no result. The ten is not
-enforced as a depth; fonts that nest deeper still draw. Across the 211 Type 1
-and CFF fonts on a macOS 27 machine and in the test fixtures (1,083,448 glyphs),
-no glyph ran more than a tenth of what the bound allows.
+it last drew, or it fails naming the glyph; stem hints draw nothing and do not
+count. The ten is the subroutine nesting both formats allow (Adobe TN5177 and
+the Type 1 specification): a program that draws emits output, so running every
+byte at every depth the format allows without drawing anything is repetition
+with no result. The ten is not enforced as a depth; fonts that nest deeper still
+draw. Across the 211 Type 1 and CFF fonts on a macOS 27 machine and in the test
+fixtures (1,083,448 glyphs), no glyph ran more than a tenth of what the bound
+allows, with hints counted as drawing nothing.
 
 The CLI stores a derived text cache at `PDF_GOAT_HOME/cache.sqlite`. The
 `PDF_GOAT_CACHE_MB` setting limits cached row payloads to 256 MiB by default.

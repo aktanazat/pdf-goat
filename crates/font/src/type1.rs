@@ -392,7 +392,7 @@ impl Type1 {
             frames: vec![Frame::default()],
             effects: Vec::new(),
             memo: HashMap::new(),
-            recorded: 0,
+            held: 0,
             glyph: u32::from(gid),
             code: code.len() as u64,
             reached: HashSet::new(),
@@ -481,7 +481,7 @@ enum Step {
 #[derive(Default)]
 struct Frame {
     steps: Vec<Step>,
-    /// Whether it drew or hinted, itself or through its calls.
+    /// Whether it drew, itself or through its calls.
     output: bool,
     /// Whether it read or set where the pen is (flex, `hsbw`, `sbw`, `setcurrentpoint`).
     placed: bool,
@@ -540,13 +540,14 @@ struct Machine<'a> {
     frames: Vec<Frame>,
     effects: Vec<Effect>,
     memo: HashMap<Entry, usize>,
-    /// Steps recorded so far, which the memory available must hold.
-    recorded: u64,
+    /// Bytes the steps, effects and memo entries recorded so far take, which the memory
+    /// available must hold.
+    held: u64,
     glyph: u32,
     /// Bytes of the charstring and of every subroutine it has reached.
     code: u64,
     reached: HashSet<usize>,
-    /// Operations run since the glyph last drew or hinted.
+    /// Operations run since the glyph last drew.
     quiet: u64,
     /// The most `quiet` came to, as a share of what it may.
     #[cfg(test)]
@@ -586,8 +587,8 @@ impl Machine<'_> {
         Ok(out)
     }
 
-    /// Counts one operation run since the glyph last drew or hinted, failing past ten per byte
-    /// of the code it has reached (see [`crate::charstring`]).
+    /// Counts one operation run since the glyph last drew, failing past ten per byte of the code
+    /// it has reached (see [`crate::charstring`]).
     fn tick(&mut self) -> Result<()> {
         self.quiet += 1;
         let limit = self.code.saturating_mul(NESTING);
@@ -607,7 +608,7 @@ impl Machine<'_> {
         Ok(())
     }
 
-    /// The glyph drew or hinted.
+    /// The glyph drew.
     fn produced(&mut self) {
         self.quiet = 0;
         if let Some(frame) = self.frames.last_mut() {
@@ -622,14 +623,22 @@ impl Machine<'_> {
         }
     }
 
-    /// Records a step; the steps recorded grow while the memory available holds them.
-    fn record(&mut self, step: Step) -> Result<()> {
-        self.recorded += 1;
-        if self.recorded.is_power_of_two() {
-            pdf_host::memory::check_items(self.recorded, size_of::<Step>() as u64).map_err(
-                |_| FontError::LimitExceeded("Type 1 glyph steps beyond the memory available"),
-            )?;
+    /// Counts `bytes` more held, checking the memory available holds the whole each time it
+    /// doubles.
+    fn hold(&mut self, bytes: usize) -> Result<()> {
+        let before = self.held;
+        self.held = self.held.saturating_add(bytes as u64);
+        if self.held.ilog2() != before.max(1).ilog2() {
+            pdf_host::memory::check(self.held).map_err(|_| {
+                FontError::LimitExceeded("Type 1 glyph steps beyond the memory available")
+            })?;
         }
+        Ok(())
+    }
+
+    /// Records a step.
+    fn record(&mut self, step: Step) -> Result<()> {
+        self.hold(size_of::<Step>())?;
         if let Some(frame) = self.frames.last_mut() {
             frame.steps.push(step);
         }
@@ -751,6 +760,17 @@ impl Machine<'_> {
         let segments = steps
             .iter()
             .fold(0_u64, |sum, step| sum.saturating_add(self.segments(step)));
+        // The effect's steps were held as they were recorded; its vector's spare room, its
+        // exit state and the memo entry that finds it are held here.
+        let flex = self.flex.as_ref().map_or(0, Vec::len);
+        self.hold(
+            size_of::<Effect>()
+                + (steps.capacity() - steps.len()) * size_of::<Step>()
+                + (self.stack.len() + self.results.len() + 2 * flex) * size_of::<f64>()
+                + size_of::<(Entry, usize)>()
+                + (entry.stack.capacity() + entry.results.capacity()) * size_of::<u64>()
+                + entry.flex.as_ref().map_or(0, Vec::capacity) * size_of::<(u64, u64)>(),
+        )?;
         let id = self.effects.len();
         self.effects.push(Effect {
             steps,
@@ -801,10 +821,7 @@ impl Machine<'_> {
                     self.push(f64::from(i32::from_be_bytes(bytes)))?;
                 }
                 // hstem, vstem
-                1 | 3 => {
-                    self.stack.clear();
-                    self.produced();
-                }
+                1 | 3 => self.stack.clear(),
                 4 => {
                     let [dy] = self.args()?;
                     self.move_rel(0.0, dy)?;
@@ -877,10 +894,7 @@ impl Machine<'_> {
     fn escape(&mut self, op: u8) -> Result<Flow> {
         match op {
             // dotsection, vstem3, hstem3
-            0..=2 => {
-                self.stack.clear();
-                self.produced();
-            }
+            0..=2 => self.stack.clear(),
             6 => {
                 let [asb, adx, ady, bchar, achar] = self.args()?;
                 self.seac = Some(SeacArgs {
@@ -956,11 +970,6 @@ impl Machine<'_> {
                 {
                     points.push((self.x, self.y));
                 }
-            }
-            // Hint replacement.
-            3 => {
-                self.produced();
-                self.results = args;
             }
             _ => self.results = args,
         }

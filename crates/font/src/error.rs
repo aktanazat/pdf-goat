@@ -11,7 +11,7 @@ pub enum FontError {
     Unsupported(&'static str),
     /// A bound on recursion depth, operand count, work or allocation size was hit.
     LimitExceeded(&'static str),
-    /// Glyph `glyph`'s charstring ran `operations` operations since it last drew or hinted:
+    /// Glyph `glyph`'s charstring ran `operations` operations since it last drew:
     /// more than `limit`, ten times the bytes of the charstring and every subroutine it reached.
     /// Type 1 and Type 2 nest subroutines ten deep, so code that draws can run every byte at
     /// every depth the formats allow and still have drawn; past that it only repeats itself.
@@ -39,7 +39,7 @@ impl fmt::Display for FontError {
                 limit,
             } => write!(
                 f,
-                "glyph {glyph} ran {operations} charstring operations without drawing or hinting; \
+                "glyph {glyph} ran {operations} charstring operations without drawing; \
                  its code, run at each of the ten subroutine levels the format allows, runs at \
                  most {limit}"
             ),

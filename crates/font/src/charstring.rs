@@ -7,12 +7,15 @@
 //! the outline's size is known before any of it is drawn. The second pass draws it, if the
 //! memory available holds it.
 //!
-//! Subroutines that never repeat a state (each adds to a counter before it calls the next
-//! twice) defeat that, so a glyph also stops when it runs more operations since it last drew or
-//! hinted than ten times the bytes of the charstring and every subroutine it has reached: Type 2
+//! Subroutines that never repeat a state (each adds to a counter, or declares a stem hint,
+//! before it calls the next twice) defeat that, so a glyph also stops when it runs more
+//! operations since it last drew than ten times the bytes of the charstring and every
+//! subroutine it has reached: Type 2
 //! nests subroutines ten deep (Adobe TN5177, appendix B), so a program that draws runs every
 //! byte at every depth the format allows and has drawn by then; past that it repeats itself and
-//! draws nothing. The ten is not enforced as a depth: fonts that nest deeper still draw.
+//! draws nothing. The ten is not enforced as a depth: fonts that nest deeper still draw. Hints
+//! draw nothing, so they do not count as drawing. The steps, the effects and the states
+//! remembered grow, at their size in memory, while the memory available holds them.
 
 use std::collections::{HashMap, HashSet};
 
@@ -47,12 +50,12 @@ pub(crate) struct Type2Output {
 
 #[cfg(test)]
 thread_local! {
-    /// The most operations any glyph ran without drawing or hinting, as a share of what it
-    /// may, for measuring how far real fonts stay from the bound.
+    /// The most operations any glyph ran without drawing, as a share of what it may, for
+    /// measuring how far real fonts stay from the bound.
     pub(crate) static QUIETEST: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
 }
 
-/// What a glyph may run since it last drew or hinted, per byte of code it reached: the depth
+/// What a glyph may run since it last drew, per byte of code it reached: the depth
 /// Type 1 and Type 2 nest subroutines to.
 pub(crate) const NESTING: u64 = 10;
 
@@ -85,7 +88,7 @@ pub(crate) fn run_type2(
         frames: vec![Frame::default()],
         effects: Vec::new(),
         memo: HashMap::new(),
-        recorded: 0,
+        held: 0,
         glyph,
         code: charstring.len() as u64,
         reached: HashSet::new(),
@@ -132,7 +135,7 @@ enum Step {
 #[derive(Default)]
 struct Frame {
     steps: Vec<Step>,
-    /// Whether it drew or hinted, itself or through its calls.
+    /// Whether it drew, itself or through its calls.
     output: bool,
 }
 
@@ -141,7 +144,7 @@ struct Effect {
     steps: Vec<Step>,
     /// Segments its steps draw, with those of the calls among them.
     segments: u64,
-    /// Whether it drew or hinted.
+    /// Whether it drew.
     output: bool,
     exit: Exit,
 }
@@ -187,13 +190,14 @@ struct Machine<'a, 'c> {
     frames: Vec<Frame>,
     effects: Vec<Effect>,
     memo: HashMap<Entry, usize>,
-    /// Steps recorded so far, which the memory available must hold.
-    recorded: u64,
+    /// Bytes the steps, effects and memo entries recorded so far take, which the memory
+    /// available must hold.
+    held: u64,
     glyph: u32,
     /// Bytes of the charstring and of every subroutine it has reached.
     code: u64,
     reached: HashSet<(bool, u32)>,
-    /// Operations run since the glyph last drew or hinted.
+    /// Operations run since the glyph last drew.
     quiet: u64,
     /// The most `quiet` came to, as a share of what it may.
     #[cfg(test)]
@@ -233,8 +237,8 @@ impl Machine<'_, '_> {
         }
     }
 
-    /// Counts one operation run since the glyph last drew or hinted, failing past ten per byte
-    /// of the code it has reached.
+    /// Counts one operation run since the glyph last drew, failing past ten per byte of the code
+    /// it has reached.
     fn tick(&mut self) -> Result<()> {
         self.quiet += 1;
         let limit = self.code.saturating_mul(NESTING);
@@ -254,7 +258,7 @@ impl Machine<'_, '_> {
         Ok(())
     }
 
-    /// The glyph drew or hinted.
+    /// The glyph drew.
     fn produced(&mut self) {
         self.quiet = 0;
         if let Some(frame) = self.frames.last_mut() {
@@ -262,14 +266,22 @@ impl Machine<'_, '_> {
         }
     }
 
-    /// Records a step; the steps recorded grow while the memory available holds them.
-    fn record(&mut self, step: Step) -> Result<()> {
-        self.recorded += 1;
-        if self.recorded.is_power_of_two() {
-            pdf_host::memory::check_items(self.recorded, size_of::<Step>() as u64).map_err(
-                |_| FontError::LimitExceeded("Type 2 glyph steps beyond the memory available"),
-            )?;
+    /// Counts `bytes` more held, checking the memory available holds the whole each time it
+    /// doubles.
+    fn hold(&mut self, bytes: usize) -> Result<()> {
+        let before = self.held;
+        self.held = self.held.saturating_add(bytes as u64);
+        if self.held.ilog2() != before.max(1).ilog2() {
+            pdf_host::memory::check(self.held).map_err(|_| {
+                FontError::LimitExceeded("Type 2 glyph steps beyond the memory available")
+            })?;
         }
+        Ok(())
+    }
+
+    /// Records a step.
+    fn record(&mut self, step: Step) -> Result<()> {
+        self.hold(size_of::<Step>())?;
         if let Some(frame) = self.frames.last_mut() {
             frame.steps.push(step);
         }
@@ -366,6 +378,16 @@ impl Machine<'_, '_> {
         let segments = steps
             .iter()
             .fold(0_u64, |sum, step| sum.saturating_add(self.segments(step)));
+        // The effect's steps were held as they were recorded; its vector's spare room, its
+        // exit state and the memo entry that finds it are held here.
+        self.hold(
+            size_of::<Effect>()
+                + (steps.capacity() - steps.len()) * size_of::<Step>()
+                + self.stack.len() * size_of::<f64>()
+                + size_of::<(Entry, usize)>()
+                + entry.stack.capacity() * size_of::<u64>()
+                + entry.transient.as_ref().map_or(0, |_| size_of::<[u64; 32]>()),
+        )?;
         let id = self.effects.len();
         self.effects.push(Effect {
             steps,
@@ -464,14 +486,12 @@ impl Machine<'_, '_> {
                     self.take_width(self.stack.len() % 2 == 1);
                     self.stems += self.stack.len() / 2;
                     self.stack.clear();
-                    self.produced();
                 }
                 19 | 20 => {
                     self.take_width(self.stack.len() % 2 == 1);
                     self.stems += self.stack.len() / 2;
                     self.stack.clear();
                     i += self.stems.div_ceil(8);
-                    self.produced();
                 }
                 21 => {
                     self.take_width(self.stack.len() > 2);
@@ -862,7 +882,7 @@ mod headroom {
 
     /// Runs every glyph of every font this Mac has and every font the PDFs named in
     /// `PDF_GOAT_FONT_DIRS` (colon-separated directories) embed, and prints the most
-    /// operations any glyph ran without drawing or hinting as a share of its bound.
+    /// operations any glyph ran without drawing as a share of its bound.
     #[test]
     #[ignore = "reads the machine's fonts; run by hand to measure the bound's headroom"]
     fn real_fonts_stay_far_from_the_work_bound() {

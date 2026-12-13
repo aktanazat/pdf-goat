@@ -612,6 +612,27 @@ fn cff_subroutines_that_never_repeat_a_state_and_draw_nothing_fail_naming_the_gl
 }
 
 #[test]
+fn cff_subroutines_that_only_declare_hints_fail_naming_the_glyph() {
+    // Each call declares two stem hints first, so no call starts where another did (the stems
+    // declared are part of its state): 2^40 calls, none drawing. Hints draw nothing, so past
+    // ten operations per byte of code the glyph fails; counted as drawing, they kept it running
+    // until it held most of the memory available.
+    let hint = [cff_number(0), cff_number(10), vec![1]].concat();
+    let font = cff_subroutine_tree(&[], vec![11], &[hint.clone(), hint].concat());
+    match font.glyph_bounds(1) {
+        Err(FontError::Unproductive {
+            glyph,
+            operations,
+            limit,
+        }) => {
+            assert_eq!(glyph, 1);
+            assert!(operations > limit, "{operations} > {limit}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn a_composite_whose_levels_double_fails_before_placing_a_point() {
     // Each of forty levels uses the next twice: 2^40 rectangles from a font of a few hundred
     // bytes. Counted before any is placed, it fails at once; it used to place points until
