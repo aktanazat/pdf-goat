@@ -98,9 +98,15 @@ A run that takes longer than two seconds reports pages done on stderr every five
 seconds.
 
 Nothing an input decides (nesting, mesh sizes, table columns, buffer sizes) is
-capped by a fixed number. What needs memory checks the memory the machine has
-available first and fails saying both, as in `a shading's mesh needs 1.2 GiB of
-memory and 800.0 MiB is available`; nesting goes as deep as the thread's stack
+capped by a fixed number. What needs memory checks the memory the machine can
+give without swapping first (on macOS, free pages and the file-backed and
+purgeable pages it drops before it swaps; on Linux, `MemAvailable`), and
+structures that grow piece by piece check it as they grow. A request it does not
+cover fails saying both, as in `a shading's mesh needs 1.2 GiB of memory and
+800.0 MiB is available`. On macOS a request also fails when the system has come
+under memory pressure (warning or worse) since the command started and the
+command has grown meanwhile. Pressure that was there before it started is
+another program's doing, and refuses nothing that fits. Nesting goes as deep as the thread's stack
 holds, and a structure that refers back to itself is caught as a loop. Content
 that ran out of either is never read as missing or drawn as a stand-in: the
 command fails, and a redaction fails on content it cannot read at all.

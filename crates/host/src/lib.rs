@@ -1,5 +1,5 @@
-//! What the machine gives this process, read when asked: the memory it can still use, the
-//! stack the running thread has left, and the CPU time another process has used.
+//! What the machine gives this process, read when asked: the memory it can still use without
+//! swapping, the stack the running thread has left, and the files it may read whole.
 //!
 //! Every guard against hostile input sizes itself from these instead of from a fixed number,
 //! so a big document fits a big machine and a decompression or nesting bomb fails cleanly,
@@ -10,5 +10,4 @@
 pub mod exhaustion;
 pub mod file;
 pub mod memory;
-pub mod process;
 pub mod stack;
