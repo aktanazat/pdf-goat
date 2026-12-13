@@ -525,7 +525,10 @@ fn converted(mut child: Child, output: &Path, stall: Duration) -> io::Result<Opt
             if let Err(error) = &kept
                 && let Ok(mut failed) = failed.lock()
             {
-                failed.get_or_insert_with(|| io::Error::new(error.kind(), error.to_string()));
+                failed.get_or_insert_with(|| match error.raw_os_error() {
+                    Some(code) => io::Error::from_raw_os_error(code),
+                    None => io::Error::new(error.kind(), error.to_string()),
+                });
             }
             kept
         })
