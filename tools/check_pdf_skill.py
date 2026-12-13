@@ -768,19 +768,33 @@ def forced_rerun(text, fx, work, env):
     if problem or command is None:
         return [(line, "FAIL", problem or f"no warning names a command: {first.get('warnings')}")]
     rows.append((line, "PASS", first))
-    status, rerun = run_cmd(command, fenv)
-    if status == "PASS":
-        repairs = [w for w in rerun.get("warnings") or [] if re.search(OCR_REPAIRED, w)]
-        others = [w for w in rerun.get("warnings") or [] if not re.search(OCR_REPAIRED, w)]
-        for warning in repairs:
-            moved = re.search(r" to (\S+) so macOS compiles it again", warning)
-            if moved and os.path.isdir(moved.group(1)):
-                shutil.rmtree(moved.group(1))
-        if not repairs or others:
-            status, rerun = "FAIL", f"the rerun should only repair the model: {rerun.get('warnings')}"
-        elif not all(os.path.exists(path) for path in first.get("outputs", [])):
-            status, rerun = "FAIL", "the first run's output is gone"
-    rows.append((command, status, rerun))
+    # Each rerun moves the model the run before it left damaged aside, so macOS compiles it
+    # again; macOS can damage that one too, and the rerun then names the next command.
+    for _ in range(OCR_RERUNS):
+        status, rerun = run_cmd(command, fenv)
+        if status == "PASS":
+            warnings = rerun.get("warnings") or []
+            repairs = [w for w in warnings if re.search(OCR_REPAIRED, w)]
+            for warning in repairs:
+                moved = re.search(r"moved (\S+) to (\S+) so macOS compiles it again", warning)
+                # The copy aside of a model from this check's own cache goes; nothing else.
+                if moved and os.path.realpath(moved.group(1)).startswith(
+                        os.path.realpath(fresh) + os.sep):
+                    shutil.rmtree(moved.group(2), ignore_errors=True)
+            others = [w for w in warnings if not re.search(OCR_REPAIRED, w) and not RERUN.search(w)]
+            if not repairs or others:
+                status, rerun = "FAIL", f"the rerun should repair the model it was named for: {warnings}"
+            elif not all(os.path.exists(path) for path in first.get("outputs", [])):
+                status, rerun = "FAIL", "the first run's output is gone"
+        rows.append((command, status, rerun))
+        if status != "PASS":
+            break
+        command, problem = named_rerun(rerun)
+        if problem:
+            rows.append((command or "the next command", "FAIL", problem))
+            break
+        if command is None:
+            break
     return rows
 
 
