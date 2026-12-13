@@ -235,8 +235,13 @@ command, whatever it is, removes what a run killed outright left: its temporary
 files, whose random names no other file has, and an empty file holding a
 destination's name while it is still empty, so the same command can run again.
 Names, not inodes, identify the files, because exFAT gives a file a new inode when
-it is written. Nothing else is ever removed: a file that only looks like a
-temporary file is the user's.
+it is written. A journal an earlier version wrote names files by device and inode;
+such a file is removed only while it is still that file. Nothing else is ever
+removed: a file that only looks like a temporary file is the user's. On APFS,
+`security decrypt` writes the decrypted pages to a temporary file it unlinks as
+soon as it is made, then clones the finished file to the destination's name, so no
+kill leaves decrypted pages behind under any name. HFS+ and exFAT cannot name a
+file that has no name, so there the next command removes them instead.
 
 A run over pages that takes longer than two seconds says how far it has come on
 stderr, `pdf-goat: 3 of 40 pages done after 12 s`, every five seconds until it ends,

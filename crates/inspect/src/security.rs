@@ -322,12 +322,13 @@ fn save_checked(
             ));
         }
     }
-    paths::write_new(
-        ctx,
-        Path::new(out),
-        paths::Access::Owner,
-        reopened.source_bytes(),
-    )
+    // Pages saved without encryption are the decrypted document.
+    let access = if passwords.is_some() {
+        paths::Access::Owner
+    } else {
+        paths::Access::Secret
+    };
+    paths::write_new(ctx, Path::new(out), access, reopened.source_bytes())
 }
 
 /// A dictionary that PyMuPDF's scrub prints with `/S /JavaScript` somewhere inside.

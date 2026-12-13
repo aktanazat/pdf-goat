@@ -389,8 +389,15 @@ const JOURNALS: &str = "writes";
 /// Who may read a new output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
-    /// Its owner alone (mode 0600): what redaction, encryption and decryption write.
+    /// Its owner alone (mode 0600): what redaction and encryption write.
     Owner,
+    /// Its owner alone, and nowhere on disk under any name until it is complete, on a volume
+    /// that clones files (APFS): decrypted pages. Its temporary file is unlinked as soon as it
+    /// is made, so a run killed at any point leaves nothing behind, and the finished file is
+    /// cloned to its name. Another volume has no way to name a file that has none (HFS+ and
+    /// exFAT clone nothing, and macOS links no open file), so there it is an [`Access::Owner`]
+    /// file, which the next command removes when a run is killed outright.
+    Secret,
     /// Whoever the mode a new file gets (0666 less the umask) lets read it.
     Default,
 }
@@ -414,11 +421,15 @@ pub enum Access {
 /// as that. The next command removes what a journal nobody holds names, the empty file only
 /// while it is still empty, and then the journal: what a write killed outright (SIGKILL) left.
 /// Names, not inodes, identify the files, because exFAT gives a file a new inode when it is
-/// written.
+/// written. An [`Access::Secret`] output on a volume that clones files has no name at all until
+/// it is complete.
 pub struct Output {
     path: PathBuf,
     temporary: PathBuf,
     file: fs::File,
+    /// The temporary file was unlinked once made: its bytes are reached only through `file`,
+    /// and a clone gives them the output's name.
+    unlinked: bool,
     /// Whether the temporary file is gone: published or removed.
     done: bool,
     guard: cleanup::Guard,
@@ -473,23 +484,27 @@ impl Output {
             guard.add(&journal.path);
         }
         let mode = match access {
-            Access::Owner => 0o600,
+            Access::Owner | Access::Secret => 0o600,
             Access::Default => 0o666,
         };
         let extension = path.extension().filter(|_| extension);
         let (temporary, file) = temporary_in(&directory, &path, mode, extension, journal.as_mut())?;
         guard.add(&temporary);
+        let unlinked =
+            access == Access::Secret && clones(&directory) && fs::remove_file(&temporary).is_ok();
         Ok(Self {
             path,
             temporary,
             file,
+            unlinked,
             done: false,
             guard,
             journal,
         })
     }
 
-    /// The temporary file, for a writer that takes a path.
+    /// The temporary file, for a writer that takes a path. An [`Access::Secret`] output may
+    /// have none: a writer that takes a path writes [`Access::Owner`] files.
     pub fn temporary(&self) -> &Path {
         &self.temporary
     }
@@ -517,8 +532,13 @@ impl Output {
     /// Flushes the finished temporary file to disk and gives it its name, noting in `ctx` the
     /// warning a receipt carries when that took more than one step.
     pub fn publish(mut self, ctx: &Ctx) -> Result<(), GoatError> {
-        // A writer that took the path may have replaced the file the handle names.
-        let synced = fs::File::open(&self.temporary).and_then(|file| file.sync_all());
+        // A writer that took the path may have replaced the file the handle names; a file with
+        // no name has only the handle.
+        let synced = if self.unlinked {
+            self.file.sync_all()
+        } else {
+            fs::File::open(&self.temporary).and_then(|file| file.sync_all())
+        };
         if let Err(error) = synced {
             return Err(self.fail(&error));
         }
@@ -530,6 +550,12 @@ impl Output {
     }
 
     fn place(&mut self) -> Result<Published, GoatError> {
+        if self.unlinked {
+            return match clone_new(&self.file, &self.path) {
+                Ok(()) => Ok(self.placed(Published::Whole)),
+                Err(error) => Err(self.fail(&error)),
+            };
+        }
         match rename_new(&self.temporary, &self.path) {
             Ok(()) => return Ok(self.placed(Published::Whole)),
             Err(error) if !unsupported(&error) => return Err(self.fail(&error)),
@@ -594,6 +620,9 @@ impl Output {
     /// Removes the temporary file after `error`, saying so when that fails too.
     fn fail(&mut self, error: &io::Error) -> GoatError {
         self.done = true;
+        if self.unlinked {
+            return GoatError::os(error, &self.path);
+        }
         match fs::remove_file(&self.temporary) {
             Ok(()) => GoatError::os(error, &self.path),
             Err(cleanup) => GoatError::message(format!(
@@ -619,6 +648,52 @@ pub fn write_new(ctx: &Ctx, path: &Path, access: Access, bytes: &[u8]) -> Result
     let mut output = Output::new(ctx, path, access)?;
     output.write_all(bytes)?;
     output.publish(ctx)
+}
+
+/// Whether the volume holding `directory` clones files, so a file with no name can be given
+/// one whole: APFS.
+#[cfg(target_os = "macos")]
+fn clones(directory: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(name) = std::ffi::CString::new(directory.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: an all-zero statfs is valid: it holds integers and byte arrays only.
+    let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `name` is NUL-terminated and statfs writes one `libc::statfs` into `info`.
+    if unsafe { libc::statfs(name.as_ptr(), &raw mut info) } != 0 {
+        return false;
+    }
+    // SAFETY: the kernel NUL-terminates the type name within the array.
+    let kind = unsafe { std::ffi::CStr::from_ptr(info.f_fstypename.as_ptr()) };
+    kind.to_bytes() == b"apfs"
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clones(_directory: &Path) -> bool {
+    false
+}
+
+/// Gives the file `file` holds the name `to` whole, as a clone, refusing a name that exists.
+#[cfg(target_os = "macos")]
+fn clone_new(file: &fs::File, to: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+
+    let name = std::ffi::CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: the descriptor is open for the call and `name` is NUL-terminated.
+    if unsafe { libc::fclonefileat(file.as_raw_fd(), libc::AT_FDCWD, name.as_ptr(), 0) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clone_new(_file: &fs::File, _to: &Path) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::ENOTSUP))
 }
 
 /// An error a volume gives for an operation it does not implement.
@@ -660,7 +735,9 @@ fn temporary_in(
         if let Some(journal) = journal.as_deref_mut() {
             journal.record(Record::Made, &temporary);
         }
+        // Readable too: a clone reads the file it names.
         let created = fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .mode(mode)
@@ -798,6 +875,7 @@ pub(crate) fn sweep_writes(home: &Path) {
 /// then the journal.
 fn sweep(directory: &Path) {
     use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
 
     let Ok(entries) = fs::read_dir(directory) else {
@@ -826,11 +904,7 @@ fn sweep(directory: &Path) {
                     let record = Record::ALL
                         .into_iter()
                         .find(|record| record.word() == word)?;
-                    let bytes = (0..hex.len())
-                        .step_by(2)
-                        .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
-                        .collect::<Option<Vec<u8>>>()?;
-                    Some((record, PathBuf::from(OsString::from_vec(bytes))))
+                    Some((record, unhex(hex)?))
                 })
                 .collect();
             for (record, recorded) in &records {
@@ -850,9 +924,38 @@ fn sweep(directory: &Path) {
                     let _ = fs::remove_file(recorded);
                 }
             }
+            // Journals of earlier versions name each file by its device and inode, recorded
+            // once it existed: the file at the name is that file only while both still match.
+            for line in text.lines() {
+                let mut fields = line.split(' ');
+                let (Some(dev), Some(ino), Some(hex), None) =
+                    (fields.next(), fields.next(), fields.next(), fields.next())
+                else {
+                    continue;
+                };
+                let (Ok(dev), Ok(ino), Some(recorded)) =
+                    (dev.parse::<u64>(), ino.parse::<u64>(), unhex(hex))
+                else {
+                    continue;
+                };
+                if fs::symlink_metadata(&recorded).is_ok_and(|meta| {
+                    meta.file_type().is_file() && meta.dev() == dev && meta.ino() == ino
+                }) {
+                    let _ = fs::remove_file(&recorded);
+                }
+            }
         }
         let _ = fs::remove_file(&path);
     }
+}
+
+/// The path a journal line spells in hex.
+fn unhex(hex: &str) -> Option<PathBuf> {
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    Some(PathBuf::from(OsString::from_vec(bytes)))
 }
 
 /// While writes run, the signals that end a process first remove the files they made.
@@ -1131,6 +1234,70 @@ mod tests {
             assert!(out.path().join(name).exists(), "{name} was removed");
         }
         assert!(!journals.exists(), "journals left behind");
+    }
+
+    #[test]
+    fn a_journal_from_an_earlier_version_still_removes_the_files_it_recorded() {
+        // Earlier versions recorded each file's device and inode; a run of one killed outright
+        // left its temporary file, which the new sweep used to leave for good.
+        use std::os::unix::fs::MetadataExt;
+
+        let home = tempfile::tempdir().expect("state directory");
+        let out = tempfile::tempdir().expect("output directory");
+        let ctx = Ctx::new(home.path());
+        let journals = home.path().join(JOURNALS);
+        fs::create_dir_all(&journals).expect("journals");
+        let line = |path: &Path| {
+            let meta = fs::metadata(path).expect("recorded file");
+            let hex: String = path
+                .as_os_str()
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            format!("{} {} {hex}\n", meta.dev(), meta.ino())
+        };
+        let left = out.path().join(".pdf-goat.4242.0.part");
+        fs::write(&left, b"decrypted pages").expect("left");
+        // A recorded name that now holds another file: the user's, which stays.
+        let replaced = out.path().join(".pdf-goat.4242.1.part");
+        fs::write(&replaced, b"first").expect("recorded");
+        let mut record = line(&left) + &line(&replaced);
+        fs::remove_file(&replaced).expect("remove");
+        fs::write(out.path().join("spacer"), b"takes the freed inode").expect("spacer");
+        fs::write(&replaced, b"the user's own file").expect("another file");
+        record.push_str("not a record\n");
+        fs::write(journals.join("4242.0.journal"), record).expect("old journal");
+        write_new(&ctx, &out.path().join("next.pdf"), Access::Default, b"next").expect("write");
+        assert!(!left.exists(), "the old run's temporary file stays");
+        assert_eq!(fs::read(&replaced).expect("kept"), b"the user's own file");
+        assert!(!journals.exists(), "the old journal stays");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_secret_output_has_no_name_until_it_is_complete() {
+        // Decrypted pages: on APFS nothing in the directory names them while they are written,
+        // so no kill can leave them behind.
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().expect("state directory");
+        let out = tempfile::tempdir().expect("output directory");
+        let ctx = Ctx::new(home.path());
+        let path = out.path().join("plain.pdf");
+        let mut output = Output::new(&ctx, &path, Access::Secret).expect("plan");
+        output.write_all(b"decrypted pages").expect("write");
+        let names: Vec<_> = fs::read_dir(out.path())
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert!(names.is_empty(), "named while written: {names:?}");
+        output.publish(&ctx).expect("publish");
+        assert_eq!(fs::read(&path).expect("output"), b"decrypted pages");
+        let mode = fs::metadata(&path).expect("output").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let refused = Output::new(&ctx, &path, Access::Secret).expect_err("the name is taken");
+        assert!(refused.to_string().contains("File exists"), "{refused}");
     }
 
     #[test]
