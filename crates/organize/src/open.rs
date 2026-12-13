@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
 use goat_common::args::{optional, required};
-use goat_common::paths::{self, AtomicOutput};
+use goat_common::paths;
 use goat_common::{Ctx, GoatError};
 use pdf_core::{Document, Encryption, Error as PdfError, SaveOptions};
 use serde_json::{Map, Value};
@@ -23,15 +23,16 @@ pub(crate) fn source(matches: &ArgMatches) -> Result<PathBuf, GoatError> {
     paths::resolve(required::<String>(matches, "file")?)
 }
 
-/// `ensure_parent(a.output or default_out(src, suffix))`.
+/// `a.output or default_out(src, suffix)`, its parent directory created and its last
+/// component kept as given, for the publish to refuse anything already there.
 pub(crate) fn out_path(
     matches: &ArgMatches,
     src: &Path,
     suffix: &str,
 ) -> Result<PathBuf, GoatError> {
     match optional::<String>(matches, "output")?.filter(|path| !path.is_empty()) {
-        Some(path) => paths::ensure_parent(path),
-        None => paths::ensure_parent(&paths::default_out(&display(src), suffix, "pdf")?),
+        Some(path) => paths::new_output(path),
+        None => paths::new_output(&paths::default_out(&display(src), suffix, "pdf")?),
     }
 }
 
@@ -83,7 +84,7 @@ pub(crate) fn pdf_error(error: PdfError) -> GoatError {
 
 /// `_save_pdf`: PyMuPDF `save(garbage=2, deflate=True, use_objstms=1)`. PyMuPDF's default
 /// `encryption=PDF_ENCRYPT_NONE` writes an owner-password-only input unencrypted.
-pub(crate) fn save_mupdf(doc: &Document, out: &Path) -> Result<(), GoatError> {
+pub(crate) fn save_mupdf(ctx: &Ctx, doc: &Document, out: &Path) -> Result<(), GoatError> {
     let options = SaveOptions {
         compress_streams: true,
         object_streams: true,
@@ -91,24 +92,25 @@ pub(crate) fn save_mupdf(doc: &Document, out: &Path) -> Result<(), GoatError> {
         encryption: Encryption::Remove,
         ..SaveOptions::default()
     };
-    save(doc, out, &options)
+    save(ctx, doc, out, &options)
 }
 
 /// pikepdf `Pdf.save(out)`: a rewrite of the reachable objects, streams compressed, and
 /// no encryption.
-pub(crate) fn save_qpdf(doc: &Document, out: &Path) -> Result<(), GoatError> {
+pub(crate) fn save_qpdf(ctx: &Ctx, doc: &Document, out: &Path) -> Result<(), GoatError> {
     let options = SaveOptions {
         compress_streams: true,
         garbage_collect: true,
         encryption: Encryption::Remove,
         ..SaveOptions::default()
     };
-    save(doc, out, &options)
+    save(ctx, doc, out, &options)
 }
 
 /// An initially empty pikepdf document starts at PDF 1.3, independently of its inputs.
-pub(crate) fn save_qpdf_new(doc: &Document, out: &Path) -> Result<(), GoatError> {
+pub(crate) fn save_qpdf_new(ctx: &Ctx, doc: &Document, out: &Path) -> Result<(), GoatError> {
     save(
+        ctx,
         doc,
         out,
         &SaveOptions {
@@ -121,24 +123,13 @@ pub(crate) fn save_qpdf_new(doc: &Document, out: &Path) -> Result<(), GoatError>
     )
 }
 
-fn save(doc: &Document, out: &Path, options: &SaveOptions) -> Result<(), GoatError> {
-    doc.save(out, options).map_err(|error| match error {
-        PdfError::Io(error) => GoatError::os(&error, out),
+/// Publishes `doc` as a new file at `out`.
+fn save(ctx: &Ctx, doc: &Document, out: &Path, options: &SaveOptions) -> Result<(), GoatError> {
+    let bytes = doc.save_to_bytes(options).map_err(|error| match error {
         PdfError::NeedsPassword => closed_or_encrypted(),
         other => pdf_error(other),
-    })
-}
-
-/// `with AtomicOutput(out) as partial`: write a new temporary file beside `out`, then rename
-/// it over `out`. A failed write leaves no partial behind.
-pub(crate) fn save_atomic(
-    ctx: &Ctx,
-    out: &Path,
-    save: impl FnOnce(&Path) -> Result<(), GoatError>,
-) -> Result<(), GoatError> {
-    let atomic = AtomicOutput::new(ctx, out)?;
-    save(atomic.partial())?;
-    atomic.commit()
+    })?;
+    paths::write_new(ctx, out, paths::Access::Default, &bytes)
 }
 
 /// A path in the CLI's text representation.

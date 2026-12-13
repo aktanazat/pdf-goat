@@ -23,12 +23,6 @@ const READ_SHARE: f64 = 0.5;
 const INK: u8 = 128;
 /// Side, in pixels, of the square cells unread ink is gathered in.
 const CELL: usize = 4;
-/// Unread ink blobs considered on one image: a skipped line holds one per
-/// word.
-const MAX_UNREAD: usize = 4096;
-/// Slabs of unread ink, and lines holding unknown glyphs, read a second
-/// time on one image.
-const MAX_REGIONS: usize = 16;
 /// A region taller than this many lines is read in slabs this tall.
 const SLAB_LINES: f64 = 4.0;
 /// A slab wider than this many line heights is read in pieces this wide
@@ -36,10 +30,6 @@ const SLAB_LINES: f64 = 4.0;
 const PIECE_LINES: f64 = 14.0;
 /// Line heights each piece reads past its share of a slab on either side.
 const PIECE_REACH: f64 = 3.0;
-/// Pieces one slab is read in.
-const MAX_PIECES: usize = 8;
-/// Pieces read on one image, over every round of [`read_unread`].
-const MAX_READS: usize = 64;
 /// Line heights each round of [`read_unread`] grows its pieces by on every
 /// side: Vision can miss a line in one crop and read it in another a few
 /// pixels larger.
@@ -55,8 +45,6 @@ const MIN_FILL: f64 = 0.2;
 const MAX_SOLID: f64 = 0.6;
 /// Share of each side of a box outline that its ink runs along.
 const BOX_SIDE: f64 = 0.8;
-/// Largest window, in pixels, searched for the mark under one word.
-const MAX_MARK_PIXELS: usize = 1 << 20;
 /// The Latin recognizer reads a glyph outside its alphabet, such as the yen
 /// sign, as a middle dot.
 const UNKNOWN_GLYPH: char = '\u{b7}';
@@ -215,14 +203,9 @@ fn read_unread(
     let line_height = typical_line_height(lines).unwrap_or(size.height / 80.0);
     let ink = InkGrid::new(bitmap);
     let mut found: Vec<Line> = Vec::new();
-    let mut reads = 0;
-    'rounds: for margin in ROUND_MARGINS.map(|lines| lines * line_height) {
+    for margin in ROUND_MARGINS.map(|lines| lines * line_height) {
         let slabs = unread_regions(&ink, lines.iter().chain(&found), line_height, size);
         for piece in slabs.into_iter().flat_map(|slab| pieces(slab, line_height)) {
-            if reads == MAX_READS {
-                break 'rounds;
-            }
-            reads += 1;
             let crop = at_least(piece.roi, MIN_READ_LINES * line_height, size);
             for line in read(grow(crop, margin, size))? {
                 let fresh = retain_words(line, |at| {
@@ -272,7 +255,7 @@ fn unread_regions<'a>(
     for line in read {
         unread.clear(line.quad.bounds());
     }
-    let blobs = unread.blobs(MAX_UNREAD, |blob, fill, solid| {
+    let blobs = unread.blobs(|blob, fill, solid| {
         blob.height >= line_height / 4.0
             && blob.width >= line_height / 4.0
             && fill >= MIN_FILL
@@ -303,12 +286,8 @@ fn unread_regions<'a>(
     regions.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
     let mut slabs = Vec::new();
     for region in regions {
-        if slabs.len() >= MAX_REGIONS {
-            break;
-        }
         ink.slabs(&unread, region, line_height, size, &mut slabs);
     }
-    slabs.truncate(MAX_REGIONS);
     slabs
 }
 
@@ -385,7 +364,7 @@ impl InkGrid {
     /// in pixels, that `keep` accepts given that box, the share of its
     /// cells' box its cells fill, and the share of them whose four
     /// neighbours are ink too.
-    fn blobs(&self, limit: usize, keep: impl Fn(Rect, f64, f64) -> bool) -> Vec<Rect> {
+    fn blobs(&self, keep: impl Fn(Rect, f64, f64) -> bool) -> Vec<Rect> {
         let columns = self.columns;
         let inked = |cell: usize| self.cells[cell] != 0;
         let mut unvisited: Vec<bool> = self.cells.iter().map(|&mark| mark != 0).collect();
@@ -442,9 +421,6 @@ impl InkGrid {
             let fill = count as f64 / (across * down) as f64;
             if keep(blob, fill, solid as f64 / count as f64) {
                 blobs.push(blob);
-                if blobs.len() == limit {
-                    break;
-                }
             }
         }
         blobs
@@ -489,8 +465,7 @@ impl InkGrid {
         let (ink_top, ink_bottom) = ((first * CELL) as f64, ((last + 1) * CELL) as f64);
         let top = quietest(ink_top - line_height, ink_top, ink_top);
         let bottom = quietest(ink_bottom, ink_bottom + line_height, ink_bottom);
-        let count =
-            (((bottom - top) / (line_height * SLAB_LINES)).ceil() as usize).clamp(1, MAX_REGIONS);
+        let count = (((bottom - top) / (line_height * SLAB_LINES)).ceil() as usize).max(1);
         let overlap = line_height / 4.0;
         let mut from = top;
         for k in 1..count {
@@ -542,7 +517,7 @@ impl Piece {
 /// on either side, so a word the share's edge cuts is whole in the piece
 /// that keeps it.
 fn pieces(slab: Rect, line_height: f64) -> Vec<Piece> {
-    let count = ((slab.width / (line_height * PIECE_LINES)).ceil() as usize).clamp(1, MAX_PIECES);
+    let count = ((slab.width / (line_height * PIECE_LINES)).ceil() as usize).max(1);
     let edge = |index: usize| slab.x + slab.width * index as f64 / count as f64;
     let reach = line_height * PIECE_REACH;
     let right = slab.x + slab.width;
@@ -705,7 +680,7 @@ fn is_box_outline(bitmap: &Bitmap<'_>, rect: Rect) -> bool {
         clamp(rect.y + rect.height + pad, height),
     );
     let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-    if w == 0 || h == 0 || w * h > MAX_MARK_PIXELS {
+    if w == 0 || h == 0 {
         return false;
     }
     let bytes = bitmap.format.bytes_per_pixel();
@@ -883,7 +858,6 @@ fn read_unknown_glyphs(
     for line in lines
         .iter_mut()
         .filter(|line| line.text.contains(UNKNOWN_GLYPH))
-        .take(MAX_REGIONS)
     {
         let bounds = line.quad.bounds();
         let region = grow(bounds, bounds.height / 2.0, size);

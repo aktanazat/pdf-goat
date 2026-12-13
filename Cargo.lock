@@ -930,6 +930,7 @@ dependencies = [
  "blake2",
  "clap",
  "libc",
+ "pdf-host",
  "rusqlite",
  "serde_json",
  "sha2",
@@ -1644,6 +1645,7 @@ dependencies = [
  "jpeg-encoder",
  "miniz_oxide 0.9.1",
  "pdf-codec-jbig2",
+ "pdf-host",
 ]
 
 [[package]]
@@ -1651,6 +1653,7 @@ name = "pdf-codec-jbig2"
 version = "0.3.0"
 dependencies = [
  "hayro-ccitt",
+ "pdf-host",
 ]
 
 [[package]]
@@ -1664,6 +1667,7 @@ dependencies = [
  "pdf-codec",
  "pdf-core",
  "pdf-font",
+ "pdf-host",
  "pdf-text",
  "pulldown-cmark",
  "resvg",
@@ -1686,6 +1690,7 @@ dependencies = [
  "md-5 0.10.6",
  "miniz_oxide 0.8.9",
  "pdf-crypt",
+ "pdf-host",
 ]
 
 [[package]]
@@ -1709,11 +1714,13 @@ dependencies = [
  "crc32fast",
  "goat-common",
  "goat-fixtures",
+ "libc",
  "miniz_oxide 0.8.9",
  "pdf-codec",
  "pdf-core",
  "pdf-font",
  "pdf-forms",
+ "pdf-host",
  "pdf-interp",
  "pdf-render",
  "pdf-text",
@@ -1730,6 +1737,7 @@ version = "0.1.0"
 dependencies = [
  "miniz_oxide 0.8.9",
  "pdf-core",
+ "pdf-host",
 ]
 
 [[package]]
@@ -1741,6 +1749,7 @@ dependencies = [
  "goat-fixtures",
  "pdf-core",
  "pdf-font",
+ "pdf-host",
  "pdf-interp",
  "pdf-render",
  "pdf-text",
@@ -1776,6 +1785,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdf-host"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "pdf-inspect"
 version = "0.1.0"
 dependencies = [
@@ -1787,6 +1803,7 @@ dependencies = [
  "pdf-core",
  "pdf-crypt",
  "pdf-font",
+ "pdf-host",
  "pdf-text",
  "serde_json",
  "tempfile",
@@ -1802,6 +1819,7 @@ dependencies = [
  "pdf-codec",
  "pdf-core",
  "pdf-font",
+ "pdf-host",
  "unicode-bidi",
 ]
 
@@ -1838,6 +1856,7 @@ dependencies = [
  "goat-fixtures",
  "pdf-core",
  "pdf-font",
+ "pdf-host",
  "serde_json",
  "tempfile",
 ]
@@ -1845,6 +1864,9 @@ dependencies = [
 [[package]]
 name = "pdf-raster"
 version = "0.1.0"
+dependencies = [
+ "pdf-host",
+]
 
 [[package]]
 name = "pdf-render"
@@ -1856,6 +1878,7 @@ dependencies = [
  "pdf-codec",
  "pdf-core",
  "pdf-font",
+ "pdf-host",
  "pdf-interp",
  "pdf-raster",
  "serde_json",
@@ -1887,6 +1910,7 @@ dependencies = [
  "pdf-core",
  "pdf-edit",
  "pdf-font",
+ "pdf-host",
  "pdf-inspect",
  "pdf-interp",
  "pdf-ocr",
@@ -2432,9 +2456,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.45"
+version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "log",
  "once_cell",
@@ -3199,9 +3223,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "ureq"
-version = "3.4.2"
+version = "3.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a7ac20be9b7726e0bbdbf974c059676d9acb1cd414961f570a4e8231cacd7fc"
+checksum = "3ac5cecf619ca81f66a96482db09687c9f7465af65f4300a8c30cca05bd5a59d"
 dependencies = [
  "base64",
  "flate2",
@@ -3216,9 +3240,9 @@ dependencies = [
 
 [[package]]
 name = "ureq-proto"
-version = "0.6.4"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f86fd172ccca569e458f61b6bdd6220965a9ef36e672a6852953b51a0e1583be"
+checksum = "622dce33c252115466d83f63e9744a18f12b4406aae51a01c15ad8fcf1185eb3"
 dependencies = [
  "base64",
  "http",
@@ -3366,9 +3390,9 @@ dependencies = [
 
 [[package]]
 name = "webpki-roots"
-version = "1.0.9"
+version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dcd9d09a39985f5344844e66b0c530a33843579125f23e21e9f0f220850f22a"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]

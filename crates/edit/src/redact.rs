@@ -1448,9 +1448,9 @@ impl<'a> Filter<'a> {
         source: ContentSource,
         forms: &[FormCall],
     ) -> Result<bool, EditError> {
-        if forms.len() > 64 {
-            return Err(EditError::Message("form nesting limit exceeded".into()));
-        }
+        // Forms nest as deep as the stack holds.
+        pdf_host::stack::check()
+            .map_err(|_| EditError::Message("forms nested deeper than the stack holds".into()))?;
         let chain: Arc<[FormCall]> = Arc::from(forms);
         for (index, mut operation) in ops.into_iter().enumerate() {
             let provenance = Provenance {
@@ -1471,10 +1471,12 @@ impl<'a> Filter<'a> {
             let mut pattern = None;
             match operation.operator.as_slice() {
                 b"q" => {
-                    if self.stack.len() >= 1024 {
-                        return Err(EditError::Message(
-                            "graphics state nesting limit exceeded".into(),
-                        ));
+                    // Saved states double while the memory available holds them.
+                    if self.stack.len() == self.stack.capacity() {
+                        let more = self.stack.capacity().max(8) * size_of_val(&self.state);
+                        pdf_host::memory::check(more as u64).map_err(|shortfall| {
+                            EditError::Message(format!("saved graphics states {shortfall}"))
+                        })?;
                     }
                     self.stack.push(self.state.clone());
                 }

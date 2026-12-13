@@ -35,6 +35,18 @@ impl<'a> ArithmeticDecoder<'a> {
         decoder
     }
 
+    /// Whether every byte of the data has been read: what it decodes now comes from the
+    /// 0xFF bytes the coder is extended with, not from the stream.
+    pub(crate) fn exhausted(&self) -> bool {
+        self.base_pointer as usize >= self.data.len()
+    }
+
+    /// Feeds the registers that, with the contexts, decide everything it decodes next.
+    pub(crate) fn hash_state(&self, state: &mut impl core::hash::Hasher) {
+        use core::hash::Hash;
+        (self.c, self.a, self.base_pointer, self.shift_count).hash(state);
+    }
+
     /// Read the next bit using the given context label.
     #[inline(always)]
     pub(crate) fn read_bit(&mut self, context: &mut ArithmeticDecoderContext) -> u32 {
@@ -204,7 +216,7 @@ impl<'a> ArithmeticDecoder<'a> {
 // difference).
 /// Bits 0-6 = index (0-46).
 /// Bit 7 = mps (0 or 1).
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, Hash)]
 pub(crate) struct ArithmeticDecoderContext(u8);
 
 impl ArithmeticDecoderContext {

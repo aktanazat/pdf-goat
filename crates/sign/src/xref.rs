@@ -9,9 +9,6 @@ use std::collections::HashSet;
 use pdf_core::filters::{decode, filter_chain};
 use pdf_core::{Dict, ObjRef, Object, parse_indirect_at, parse_object_at};
 
-const MAX_SECTIONS: usize = 512;
-const MAX_ENTRIES: i64 = 50_000_000;
-const DECODE_LIMIT: usize = 256 * 1024 * 1024;
 const EOF_WINDOW: usize = 1024;
 
 /// One cross-reference section and its trailer.
@@ -46,9 +43,6 @@ impl Chain {
         while let Some(at) = offset {
             if !seen.insert(at) {
                 return Err("Circular reference in cross-reference chain".to_owned());
-            }
-            if sections.len() >= MAX_SECTIONS {
-                return Err("Too many cross-reference sections".to_owned());
             }
             let section = read_section(data, at)?;
             offset = match section.trailer.get(b"Prev") {
@@ -139,7 +133,7 @@ fn read_table(data: &[u8], declared_offset: usize, start: usize) -> Result<Secti
         let count = cursor
             .int()
             .ok_or("malformed cross-reference subsection header")?;
-        if first < 0 || !(0..=MAX_ENTRIES).contains(&count) {
+        if first < 0 || count < 0 {
             return Err("malformed cross-reference subsection header".to_owned());
         }
         for index in 0..count {
@@ -194,7 +188,7 @@ fn read_stream_section(
         return Err("cross-reference stream is not a stream".to_owned());
     };
     let filters = filter_chain(stream.dict.get(b"Filter"), stream.dict.get(b"DecodeParms"));
-    let decoded = decode(stream.raw(), &filters, DECODE_LIMIT)
+    let decoded = decode(stream.raw(), &filters)
         .map_err(|e| format!("cross-reference stream: {e}"))?
         .data;
     let dict = stream.dict;
@@ -226,7 +220,7 @@ fn read_stream_section(
     let mut freed = Vec::new();
     let mut rows = decoded.chunks_exact(row_len.max(1));
     for &[first, count] in index.as_chunks::<2>().0 {
-        if first < 0 || !(0..=MAX_ENTRIES).contains(&count) {
+        if first < 0 || count < 0 {
             return Err("malformed /Index".to_owned());
         }
         for offset in 0..count {

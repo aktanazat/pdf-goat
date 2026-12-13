@@ -1,10 +1,9 @@
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use goat_common::args::{flag, int_value, optional, required};
-use goat_common::paths::{ensure_parent, resolve};
+use goat_common::paths::{Access, Output, new_output, resolve, write_new};
 use goat_common::pool::PageTask;
 use goat_common::textcache::{CachedTask, Form, PageEntry, cached_page_entries};
 use goat_common::{Ctx, GoatError, Registry, Verb};
@@ -206,7 +205,7 @@ fn text(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError
     let source = resolve(required::<String>(matches, "file")?)?;
     let output = optional::<String>(matches, "output")?
         .filter(|s| !s.is_empty())
-        .map(|s| ensure_parent(s))
+        .map(|s| new_output(s))
         .transpose()?;
     let pattern = optional::<String>(matches, "mask")?
         .filter(|s| !s.is_empty())
@@ -240,7 +239,7 @@ fn text(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError
         result["pages"] = pages.into();
         result["mode"] = "layout".into();
         if let Some(out) = &output {
-            fs::write(out, full).map_err(|e| GoatError::os(&e, out))?;
+            write_new(ctx, out, Access::Default, full.as_bytes())?;
         }
     } else {
         let (page_count, mut values) = texts(&source, spec, flag(matches, "no_cache")?, ctx)?;
@@ -254,17 +253,14 @@ fn text(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError
             + values.len().saturating_sub(1);
         result["char_count"] = count.into();
         if let Some(out) = output {
-            let mut handle = fs::File::create(&out).map_err(|e| GoatError::os(&e, &out))?;
+            let mut file = Output::new(ctx, &out, Access::Default)?;
             for (i, value) in values.iter().enumerate() {
                 if i != 0 {
-                    handle
-                        .write_all(b"\n")
-                        .map_err(|e| GoatError::os(&e, &out))?;
+                    file.write_all(b"\n")?;
                 }
-                handle
-                    .write_all(value.as_bytes())
-                    .map_err(|e| GoatError::os(&e, &out))?;
+                file.write_all(value.as_bytes())?;
             }
+            file.publish(ctx)?;
             result["page_count"] = page_count.into();
             if spec.is_some() {
                 result["selected_pages"] = indices.iter().map(|index| index + 1).collect();

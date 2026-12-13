@@ -149,7 +149,7 @@ fn set_metadata(document: &mut Document, entries: &[(String, Value)]) -> Result<
     Ok(())
 }
 
-fn meta_set(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn meta_set(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let mut opened = doc::open(required::<String>(matches, "file")?, Lib::PyMuPdf)?;
     let out = doc::output_path(matches, &opened.display(), "meta")?;
     if opened.doc.needs_password() {
@@ -165,13 +165,13 @@ fn meta_set(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, Goat
         }
     }
     set_metadata(&mut opened.doc, &entries)?;
-    doc::save(&opened.doc, &out, &doc::mupdf_save_options())?;
+    doc::save(ctx, &opened.doc, &out, &doc::mupdf_save_options())?;
     let mut result = doc::result("meta-set", opened.inputs(), vec![out]);
     result.insert("metadata".to_owned(), Value::Object(doc::truthy(entries)));
     Ok(result)
 }
 
-fn meta_strip(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn meta_strip(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let mut opened = doc::open(required::<String>(matches, "file")?, Lib::PyMuPdf)?;
     let out = doc::output_path(matches, &opened.display(), "nometa")?;
     if opened.doc.needs_password() {
@@ -183,7 +183,7 @@ fn meta_strip(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, Go
     }
     // `del_xml_metadata()`.
     remove_catalog_key(&mut opened.doc, b"Metadata")?;
-    doc::save(&opened.doc, &out, &doc::mupdf_save_options())?;
+    doc::save(ctx, &opened.doc, &out, &doc::mupdf_save_options())?;
     Ok(doc::result("meta-strip", opened.inputs(), vec![out]))
 }
 
@@ -635,7 +635,7 @@ fn edit_xmp_title(document: &mut Document, title: &str) -> Result<(), GoatError>
     sync_docinfo(document, &packet)
 }
 
-fn access_set(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn access_set(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let mut opened = doc::open_pikepdf(required::<String>(matches, "file")?)?;
     let out = doc::output_path(matches, &opened.display(), "accessible")?;
     let title = optional::<String>(matches, "title")?
@@ -658,7 +658,7 @@ fn access_set(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, Go
         info.insert("Title", Object::text(title));
         document.set_info(info);
     }
-    doc::save(document, &out, &doc::pikepdf_save_options())?;
+    doc::save(ctx, document, &out, &doc::pikepdf_save_options())?;
     let mut result = doc::result("access-set", opened.inputs(), vec![out]);
     result.insert(
         "title".to_owned(),

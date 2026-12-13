@@ -113,7 +113,7 @@ impl Document {
         for &p in &layout.open {
             let id = ObjRef::new(numbers[p], 0);
             front_offsets.push((id.num, front.len()));
-            emitter.indirect(&mut front, id, &objects[p].object, true);
+            emitter.indirect(&mut front, id, &objects[p].object, true)?;
         }
         if let (Some(crypt), Some(id)) = (&crypt, encrypt_id) {
             front_offsets.push((id.num, front.len()));
@@ -129,7 +129,7 @@ impl Document {
                 ObjRef::new(numbers[p], 0),
                 &objects[p].object,
                 true,
-            );
+            )?;
             spans.push(start..back.len());
         }
 
@@ -157,7 +157,7 @@ impl Document {
             hint_id,
             &Object::Stream(Stream::new(hint_dict, flate_encode(&tables.data))),
             true,
-        );
+        )?;
         // Where part 6 starts, and the main cross-reference table.
         let behind = hint_offset + hint.len();
         let main_xref = behind + back.len();

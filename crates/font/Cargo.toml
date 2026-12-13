@@ -10,5 +10,6 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+pdf-host = { workspace = true }
 pdf-core = { workspace = true }
 miniz_oxide = "0.8.9"

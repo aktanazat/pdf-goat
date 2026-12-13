@@ -27,8 +27,12 @@
 //! fonts of an interactive form's default resources, which a viewer uses for any text typed
 //! into a field.
 //!
-//! Every glyph the document still shows is then checked to keep its outline and its place: the
-//! outlines the read pages show after the fonts changed must be those they showed before.
+//! Every glyph the document still shows is then checked to keep its outline and its place, from
+//! the one reading, so no page is read twice: each code the read pages showed must draw, in its
+//! font as rewritten, the outline it drew (a Type 3 glyph, the same procedure) and move the pen
+//! as far, and each show operation of a renumbered font must hold the new numbers of the codes
+//! it showed, in order. Where glyphs sit follows from those widths and the unchanged text
+//! state, so what each page shows is unchanged.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -41,7 +45,7 @@ use pdf_font::{BaseEncoding, Encoding, Font, FontKind, Selection, ToUnicodeMap};
 use pdf_interp::{
     Brush, ContentSource, Device, FillEvent, FontSubtype, GlyphPos, GroupEvent, ImageEvent,
     ImageMaskEvent, InterpError, Interpreter, Paint, Path, PathEl, RunOptions, ShadingEvent,
-    SoftMask, StrokeEvent, TextRun, Type3GlyphEvent,
+    SoftMask, StrokeEvent, TextRun,
 };
 
 use crate::EditError;
@@ -78,11 +82,15 @@ impl Glyphs {
 #[derive(Clone, Debug)]
 struct Code {
     cid: u32,
+    /// Its length in bytes.
+    len: u8,
     /// The glyph of the font's program it draws.
     glyph: Option<u16>,
     text: String,
     /// The width it moved the pen by, in thousandths of the font size.
     width: f64,
+    /// The outline it drew, hashed: for a Type 3 glyph, the procedure it ran.
+    outline: u64,
 }
 
 /// What the document shows with one font.
@@ -111,21 +119,16 @@ struct Reading {
     /// Fonts shown where their codes cannot be rewritten: from a stream that is not an object
     /// of its own, or by an operation that shows another font elsewhere.
     fixed: HashSet<ObjRef>,
-    /// By page index: the outlines and places of the glyphs the page shows, hashed in order.
-    shapes: Vec<(usize, u64)>,
 }
 
-/// Reads what fonts show, and the shapes they show, while the interpreter runs. A soft mask
-/// or tiling pattern shows the same glyphs wherever it is painted, so each runs once.
+/// Reads what fonts show while the interpreter runs. A soft mask or tiling pattern shows the
+/// same glyphs wherever it is painted, so each runs once.
 struct Usage<'r> {
     reading: &'r mut Reading,
     /// The page's content streams, by part.
     contents: &'r [Option<ObjRef>],
-    shape: DefaultHasher,
     /// Outline hashes by font and glyph.
     outlines: HashMap<(u64, u32), u64>,
-    /// Inside a Type 3 glyph procedure: its paths are the glyph's shape.
-    type3: usize,
     replayed: HashSet<u64>,
     patterns: HashSet<ObjRef>,
     error: Option<InterpError>,
@@ -134,6 +137,18 @@ struct Usage<'r> {
 /// A coordinate to the 64th of a unit, so equal outlines hash equal.
 fn quantized(value: f64) -> i64 {
     (value * 64.0).round() as i64
+}
+
+/// The outline glyph `gid` of `font` draws, hashed: for a Type 3 font, the procedure it runs.
+fn outline_of(font: &pdf_interp::PdfFont, gid: u32) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    if font.subtype() == FontSubtype::Type3 {
+        font.type3_procedure(gid).hash(&mut hasher);
+    } else if let Some(path) = font.glyph_path(gid) {
+        let scale = pdf_core::Matrix::scale(65536.0 / 64.0, 65536.0 / 64.0);
+        hash_path(&path, &scale, &mut hasher);
+    }
+    hasher.finish()
 }
 
 fn hash_path(path: &Path, matrix: &pdf_core::Matrix, hasher: &mut DefaultHasher) {
@@ -183,53 +198,20 @@ impl Usage<'_> {
         };
         (id.num != 0).then_some(id)
     }
-
-    fn shape_of_path(&mut self, path: &Path, ctm: &pdf_core::Matrix) {
-        if self.type3 > 0 {
-            hash_path(path, ctm, &mut self.shape);
-        }
-    }
 }
 
 impl Device for Usage<'_> {
-    fn fill_path(&mut self, path: &Path, event: &FillEvent<'_>) {
-        self.shape_of_path(path, &event.ctm);
+    fn fill_path(&mut self, _path: &Path, event: &FillEvent<'_>) {
         self.brush(&event.brush);
     }
 
-    fn stroke_path(&mut self, path: &Path, event: &StrokeEvent<'_>) {
-        self.shape_of_path(path, &event.ctm);
+    fn stroke_path(&mut self, _path: &Path, event: &StrokeEvent<'_>) {
         self.brush(&event.brush);
     }
 
     fn text(&mut self, run: &TextRun<'_>) {
         for brush in [run.fill, run.stroke].into_iter().flatten() {
             self.brush(&brush);
-        }
-        let type3 = run.font.subtype() == FontSubtype::Type3;
-        for glyph in run.glyphs {
-            let trm = glyph.trm;
-            for value in [trm.a, trm.b, trm.c, trm.d] {
-                ((value * 65536.0).round() as i64).hash(&mut self.shape);
-            }
-            quantized(trm.e).hash(&mut self.shape);
-            quantized(trm.f).hash(&mut self.shape);
-            // A Type 3 glyph's shape is the paths its procedure paints.
-            if !type3 {
-                let font = run.font;
-                let outline = *self
-                    .outlines
-                    .entry((font.id(), glyph.gid))
-                    .or_insert_with(|| {
-                        let mut hasher = DefaultHasher::new();
-                        if let Some(path) = font.glyph_path(glyph.gid) {
-                            let scale = pdf_core::Matrix::scale(65536.0 / 64.0, 65536.0 / 64.0);
-                            hash_path(&path, &scale, &mut hasher);
-                        }
-                        hasher.finish()
-                    });
-                outline.hash(&mut self.shape);
-            }
         }
         let Some(font) = run.font.object() else {
             return;
@@ -244,11 +226,17 @@ impl Device for Usage<'_> {
             if let Some(program) = program {
                 shown.glyphs.gids.insert(u32::from(program));
             }
+            let outline = *self
+                .outlines
+                .entry((run.font.id(), glyph.gid))
+                .or_insert_with(|| outline_of(run.font, glyph.gid));
             shown.codes.entry(glyph.code).or_insert_with(|| Code {
                 cid: glyph.cid,
+                len: glyph.pos.byte_len,
                 glyph: program,
                 text: glyph.unicode.to_string(),
-                width: (glyph.width * 1_000_000.0).round() / 1000.0,
+                width: thousandths(glyph.width),
+                outline,
             });
         }
         let Some(stream) = at else {
@@ -291,14 +279,11 @@ impl Device for Usage<'_> {
     fn wants_type3_procs(&self) -> bool {
         true
     }
+}
 
-    fn begin_type3_glyph(&mut self, _event: &Type3GlyphEvent<'_>) {
-        self.type3 += 1;
-    }
-
-    fn end_type3_glyph(&mut self) {
-        self.type3 = self.type3.saturating_sub(1);
-    }
+/// A width in thousandths of the font size, to the thousandth.
+fn thousandths(width: f64) -> f64 {
+    (width * 1_000_000.0).round() / 1000.0
 }
 
 /// The content streams of `page` by part, as the interpreter numbers them.
@@ -366,9 +351,7 @@ fn read(doc: &Document, pages: &[usize]) -> Result<Reading, EditError> {
         let mut usage = Usage {
             reading: &mut reading,
             contents: &contents,
-            shape: DefaultHasher::new(),
             outlines: HashMap::new(),
-            type3: 0,
             replayed: HashSet::new(),
             patterns: HashSet::new(),
             error: None,
@@ -387,8 +370,6 @@ fn read(doc: &Document, pages: &[usize]) -> Result<Reading, EditError> {
                 index + 1
             )));
         }
-        let shape = usage.shape.finish();
-        reading.shapes.push((index, shape));
     }
     Ok(reading)
 }
@@ -781,7 +762,24 @@ pub(crate) fn forget(
         let shown = reading.fonts.get(&font).unwrap_or(&none);
         let mut before = shown.glyphs.clone();
         before.add(lost);
+        let name = || {
+            font_parts
+                .descendant
+                .as_ref()
+                .and_then(|(_, d)| d.get_name(b"BaseFont"))
+                .or_else(|| font_parts.font.get_name(b"BaseFont"))
+                .map(|name| String::from_utf8_lossy(name).into_owned())
+                .unwrap_or_else(|| format!("object {}", font.num))
+        };
         if !records_use(doc, font_parts, &before)? {
+            if font_parts.program().is_none()
+                && font_parts.font.get_name(b"Subtype") != Some(b"Type3")
+            {
+                warnings.push(format!(
+                    "Font {} has no embedded program, so it keeps its codes, which a reader needs to find its glyphs: what it recorded about the removed text is gone.",
+                    name()
+                ));
+            }
             continue;
         }
         match renumber(doc, font, font_parts, shown, reading.fixed.contains(&font))? {
@@ -789,15 +787,9 @@ pub(crate) fn forget(
                 plans.insert(font, plan);
             }
             Renumbering::Kept(reason) => {
-                let name = font_parts
-                    .descendant
-                    .as_ref()
-                    .and_then(|(_, d)| d.get_name(b"BaseFont"))
-                    .or_else(|| font_parts.font.get_name(b"BaseFont"))
-                    .map(|name| String::from_utf8_lossy(name).into_owned())
-                    .unwrap_or_else(|| format!("object {}", font.num));
                 warnings.push(format!(
-                    "Font {name} keeps its glyph numbering ({reason}): what it recorded about the removed text is gone, but gaps in its numbering can show where removed characters were."
+                    "Font {} keeps its glyph numbering ({reason}): what it recorded about the removed text is gone, but gaps in its numbering can show where removed characters were.",
+                    name()
                 ));
             }
         }
@@ -870,17 +862,108 @@ pub(crate) fn forget(
         }
     }
 
-    // Every glyph still shown keeps its outline and its place.
-    let after = read(doc, &pages)?;
-    for ((index, shape), (_, again)) in reading.shapes.iter().zip(&after.shapes) {
-        if shape != again {
-            return Err(EditError::Message(format!(
-                "rewriting the fonts that lost glyphs would change what page {} shows; nothing was written",
-                index + 1
-            )));
+    unchanged(doc, &reading, &plans)?;
+    Ok(warnings)
+}
+
+/// Every glyph the reading saw keeps its outline and its place, checked font by font (see the
+/// module documentation): fails, naming the font, when one would not.
+fn unchanged(
+    doc: &Document,
+    reading: &Reading,
+    plans: &HashMap<ObjRef, Plan>,
+) -> Result<(), EditError> {
+    let changes = |font: ObjRef| {
+        EditError::Message(format!(
+            "rewriting the fonts that lost glyphs would change the glyphs font object {} shows; nothing was written",
+            font.num
+        ))
+    };
+    let mut loaded: HashMap<ObjRef, pdf_interp::PdfFont> = HashMap::new();
+    for (&font, shown) in &reading.fonts {
+        let now = pdf_interp::PdfFont::load(doc, &Object::Reference(font))?;
+        let plan = plans.get(&font);
+        for (&code, before) in &shown.codes {
+            let (code, len) = match plan {
+                Some(plan) => (
+                    plan.codes
+                        .get(&code)
+                        .copied()
+                        .ok_or_else(|| changes(font))?,
+                    if plan.two_bytes { 2 } else { 1 },
+                ),
+                None => (code, before.len),
+            };
+            let same = now.code_glyph(code, len).is_some_and(|(_, gid, width)| {
+                thousandths(f64::from(width)) == before.width
+                    && outline_of(&now, gid) == before.outline
+            });
+            if !same {
+                return Err(changes(font));
+            }
+        }
+        loaded.insert(font, now);
+    }
+    let mut by_stream: BTreeMap<ObjRef, Vec<(usize, &Show)>> = BTreeMap::new();
+    for (&(stream, op), show) in &reading.shows {
+        if plans.contains_key(&show.font) {
+            by_stream.entry(stream).or_default().push((op, show));
         }
     }
-    Ok(warnings)
+    for (stream, ops) in by_stream {
+        let Some((_, data)) = decoded(doc, stream)? else {
+            return Err(changes(ops[0].1.font));
+        };
+        let operations = parse_content(&data)?;
+        for (op, show) in ops {
+            let plan = &plans[&show.font];
+            let expected: Vec<u32> = show
+                .codes
+                .values()
+                .map(|&(_, code)| plan.codes.get(&code).copied().unwrap_or(0))
+                .collect();
+            let shows_now = operations
+                .get(op)
+                .map(|operation| codes_shown(&loaded[&show.font], operation));
+            if shows_now.as_ref() != Some(&expected) {
+                return Err(changes(show.font));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The codes `operation` shows with `font`, in order.
+fn codes_shown(font: &pdf_interp::PdfFont, operation: &Operation) -> Vec<u32> {
+    let strings: Vec<&[u8]> = if operation.operator == b"TJ" {
+        operation
+            .operands
+            .first()
+            .and_then(Object::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Object::as_string)
+                    .map(|s| s.as_bytes())
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        operation
+            .operands
+            .last()
+            .and_then(Object::as_string)
+            .map(|s| vec![s.as_bytes()])
+            .unwrap_or_default()
+    };
+    let mut codes = Vec::new();
+    for mut bytes in strings {
+        while let Some((code, len)) = font.next_code(bytes) {
+            codes.push(code);
+            bytes = bytes.get(usize::from(len).max(1)..).unwrap_or_default();
+        }
+    }
+    codes
 }
 
 /// Whether a font's glyph numbering is a record of what the document showed with it

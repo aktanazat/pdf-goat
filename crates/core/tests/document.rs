@@ -276,3 +276,92 @@ fn changing_trailer_root_invalidates_cached_pages() -> TestResult {
     assert_eq!(doc.page_count()?, 0);
     Ok(())
 }
+
+/// A file of `objects` in order, numbered from 1, and its cross-reference table; object 1
+/// is the catalog.
+fn file_of(objects: &[String]) -> Vec<u8> {
+    let mut data = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(data.len());
+        data.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref = data.len();
+    data.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        data.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    data.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    data
+}
+
+#[test]
+fn a_chain_of_forty_references_resolves() -> TestResult {
+    // Forty references, each to the next: longer than the 32 a chain was cut at.
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Chain 4 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [] /Count 0 >>".to_owned(),
+        "(the end of the chain)".to_owned(),
+    ];
+    for link in 0..40 {
+        let next = if link == 39 { 3 } else { 5 + link };
+        objects.push(format!("{next} 0 R"));
+    }
+    let doc = Document::load(file_of(&objects))?;
+    let chained = doc.resolve_key(&doc.catalog()?, b"Chain")?;
+    assert_eq!(
+        chained.as_string().map(PdfString::as_bytes),
+        Some(&b"the end of the chain"[..])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_file_of_five_thousand_updates_loads() -> TestResult {
+    // Each update adds a section to the cross-reference chain: more than the 4,096 sections
+    // a file was cut at.
+    let mut data = file_of(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [] /Count 0 >>".to_owned(),
+    ]);
+    let mut previous = data
+        .windows(9)
+        .rposition(|window| window == b"startxref")
+        .and_then(|at| {
+            std::str::from_utf8(&data[at + 10..])
+                .ok()?
+                .split_whitespace()
+                .next()?
+                .parse::<usize>()
+                .ok()
+        })
+        .expect("startxref");
+    for update in 0..5000 {
+        let object = data.len();
+        data.extend_from_slice(format!("3 0 obj\n({update})\nendobj\n").as_bytes());
+        let xref = data.len();
+        data.extend_from_slice(
+            format!(
+                "xref\n3 1\n{object:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R /Prev {previous} >>\nstartxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        previous = xref;
+    }
+    let doc = Document::load(data)?;
+    assert!(!doc.was_repaired(), "every section was followed");
+    let last = doc.get(ObjRef::new(3, 0))?;
+    assert_eq!(
+        last.as_string().map(PdfString::as_bytes),
+        Some(&b"4999"[..])
+    );
+    Ok(())
+}

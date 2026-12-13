@@ -6,7 +6,7 @@ use std::process::Command as Process;
 
 use clap::{Arg, ArgMatches, Command};
 use goat_common::args::{optional, required};
-use goat_common::paths::{default_out, ensure_parent, resolve};
+use goat_common::paths::{Access, Output, default_out, new_output, resolve, write_new};
 use goat_common::pool::{PageTask, map_pages};
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use serde_json::{Map, Value, json};
@@ -44,8 +44,8 @@ fn out_path(
     ext: &str,
 ) -> Result<PathBuf, GoatError> {
     match optional::<String>(matches, "output")?.filter(|s| !s.is_empty()) {
-        Some(path) => ensure_parent(path),
-        None => ensure_parent(&default_out(&source.to_string_lossy(), suffix, ext)?),
+        Some(path) => new_output(path),
+        None => new_output(&default_out(&source.to_string_lossy(), suffix, ext)?),
     }
 }
 
@@ -82,7 +82,7 @@ fn html(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError
         html.push_str(page);
     }
     html.push_str("</body></html>");
-    fs::write(&out, html).map_err(|e| GoatError::os(&e, &out))?;
+    write_new(ctx, &out, Access::Default, html.as_bytes())?;
     object(
         json!({"verb":"convert-html","inputs":[path_value(&source)],"outputs":[path_value(&out)]}),
     )
@@ -118,14 +118,21 @@ fn audio(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatErro
         .map_err(|e| GoatError::os(&e, input.path()))?;
     input.flush().map_err(|e| GoatError::os(&e, input.path()))?;
     let voice = optional::<String>(matches, "voice")?;
+    // `say` picks the audio format from the name it writes to.
+    let output = Output::named_like(ctx, &out, Access::Default)?;
     let mut command = Process::new(say);
-    command.arg("-o").arg(&out).arg("-f").arg(input.path());
+    command
+        .arg("-o")
+        .arg(output.temporary())
+        .arg("-f")
+        .arg(input.path());
     if let Some(voice) = voice.filter(|s| !s.is_empty()) {
         command.arg("-v").arg(voice);
     }
     let result = command.output().map_err(|e| GoatError::os_unnamed(&e))?;
     drop(input);
-    if !result.status.success() || !out.exists() {
+    let written = fs::metadata(output.temporary()).is_ok_and(|meta| meta.len() > 0);
+    if !result.status.success() || !written {
         let stderr = String::from_utf8_lossy(&result.stderr);
         return Err(GoatError::message(format!(
             "say failed: {}",
@@ -138,7 +145,7 @@ fn audio(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatErro
     let mut duration = None;
     if let Some(afinfo) = on_path("afinfo") {
         let result = Process::new(afinfo)
-            .arg(&out)
+            .arg(output.temporary())
             .output()
             .map_err(|e| GoatError::os_unnamed(&e))?;
         let info = String::from_utf8_lossy(&result.stdout);
@@ -156,6 +163,7 @@ fn audio(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatErro
             }
         }
     }
+    output.publish(ctx)?;
     object(
         json!({"verb":"convert-audio","inputs":[path_value(&source)],"outputs":[path_value(&out)],"chars":text.chars().count(),"voice":voice,"duration_sec":duration}),
     )

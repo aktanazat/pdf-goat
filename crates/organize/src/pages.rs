@@ -111,7 +111,7 @@ pub(crate) fn register_after_layout(registry: &mut Registry) {
     );
 }
 
-fn blank(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn blank(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let count = *required::<i64>(matches, "count")?;
     if !(1..=100).contains(&count) {
         return Err(GoatError::message("--count must be between 1 and 100"));
@@ -140,7 +140,7 @@ fn blank(matches: &ArgMatches, _ctx: &Ctx) -> Output {
         let last = doc.page_count().map_err(pdf_error)? - 1;
         doc.move_page(last, index + offset).map_err(pdf_error)?;
     }
-    open::save_mupdf(&doc, &out)?;
+    open::save_mupdf(ctx, &doc, &out)?;
     let mut map = result("pages-blank", vec![display(&src)], vec![display(&out)]);
     map.insert("inserted_at".into(), at.into());
     map.insert("inserted_pages".into(), count.into());
@@ -151,7 +151,7 @@ fn blank(matches: &ArgMatches, _ctx: &Ctx) -> Output {
     Ok(map)
 }
 
-fn duplicate(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn duplicate(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let out = out_path(matches, &src, "duplicated")?;
     let mut doc = open::load(&src, Lib::PyMuPdf)?;
@@ -224,7 +224,7 @@ fn duplicate(matches: &ArgMatches, _ctx: &Ctx) -> Output {
             }
         }
     }
-    open::save_mupdf(&doc, &out)?;
+    open::save_mupdf(ctx, &doc, &out)?;
     let mut map = result("pages-duplicate", vec![display(&src)], vec![display(&out)]);
     map.insert("duplicated_pages".into(), one_based(&selected));
     map.insert(
@@ -234,7 +234,7 @@ fn duplicate(matches: &ArgMatches, _ctx: &Ctx) -> Output {
     Ok(map)
 }
 
-fn crop(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn crop(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let out = out_path(matches, &src, "cropped")?;
     let requested = geometry::rect_arg(required::<String>(matches, "box")?)?;
@@ -266,13 +266,13 @@ fn crop(matches: &ArgMatches, _ctx: &Ctx) -> Output {
         page.dict.insert("CropBox", stored.to_object());
         doc.set(page.id, page.dict);
     }
-    open::save_mupdf(&doc, &out)?;
+    open::save_mupdf(ctx, &doc, &out)?;
     let mut map = result("pages-crop", vec![display(&src)], vec![display(&out)]);
     map.insert("box".into(), geometry::values(requested).into());
     Ok(map)
 }
 
-fn boxes(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn boxes(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let out = out_path(matches, &src, "boxes")?;
     let name = required::<String>(matches, "box")?;
@@ -295,14 +295,14 @@ fn boxes(matches: &ArgMatches, _ctx: &Ctx) -> Output {
         );
         doc.set(page.id, page.dict);
     }
-    open::save_qpdf(&doc, &out)?;
+    open::save_qpdf(ctx, &doc, &out)?;
     let mut map = result("pages-boxes", vec![display(&src)], vec![display(&out)]);
     map.insert("box".into(), name.clone().into());
     map.insert("rect".into(), rect.into());
     Ok(map)
 }
 
-fn insert(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn insert(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let other = paths::resolve(required::<String>(matches, "source")?)?;
     let out = out_path(matches, &src, "inserted")?;
@@ -314,7 +314,7 @@ fn insert(matches: &ArgMatches, _ctx: &Ctx) -> Output {
         .filter(|at| *at != 0)
         .map_or(dest::to_i64(count), |at| at.saturating_sub(1));
     insert_donor(&mut doc, &donor, position)?;
-    open::save_qpdf(&doc, &out)?;
+    open::save_qpdf(ctx, &doc, &out)?;
     let mut map = result(
         "pages-insert",
         vec![display(&src), display(&other)],
@@ -324,7 +324,7 @@ fn insert(matches: &ArgMatches, _ctx: &Ctx) -> Output {
     Ok(map)
 }
 
-fn replace(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn replace(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let other = paths::resolve(required::<String>(matches, "source")?)?;
     let out = out_path(matches, &src, "replaced")?;
@@ -344,7 +344,7 @@ fn replace(matches: &ArgMatches, _ctx: &Ctx) -> Output {
         doc.remove_page(index).map_err(pdf_error)?;
     }
     insert_donor(&mut doc, &donor, dest::to_i64(at))?;
-    open::save_qpdf(&doc, &out)?;
+    open::save_qpdf(ctx, &doc, &out)?;
     let mut map = result(
         "pages-replace",
         vec![display(&src), display(&other)],

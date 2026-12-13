@@ -467,3 +467,99 @@ fn svg_labels_remain_searchable_at_their_scaled_positions_without_hidden_text() 
         "SVG baselines determine label separation"
     );
 }
+
+/// The text of every page of `doc`, words joined by single spaces.
+fn all_text(doc: &Document) -> String {
+    let pages = doc.pages().unwrap_or_else(|e| panic!("{e}"));
+    (0..pages.len())
+        .map(|index| {
+            pdf_text::extract_page(doc, index, pdf_text::TextFlags::TEXT)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .text()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const HIDDEN: &str = "<p class=gone>hidden-paragraph</p><p>shown-paragraph</p>";
+
+#[test]
+fn a_stylesheet_imported_ten_sheets_deep_applies() {
+    // Ten sheets, each importing the next: deeper than the eight imports were followed to.
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    for level in 1..10 {
+        std::fs::write(
+            home.path().join(format!("sheet{level}.css")),
+            format!("@import url(sheet{}.css);", level + 1),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+    std::fs::write(home.path().join("sheet10.css"), ".gone { display: none }")
+        .unwrap_or_else(|e| panic!("{e}"));
+    let html = format!("<link rel=stylesheet href=sheet1.css>{HIDDEN}");
+    let text = all_text(&html_document(home.path(), &html));
+    assert!(
+        text.contains("shown-paragraph") && !text.contains("hidden-paragraph"),
+        "{text}"
+    );
+}
+
+#[test]
+fn sheets_that_import_each_other_are_each_read_once() {
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(
+        home.path().join("a.css"),
+        "@import url(b.css); .gone { display: none }",
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(home.path().join("b.css"), "@import url(a.css);")
+        .unwrap_or_else(|e| panic!("{e}"));
+    let html = format!("<link rel=stylesheet href=a.css>{HIDDEN}");
+    let text = all_text(&html_document(home.path(), &html));
+    assert!(
+        text.contains("shown-paragraph") && !text.contains("hidden-paragraph"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_rule_nested_seventy_media_blocks_deep_applies() {
+    // Deeper than the 64 levels blocks were kept to.
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let html = format!(
+        "<style>{}.gone {{ display: none }}{}</style>{HIDDEN}",
+        "@media all { ".repeat(70),
+        " }".repeat(70)
+    );
+    let text = all_text(&html_document(home.path(), &html));
+    assert!(
+        text.contains("shown-paragraph") && !text.contains("hidden-paragraph"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_document_bigger_than_thirty_two_mebibytes_is_laid_out() {
+    // A 33 MiB comment before the text: more than a document was refused at.
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let html = format!("<!--{}--><p>after-the-comment</p>", " ".repeat(33 << 20));
+    let text = all_text(&html_document(home.path(), &html));
+    assert!(text.contains("after-the-comment"), "{text}");
+}
+
+#[test]
+fn a_stylesheet_bigger_than_sixty_four_mebibytes_applies() {
+    // A 65 MiB comment before the rule: more than an asset was read to.
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let sheet = format!("/*{}*/ .gone {{ display: none }}", " ".repeat(65 << 20));
+    std::fs::write(home.path().join("big.css"), sheet).unwrap_or_else(|e| panic!("{e}"));
+    let html = format!("<link rel=stylesheet href=big.css>{HIDDEN}");
+    let text = all_text(&html_document(home.path(), &html));
+    assert!(
+        text.contains("shown-paragraph") && !text.contains("hidden-paragraph"),
+        "{text}"
+    );
+}

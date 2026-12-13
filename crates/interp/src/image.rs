@@ -321,7 +321,7 @@ fn load(
     let filter = chain
         .last()
         .map(|(n, _)| pdf_core::filters::canonical_filter_name(n.as_bytes()).to_vec());
-    let decoded = pdf_core::filters::decode(stream.raw(), &chain, doc.decode_limit())?;
+    let decoded = pdf_core::filters::decode(stream.raw(), &chain)?;
     let mut data = decoded.data;
     let mut sample_bits = bpc;
     let mut alpha = None;
@@ -426,17 +426,15 @@ fn load(
             _ => return Err(InterpError::Limit("unsupported image filter".into())),
         }
     }
+    // How many samples there may be is up to the memory available: unpacking checks it.
     if width == 0
         || height == 0
-        || width > pdf_codec::MAX_DIMENSION
-        || height > pdf_codec::MAX_DIMENSION
-        || u64::from(width) * u64::from(height) * components as u64 > 128 * 1024 * 1024
         || !matches!(sample_bits, 1 | 2 | 4 | 8 | 16)
         || components == 0
         || components > MAX_COLORANTS
     {
         return Err(InterpError::Limit(
-            "image dimensions or samples exceed bounds".into(),
+            "image dimensions or samples are invalid".into(),
         ));
     }
     let samples =

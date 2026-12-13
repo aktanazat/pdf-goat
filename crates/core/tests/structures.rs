@@ -291,12 +291,35 @@ stream_length!(long_stream_length, "999");
 stream_length!(indirect_stream_length, "55 0 R");
 
 #[test]
-fn deeply_nested_input_is_bounded() {
-    // Adversarially nested direct objects return a depth error instead of exhausting the stack.
-    let mut data = vec![b'['; 1024];
-    data.extend_from_slice(&vec![b']'; 1024]);
-    assert!(matches!(
-        parse_object_at(&data, 0),
-        Err(Error::LimitExceeded(_))
-    ));
+fn nesting_a_thousand_levels_deep_parses() {
+    // Deeper than the 256 levels nesting used to be cut at, on a thread with the main
+    // thread's 8 MiB of stack, as the command line has.
+    let depth = std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| {
+            let mut data = vec![b'['; 1024];
+            data.extend_from_slice(&vec![b']'; 1024]);
+            let mut object = parse_object_at(&data, 0).expect("nested arrays").0;
+            let mut depth = 0;
+            while let Object::Array(mut items) = object {
+                depth += 1;
+                object = items.pop().unwrap_or(Object::Null);
+            }
+            depth
+        })
+        .expect("thread")
+        .join()
+        .expect("parsed");
+    assert_eq!(depth, 1024);
+}
+
+#[test]
+fn nesting_deeper_than_the_stack_holds_fails_cleanly() {
+    // Ten million levels: the parse stops with an error before the thread's stack runs out.
+    let data = vec![b'['; 10_000_000];
+    let error = parse_object_at(&data, 0).expect_err("too deep for any stack");
+    assert!(
+        matches!(&error, Error::LimitExceeded(text) if text.contains("stack")),
+        "{error}"
+    );
 }

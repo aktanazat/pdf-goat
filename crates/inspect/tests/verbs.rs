@@ -498,7 +498,10 @@ fn get_images_copies_a_plain_jpeg_and_decodes_the_rest() {
     let rgb = jpeg_bytes(JpegColor::Rgb, 24, 18);
     let cmyk = jpeg_bytes(JpegColor::Cmyk, 16, 12);
     let src = write(dir.path(), "images.pdf", &image_pdf(&rgb, &cmyk));
-    let result = run(dir.path(), &["get", "images", &src]).expect("get images succeeds");
+    let outdir = dir.path().join("images");
+    let outdir = outdir.to_str().expect("path");
+    let result =
+        run(dir.path(), &["get", "images", &src, "-o", outdir]).expect("get images succeeds");
     let outputs: Vec<&str> = result["outputs"]
         .as_array()
         .expect("outputs")
@@ -524,16 +527,27 @@ fn get_images_copies_a_plain_jpeg_and_decodes_the_rest() {
         outputs.iter().all(|path| path.ends_with(".jpg")),
         "{outputs:?}"
     );
+    let resolved = Path::new(outdir).canonicalize().expect("output directory");
     assert!(
-        Path::new(outputs[0])
-            .parent()
-            .expect("parent")
-            .ends_with("images_images")
+        outputs
+            .iter()
+            .all(|path| Path::new(path).parent() == Some(resolved.as_path())),
+        "{outputs:?}"
     );
 
     let declined = write(dir.path(), "declined.pdf", &declined_image_pdf());
-    let result = run(dir.path(), &["get", "images", &declined])
-        .expect("declined images fall back to a decode");
+    let declined_dir = dir.path().join("declined");
+    let result = run(
+        dir.path(),
+        &[
+            "get",
+            "images",
+            &declined,
+            "-o",
+            declined_dir.to_str().expect("path"),
+        ],
+    )
+    .expect("declined images fall back to a decode");
     assert_eq!(result["count"], 2);
     for path in result["outputs"]
         .as_array()

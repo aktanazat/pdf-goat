@@ -319,7 +319,7 @@ fn get(matches: &ArgMatches, _ctx: &Ctx) -> Output {
     Ok(map)
 }
 
-fn add(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn add(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let out = out_path(matches, &src, "linked")?;
     let mut doc = open::load(&src, Lib::PyMuPdf)?;
@@ -400,13 +400,13 @@ fn add(matches: &ArgMatches, _ctx: &Ctx) -> Output {
     annots.push(Object::Reference(doc.add(annot)));
     page.dict.insert("Annots", annots);
     doc.set(page.id, page.dict);
-    open::save_mupdf(&doc, &out)?;
+    open::save_mupdf(ctx, &doc, &out)?;
     let mut map = result("links-add", vec![display(&src)], vec![display(&out)]);
     map.insert("page".into(), number.into());
     Ok(map)
 }
 
-fn remove(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn remove(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let out = out_path(matches, &src, "links-removed")?;
     let mut doc = open::load(&src, Lib::PyMuPdf)?;
@@ -453,7 +453,7 @@ fn remove(matches: &ArgMatches, _ctx: &Ctx) -> Output {
             doc.delete(id);
         }
     }
-    open::save_mupdf(&doc, &out)?;
+    open::save_mupdf(ctx, &doc, &out)?;
     let mut map = result("links-remove", vec![display(&src)], vec![display(&out)]);
     map.insert("removed".into(), removed.into());
     map.insert("external_only".into(), external_only.into());

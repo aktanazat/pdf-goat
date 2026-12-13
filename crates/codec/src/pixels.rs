@@ -16,7 +16,7 @@ pub fn unpack_samples(
     bpc: u8,
     channels: usize,
 ) -> Result<Vec<u16>> {
-    check_dimensions(CODEC, width, height)?;
+    check_dimensions(CODEC, width, height, 16 * channels as u64)?;
     if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
         return Err(CodecError::invalid(
             CODEC,
@@ -238,8 +238,8 @@ pub fn resize_bilinear(
     new_width: u32,
     new_height: u32,
 ) -> Result<Vec<u8>> {
-    check_dimensions(CODEC, width, height)?;
-    check_dimensions(CODEC, new_width, new_height)?;
+    check_dimensions(CODEC, width, height, 8 * channels as u64)?;
+    check_dimensions(CODEC, new_width, new_height, 8 * channels as u64)?;
     if channels == 0 || src.len() < width as usize * height as usize * channels {
         return Err(CodecError::invalid(CODEC, "source buffer too small"));
     }
@@ -326,6 +326,26 @@ mod tests {
         assert_eq!(
             bilevel_to_gray8(&[0b1010_0000], 3, 1, true).unwrap(),
             vec![0, 255, 0]
+        );
+    }
+
+    #[test]
+    fn an_image_wider_than_a_million_pixels_unpacks() {
+        // Wider than the 2^20 pixels an image dimension used to be cut at.
+        let width = (1 << 20) + 1;
+        let samples = unpack_samples(&vec![7; width as usize], width, 1, 8, 1).unwrap();
+        assert_eq!(samples.len(), width as usize);
+        assert!(samples.iter().all(|&sample| sample == 7));
+    }
+
+    #[test]
+    fn an_image_bigger_than_the_memory_available_fails_saying_how_much_it_needs() {
+        let error = unpack_samples(&[], 1 << 20, 1 << 20, 8, 4).unwrap_err();
+        let text = error.to_string();
+        assert!(matches!(error, crate::CodecError::Limit { .. }), "{text}");
+        assert!(
+            text.contains("needs 8.0 TiB of memory") && text.contains("available"),
+            "{text}"
         );
     }
 }

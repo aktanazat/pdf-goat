@@ -20,6 +20,12 @@ impl IntegerDecoder {
         }
     }
 
+    /// Feeds the context memory, which decides with the decoder's registers what it decodes.
+    pub(crate) fn hash_state(&self, state: &mut impl core::hash::Hasher) {
+        use core::hash::Hash;
+        self.contexts.hash(state);
+    }
+
     /// The integer arithmetic decoding procedure (A.2, Figure A.1).
     ///
     /// Returns `Some(value)` on success, or `None` if OOB (out-of-band) is decoded.

@@ -80,14 +80,16 @@ pub struct CcittImage {
 /// An error is returned only when the parameters are invalid or no row could
 /// be started.
 pub fn decode_ccitt(data: &[u8], params: &CcittParams) -> Result<CcittImage> {
-    if params.columns == 0 || params.columns > crate::error::MAX_DIMENSION {
+    if params.columns == 0 {
         return Err(CodecError::invalid(
             CODEC,
             format!("Columns {}", params.columns),
         ));
     }
+    // The coding and reference lines hold one 32-bit position per column.
+    check_dimensions(CODEC, params.columns, 2, 32)?;
     if params.rows > 0 {
-        check_dimensions(CODEC, params.columns, params.rows)?;
+        check_dimensions(CODEC, params.columns, params.rows, 1)?;
     }
     let columns = params.columns;
     let stride = (columns as usize).div_ceil(8);
@@ -144,6 +146,14 @@ pub fn decode_ccitt(data: &[u8], params: &CcittParams) -> Result<CcittImage> {
         };
         if emit {
             dec.finish_row();
+            if out.len() + stride > out.capacity() {
+                // Rows of unknown number: the output doubles while memory holds it.
+                let more = (out.capacity().max(stride)) as u64;
+                pdf_host::memory::check(more).map_err(|shortfall| {
+                    CodecError::limit(CODEC, format!("the image's rows {shortfall}"))
+                })?;
+                out.reserve(out.capacity().max(stride));
+            }
             out.resize(out.len() + stride, white_byte);
             let row = out.len() - stride;
             dec.paint_row(&mut out[row..], params.black_is_1);
@@ -932,7 +942,7 @@ pub fn encode_ccitt_g4(
     height: u32,
     one_is_black: bool,
 ) -> Result<Vec<u8>> {
-    check_dimensions(CODEC, width, height)?;
+    check_dimensions(CODEC, width, height, 1)?;
     crate::image::check_len(CODEC, data, width, height, 1, 1)?;
     let tables = tables();
     let stride = (width as usize).div_ceil(8);
@@ -1016,6 +1026,26 @@ pub(crate) mod test_encoder {
 mod tests {
     use super::test_encoder::{G3Options, encode_g3};
     use super::*;
+
+    #[test]
+    fn a_row_wider_than_a_million_columns_decodes() {
+        // Wider than the 2^20 columns a row was cut at: two rows, the second with its last
+        // pixel black.
+        let width = (1 << 20) + 9;
+        let stride = (width as usize).div_ceil(8);
+        let mut rows = vec![0u8; stride * 2];
+        rows[stride * 2 - 1] |= 0x80 >> ((width - 1) % 8);
+        let data = encode_ccitt_g4(&rows, width, 2, true).expect("encodes");
+        let params = CcittParams {
+            k: -1,
+            columns: width,
+            rows: 2,
+            black_is_1: true,
+            ..CcittParams::default()
+        };
+        let decoded = decode_ccitt(&data, &params).expect("decodes");
+        assert_eq!(decoded.image.data, rows);
+    }
 
     /// 40x12 test pattern (1 = black): a diagonal, a solid block, isolated
     /// pixels at both edges, one all-black row, and all-white rows.

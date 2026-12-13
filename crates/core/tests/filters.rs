@@ -1,5 +1,5 @@
 use pdf_core::{
-    Dict, Error, Name, Object,
+    Dict, Document, Error, Name, Object, Stream,
     filters::{decode, flate_encode},
 };
 
@@ -10,7 +10,7 @@ macro_rules! known_answer {
         #[test]
         fn $name() -> TestResult {
             // The filter decodes its independently established known-answer bytes exactly.
-            let result = decode($input, &[(Name::from($filter), None)], 4096)?;
+            let result = decode($input, &[(Name::from($filter), None)])?;
             assert_eq!(result.data, $output);
             assert_eq!(result.stopped, None);
             Ok(())
@@ -58,7 +58,7 @@ macro_rules! predictor {
             parms.insert("Columns", $columns);
             parms.insert("BitsPerComponent", $bpc);
             let data = flate_encode($input);
-            let result = decode(&data, &[(Name::from("FlateDecode"), Some(parms))], 4096)?;
+            let result = decode(&data, &[(Name::from("FlateDecode"), Some(parms))])?;
             assert_eq!(result.data, $expected);
             Ok(())
         }
@@ -106,26 +106,47 @@ predictor!(
     [0x01, 0x02, 0x02, 0x01, 0x02, 0x00]
 );
 
-macro_rules! bounded {
-    ($name:ident, $filter:literal, $input:expr, $limit:expr) => {
-        #[test]
-        fn $name() {
-            // Decompression exceeding the caller's byte limit fails instead of returning oversized data.
-            assert!(matches!(
-                decode($input, &[(Name::from($filter), None)], $limit),
-                Err(Error::LimitExceeded(_))
-            ));
-        }
+/// A stream in a new document, decoded the way every reader of the document decodes it.
+fn decode_in_document(dict: Dict, data: Vec<u8>) -> Result<Vec<u8>, Error> {
+    let mut doc = Document::new();
+    let id = doc.add(Object::Stream(Stream::new(dict, data)));
+    let Object::Stream(stream) = doc.get(id)? else {
+        unreachable!("a stream was added");
     };
+    Ok(doc.decode_stream(&stream)?.data)
 }
-bounded!(flate_limit, "FlateDecode", &flate_encode(&[0; 1024]), 100);
-bounded!(run_length_limit, "RunLengthDecode", b"\x81A\x80", 100);
-bounded!(
-    lzw_limit,
-    "LZWDecode",
-    &[0x80, 0x0b, 0x60, 0x50, 0x22, 0x0c, 0x0c, 0x85, 0x01],
-    9
-);
+
+#[test]
+fn a_stream_decoding_past_half_a_gibibyte_decodes_whole() -> TestResult {
+    // 640 MiB of zeros from 10 MB of runs: more than the 512 MiB a stream used to be cut at.
+    let runs = 640 << 20 >> 7;
+    let mut data = [0x81_u8, 0].repeat(runs);
+    data.push(0x80);
+    let mut dict = Dict::new();
+    dict.insert("Filter", Object::name("RunLengthDecode"));
+    let decoded = decode_in_document(dict, data)?;
+    assert_eq!(decoded.len(), 640 << 20);
+    assert!(decoded.iter().all(|&byte| byte == 0));
+    Ok(())
+}
+
+#[test]
+fn a_stream_needing_more_memory_than_the_machine_has_fails_saying_how_much() {
+    // A predictor row of a tebibyte: its buffers cannot exist on any machine this runs on.
+    let mut parms = Dict::new();
+    parms.insert("Predictor", 12);
+    parms.insert("Columns", 1_i64 << 40);
+    let mut dict = Dict::new();
+    dict.insert("Filter", Object::name("FlateDecode"));
+    dict.insert("DecodeParms", parms);
+    let error = decode_in_document(dict, flate_encode(&[2, 0])).expect_err("a bomb");
+    let text = error.to_string();
+    assert!(matches!(error, Error::LimitExceeded(_)), "{text}");
+    assert!(
+        text.contains("needs 3.0 TiB of memory") && text.contains("available"),
+        "{text}"
+    );
+}
 
 #[test]
 fn image_filter_stops_after_prior_filters() -> TestResult {
@@ -138,7 +159,6 @@ fn image_filter_stops_after_prior_filters() -> TestResult {
             (Name::from("ASCIIHexDecode"), None),
             (Name::from("DCT"), Some(parms.clone())),
         ],
-        4096,
     )?;
     assert_eq!(result.data, [0xff, 0xd8, 0xff, 0xd9]);
     let stopped = result.stopped.ok_or("image filter")?;
@@ -164,7 +184,7 @@ fn filter_array_pairs_parameters_by_position() -> TestResult {
         use std::fmt::Write;
         write!(hex, "{byte:02x}")?;
     }
-    let decoded = decode(hex.as_bytes(), &chain, 4096)?;
+    let decoded = decode(hex.as_bytes(), &chain)?;
     assert_eq!(decoded.data, [3, 4, 4, 6]);
     Ok(())
 }

@@ -5,6 +5,8 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command as Process, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,7 +14,7 @@ use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command};
 use goat_common::args::{flag, int_value, many, optional, required};
 use goat_common::parse::parse_rect;
-use goat_common::paths::{AtomicOutput, default_out, ensure_parent, resolve};
+use goat_common::paths::{Access, Output, default_out, new_output, resolve, write_new};
 use goat_common::py::strip;
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use pdf_core::{Document, PdfDate, Rect};
@@ -42,7 +44,10 @@ mod xref;
 pub use pkcs7::human_friendly;
 pub use verify::{Checks, verify_file};
 
-const OFFICE_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long office2pdf may go without progress before it is stopped. Progress is the
+/// converter using CPU time, writing to its output or error stream, or growing the file it
+/// writes; a conversion that keeps doing any of these runs as long as it takes.
+const OFFICE_STALL: Duration = Duration::from_secs(180);
 const OFFICE_POLL: Duration = Duration::from_millis(50);
 
 pub fn register(registry: &mut Registry) {
@@ -202,19 +207,12 @@ fn read_source(path: &Path) -> Result<Vec<u8>, GoatError> {
     fs::read(path).map_err(|error| GoatError::os(&error, path))
 }
 
-/// Writes `data` through a new temporary file beside `out`, as `AtomicOutput` does.
-fn write_output(ctx: &Ctx, out: &Path, data: &[u8]) -> Result<(), GoatError> {
-    let atomic = AtomicOutput::new(ctx, out)?;
-    fs::write(atomic.partial(), data).map_err(|error| GoatError::os(&error, atomic.partial()))?;
-    atomic.commit()
-}
-
 fn sec_sign(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let src = resolve(required::<String>(matches, "file")?)?;
     let src_text = src.to_string_lossy().into_owned();
     let out = match optional::<String>(matches, "output")? {
-        Some(output) => ensure_parent(output)?,
-        None => ensure_parent(&default_out(&src_text, "signed", "pdf")?)?,
+        Some(output) => new_output(output)?,
+        None => new_output(&default_out(&src_text, "signed", "pdf")?)?,
     };
     let name = optional::<String>(matches, "name")?.map(String::as_str);
     let reason = optional::<String>(matches, "reason")?.map_or("Approval", String::as_str);
@@ -296,7 +294,7 @@ fn sec_sign(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatE
         ltv: http.as_ref().filter(|_| ltv),
     };
     let signed = sign::sign_document(read_source(&src)?, &request).map_err(GoatError::message)?;
-    write_output(ctx, &out, &signed.data)?;
+    write_new(ctx, &out, Access::Default, &signed.data)?;
     let pades_level = match (&signer, request.tsa.is_some(), signed.lta) {
         (Signer::Demo(_), _, _) => Value::Null,
         (Signer::Pades(_), false, _) => "B-B".into(),
@@ -413,12 +411,12 @@ fn convert_ocr(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, Go
     let src = resolve(required::<String>(matches, "file")?)?;
     let src_text = src.to_string_lossy().into_owned();
     let out = match optional::<String>(matches, "output")? {
-        Some(output) => ensure_parent(output)?,
-        None => ensure_parent(&default_out(&src_text, "ocr", "pdf")?)?,
+        Some(output) => new_output(output)?,
+        None => new_output(&default_out(&src_text, "ocr", "pdf")?)?,
     };
     let force = flag(matches, "force")?;
     let ocr = ocr::ocr_document(read_source(&src)?, force).map_err(GoatError::message)?;
-    write_output(ctx, &out, &ocr.data)?;
+    write_new(ctx, &out, Access::Default, &ocr.data)?;
     let mut result = Map::new();
     result.insert("verb".into(), "convert-ocr".into());
     result.insert("inputs".into(), Value::Array(vec![path_text(&src)]));
@@ -442,54 +440,80 @@ fn convert_from_office(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Va
         ));
     };
     let out = match optional::<String>(matches, "output")? {
-        Some(output) => ensure_parent(output)?,
-        None => ensure_parent(&src.with_extension("pdf").to_string_lossy())?,
+        Some(output) => new_output(output)?,
+        None => new_output(&src.with_extension("pdf").to_string_lossy())?,
     };
-    let atomic = AtomicOutput::new(ctx, &out)?;
+    let output = Output::new(ctx, &out, Access::Default)?;
     let mut child = Process::new(&office2pdf)
         .arg(&src)
         .arg("-o")
-        .arg(atomic.partial())
+        .arg(output.temporary())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| GoatError::os(&error, Path::new(&office2pdf)))?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let reader = thread::spawn(move || {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        if let Some(pipe) = stdout_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut stdout);
-        }
-        if let Some(pipe) = stderr_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut stderr);
-        }
-        (stdout, stderr)
-    });
-    let started = Instant::now();
+    // Both streams are read at once, so a converter that fills one while the other is
+    // being read cannot block; what they have carried counts as progress.
+    let carried = Arc::new(AtomicU64::new(0));
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        let carried = Arc::clone(&carried);
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0u8; 8192];
+                while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                    bytes.extend_from_slice(&chunk[..n]);
+                    carried.fetch_add(n as u64, Ordering::Relaxed);
+                }
+            }
+            bytes
+        })
+    };
+    let stdout_reader = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
+    let stderr_reader = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
+    let pid = child.id();
+    let progress = || {
+        (
+            pdf_host::process::cpu_used(pid),
+            carried.load(Ordering::Relaxed),
+            fs::metadata(output.temporary()).map_or(0, |meta| meta.len()),
+        )
+    };
+    let mut last = progress();
+    let mut since = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() >= OFFICE_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(GoatError::message("office2pdf timed out after 180s"));
+            Ok(None) => {
+                let now = progress();
+                if now != last {
+                    (last, since) = (now, Instant::now());
+                } else if since.elapsed() >= OFFICE_STALL {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(GoatError::message(format!(
+                        "office2pdf made no progress for {} s: it used no CPU time, wrote no \
+                         message and did not grow its output",
+                        OFFICE_STALL.as_secs()
+                    )));
+                }
+                thread::sleep(OFFICE_POLL);
             }
-            Ok(None) => thread::sleep(OFFICE_POLL),
             Err(error) => return Err(GoatError::os_unnamed(&error)),
         }
     };
-    let (stdout, stderr) = reader.join().unwrap_or_default();
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
     let stdout = String::from_utf8_lossy(&stdout).into_owned();
     let stderr = String::from_utf8_lossy(&stderr).into_owned();
-    if !status.success() || !atomic.partial().exists() {
+    let written = fs::metadata(output.temporary()).is_ok_and(|meta| meta.len() > 0);
+    if !status.success() || !written {
         let text = if stderr.is_empty() { &stdout } else { &stderr };
         let shown: String = strip(text).chars().take(200).collect();
         return Err(GoatError::message(format!("office2pdf failed: {shown}")));
     }
-    atomic.commit()?;
+    output.publish(ctx)?;
     let warnings: Vec<Value> = stderr
         .lines()
         .filter_map(|line| line.strip_prefix("Warning: "))

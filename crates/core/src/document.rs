@@ -10,16 +10,33 @@ use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use pdf_crypt::{CryptError, CryptMethod, DataKind, EncryptDict, SecurityHandler};
 
 use crate::error::{Error, Result};
-use crate::filters::{self, DEFAULT_DECODE_LIMIT, DecodedStream};
+use crate::filters::{self, DecodedStream};
 use crate::lexer::{Lexer, Token, find, is_regular, is_whitespace, rfind};
 use crate::object::{Dict, Name, ObjRef, Object, Stream};
 use crate::pages::PageTree;
-use crate::parser::{MAX_DEPTH, Parser, object_stream_index, parse_indirect};
+use crate::parser::{Parser, object_stream_index, parse_indirect};
 
-/// Longest chain of references followed while loading or resolving.
-pub(crate) const MAX_REF_DEPTH: usize = 32;
-/// Most cross-reference sections read through `/Prev`.
-const MAX_XREF_SECTIONS: usize = 4096;
+/// The objects a fetch is loading, innermost first. Loading one of them again to load it
+/// would never end: an object stream whose `/Length` or `/N` lives in itself.
+#[derive(Clone, Copy)]
+pub(crate) struct Loading<'a> {
+    num: u32,
+    outer: Option<&'a Loading<'a>>,
+}
+
+impl Loading<'_> {
+    fn includes(loading: Option<&Loading<'_>>, num: u32) -> bool {
+        let mut at = loading;
+        while let Some(here) = at {
+            if here.num == num {
+                return true;
+            }
+            at = here.outer;
+        }
+        false
+    }
+}
+
 /// Highest object count ISO 32000 allows; bounds a lying trailer `/Size`.
 const MAX_OBJECTS: u32 = 8_388_607;
 
@@ -79,7 +96,6 @@ pub struct Document {
     pub(crate) security: Option<Security>,
     pub(crate) page_tree: RwLock<Option<Arc<PageTree>>>,
     modified: bool,
-    decode_limit: usize,
 }
 
 impl fmt::Debug for Document {
@@ -118,7 +134,6 @@ impl Document {
             security: None,
             page_tree: RwLock::new(None),
             modified: false,
-            decode_limit: DEFAULT_DECODE_LIMIT,
         }
     }
 
@@ -281,7 +296,7 @@ impl Document {
         }
         let mut found = BTreeMap::new();
         for stream_num in streams {
-            let Ok(Some(object)) = self.fetch(stream_num, 0) else {
+            let Ok(Some(object)) = self.fetch(stream_num, None) else {
                 continue;
             };
             let Object::Stream(stream) = object.as_ref() else {
@@ -295,7 +310,7 @@ impl Document {
             let (Ok(count), Ok(first)) = (usize::try_from(count), usize::try_from(first)) else {
                 continue;
             };
-            let Ok(decoded) = self.decode_stream_depth(stream, 1) else {
+            let Ok(decoded) = self.decode_stream_loading(stream, None) else {
                 continue;
             };
             let Ok(index) = object_stream_index(&decoded.data, count, first) else {
@@ -324,7 +339,7 @@ impl Document {
     fn setup_security(&mut self, password: Option<&[u8]>) -> Result<()> {
         let (encrypt_num, raw) = match self.trailer.get(b"Encrypt").cloned() {
             None | Some(Object::Null) => return Ok(()),
-            Some(Object::Reference(id)) => match self.fetch(id.num, 0)?.as_deref() {
+            Some(Object::Reference(id)) => match self.fetch(id.num, None)?.as_deref() {
                 Some(Object::Dict(dict)) => (Some(id.num), dict.clone()),
                 _ => return Err(Error::invalid("the /Encrypt entry is not a dictionary")),
             },
@@ -481,15 +496,6 @@ impl Document {
         &self.data
     }
 
-    /// Bound on the decoded size of one stream (default 512 MiB).
-    pub fn set_decode_limit(&mut self, limit: usize) {
-        self.decode_limit = limit;
-    }
-
-    pub fn decode_limit(&self) -> usize {
-        self.decode_limit
-    }
-
     // ----- encryption -------------------------------------------------------
 
     pub fn is_encrypted(&self) -> bool {
@@ -580,13 +586,19 @@ impl Document {
             .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// The object `num` (generation ignored), `None` when free or absent.
-    pub(crate) fn fetch(&self, num: u32, depth: usize) -> Result<Option<Arc<Object>>> {
-        if depth > MAX_REF_DEPTH {
-            return Err(Error::LimitExceeded(format!(
-                "references nested deeper than {MAX_REF_DEPTH} levels"
+    /// The object `num` (generation ignored), `None` when free or absent. `outer` holds the
+    /// objects being loaded that need it.
+    pub(crate) fn fetch(
+        &self,
+        num: u32,
+        outer: Option<&Loading<'_>>,
+    ) -> Result<Option<Arc<Object>>> {
+        if Loading::includes(outer, num) {
+            return Err(Error::invalid(format!(
+                "object {num} cannot be loaded: loading it needs itself"
             )));
         }
+        pdf_host::stack::check().map_err(|_| Error::nesting("objects needed to load an object"))?;
         if let Some(change) = self.changes.get(&num) {
             return Ok(match change {
                 Change::Set { object, .. } => Some(Arc::clone(object)),
@@ -599,11 +611,11 @@ impl Document {
         let object = match self.xref.get(&num).copied() {
             None | Some(XrefEntry::Free) => return Ok(None),
             Some(XrefEntry::Compressed { stream, .. }) => {
-                return self.load_compressed(num, stream, depth);
+                return self.load_compressed(num, stream, outer);
             }
             Some(XrefEntry::Offset { offset, .. }) => {
-                let found =
-                    parse_indirect(&self.data, offset, &|id| self.length_value(id, depth + 1))?;
+                let here = Loading { num, outer };
+                let found = parse_indirect(&self.data, offset, &|id| self.length_value(id, &here))?;
                 if found.id.num != num {
                     return Err(Error::syntax(
                         offset,
@@ -611,7 +623,7 @@ impl Document {
                     ));
                 }
                 let mut object = found.object;
-                self.decrypt(found.id, &mut object);
+                self.decrypt(found.id, &mut object)?;
                 Arc::new(object)
             }
         };
@@ -621,8 +633,8 @@ impl Document {
         Ok(Some(object))
     }
 
-    fn length_value(&self, id: ObjRef, depth: usize) -> Option<usize> {
-        match self.fetch(id.num, depth).ok()??.as_ref() {
+    fn length_value(&self, id: ObjRef, outer: &Loading<'_>) -> Option<usize> {
+        match self.fetch(id.num, Some(outer)).ok()??.as_ref() {
             Object::Integer(n) => usize::try_from(*n).ok(),
             _ => None,
         }
@@ -634,12 +646,13 @@ impl Document {
         &self,
         num: u32,
         stream_num: u32,
-        depth: usize,
+        outer: Option<&Loading<'_>>,
     ) -> Result<Option<Arc<Object>>> {
         if self.needs_password() {
             return Err(Error::NeedsPassword);
         }
-        let Some(container) = self.fetch(stream_num, depth + 1)? else {
+        let here = Loading { num, outer };
+        let Some(container) = self.fetch(stream_num, Some(&here))? else {
             return Ok(None);
         };
         let Object::Stream(stream) = container.as_ref() else {
@@ -648,12 +661,12 @@ impl Document {
             )));
         };
         let count = self
-            .resolve_depth(stream.dict.get(b"N").unwrap_or(&Object::Null), depth + 1)?
+            .resolve_loading(stream.dict.get(b"N").unwrap_or(&Object::Null), Some(&here))?
             .as_i64();
         let first = self
-            .resolve_depth(
+            .resolve_loading(
                 stream.dict.get(b"First").unwrap_or(&Object::Null),
-                depth + 1,
+                Some(&here),
             )?
             .as_i64();
         let (Some(Ok(count)), Some(Ok(first))) =
@@ -663,7 +676,7 @@ impl Document {
                 "object stream {stream_num} has no valid /N and /First"
             )));
         };
-        let decoded = self.decode_stream_depth(stream, depth + 1)?.data;
+        let decoded = self.decode_stream_loading(stream, Some(&here))?.data;
         let index = object_stream_index(&decoded, count, first)?;
         let mut wanted = None;
         let mut parsed = Vec::new();
@@ -697,29 +710,29 @@ impl Document {
         Ok(wanted)
     }
 
-    fn decrypt(&self, id: ObjRef, object: &mut Object) {
+    fn decrypt(&self, id: ObjRef, object: &mut Object) -> Result<()> {
         let Some(security) = &self.security else {
-            return;
+            return Ok(());
         };
         let Some(handler) = &security.handler else {
-            return;
+            return Ok(());
         };
         if security.encrypt_num == Some(id.num) {
-            return;
+            return Ok(());
         }
         if matches!(object, Object::Stream(stream) if stream.dict.has_type(b"XRef")) {
-            return;
+            return Ok(());
         }
         let transform =
             |kind: DataKind, bytes: &[u8]| handler.decrypt(id.num, id.generation, kind, bytes).ok();
-        crypt_object(object, &transform, handler.encrypts_metadata(), 0);
+        crypt_object(object, &transform, handler.encrypts_metadata())
     }
 
     /// The object `id` (generation ignored). Strings and streams come back
     /// decrypted. Fails with [`Error::MissingObject`] when it is free or
     /// absent.
     pub fn get(&self, id: ObjRef) -> Result<Object> {
-        match self.fetch(id.num, 0)? {
+        match self.fetch(id.num, None)? {
             Some(object) => Ok(object.as_ref().clone()),
             None => Err(Error::MissingObject(id)),
         }
@@ -772,18 +785,20 @@ impl Document {
     }
 
     /// Follow references to a direct object. A reference to a free or absent
-    /// object resolves to null.
+    /// object resolves to null; a chain of references that leads back to one of
+    /// its own fails.
     pub fn resolve(&self, object: &Object) -> Result<Object> {
-        self.resolve_depth(object, 0)
+        self.resolve_loading(object, None)
     }
 
-    fn resolve_depth(&self, object: &Object, depth: usize) -> Result<Object> {
+    fn resolve_loading(&self, object: &Object, outer: Option<&Loading<'_>>) -> Result<Object> {
         let Object::Reference(start) = object else {
             return Ok(object.clone());
         };
         let mut id = *start;
-        for hop in 0..MAX_REF_DEPTH {
-            match self.fetch(id.num, depth + hop)? {
+        let mut followed = HashSet::new();
+        while followed.insert(id.num) {
+            match self.fetch(id.num, outer)? {
                 None => return Ok(Object::Null),
                 Some(found) => match found.as_ref() {
                     Object::Reference(next) => id = *next,
@@ -791,8 +806,8 @@ impl Document {
                 },
             }
         }
-        Err(Error::LimitExceeded(format!(
-            "reference chain longer than {MAX_REF_DEPTH} at {id}"
+        Err(Error::invalid(format!(
+            "the references from {start} lead back to {id}"
         )))
     }
 
@@ -868,31 +883,35 @@ impl Document {
         if self.needs_password() {
             return Err(Error::NeedsPassword);
         }
-        self.decode_stream_depth(stream, 0)
+        self.decode_stream_loading(stream, None)
     }
 
-    fn decode_stream_depth(&self, stream: &Stream, depth: usize) -> Result<DecodedStream> {
+    fn decode_stream_loading(
+        &self,
+        stream: &Stream,
+        outer: Option<&Loading<'_>>,
+    ) -> Result<DecodedStream> {
         let filter = match stream.dict.get(b"Filter") {
-            Some(value) => Some(self.resolve_filter_value(value, depth)?),
+            Some(value) => Some(self.resolve_filter_value(value, outer)?),
             None => None,
         };
         let parms = match stream.dict.get(b"DecodeParms") {
-            Some(value) => Some(self.resolve_filter_value(value, depth)?),
+            Some(value) => Some(self.resolve_filter_value(value, outer)?),
             None => None,
         };
         let chain = filters::filter_chain(filter.as_ref(), parms.as_ref());
-        filters::decode(stream.raw(), &chain, self.decode_limit)
+        filters::decode(stream.raw(), &chain)
     }
 
     /// Resolve a `/Filter` or `/DecodeParms` value, its array items, and the
     /// values of the parameter dictionaries.
-    fn resolve_filter_value(&self, value: &Object, depth: usize) -> Result<Object> {
+    fn resolve_filter_value(&self, value: &Object, outer: Option<&Loading<'_>>) -> Result<Object> {
         let resolve_parms = |object: Object| -> Result<Object> {
             match object {
                 Object::Dict(dict) => {
                     let mut out = Dict::with_capacity(dict.len());
                     for (key, value) in dict {
-                        let value = self.resolve_depth(&value, depth)?;
+                        let value = self.resolve_loading(&value, outer)?;
                         out.insert(key, value);
                     }
                     Ok(Object::Dict(out))
@@ -900,11 +919,11 @@ impl Document {
                 other => Ok(other),
             }
         };
-        match self.resolve_depth(value, depth)? {
+        match self.resolve_loading(value, outer)? {
             Object::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in &items {
-                    out.push(resolve_parms(self.resolve_depth(item, depth)?)?);
+                    out.push(resolve_parms(self.resolve_loading(item, outer)?)?);
                 }
                 Ok(Object::Array(out))
             }
@@ -1029,11 +1048,8 @@ pub(crate) fn crypt_object(
     object: &mut Object,
     transform: &CryptFn<'_>,
     encrypts_metadata: bool,
-    depth: usize,
-) {
-    if depth > MAX_DEPTH {
-        return;
-    }
+) -> Result<()> {
+    pdf_host::stack::check().map_err(|_| Error::nesting("objects"))?;
     match object {
         Object::String(string) => {
             if let Some(out) = transform(DataKind::String, &string.bytes) {
@@ -1042,12 +1058,12 @@ pub(crate) fn crypt_object(
         }
         Object::Array(items) => {
             for item in items {
-                crypt_object(item, transform, encrypts_metadata, depth + 1);
+                crypt_object(item, transform, encrypts_metadata)?;
             }
         }
-        Object::Dict(dict) => crypt_dict(dict, transform, encrypts_metadata, depth + 1),
+        Object::Dict(dict) => crypt_dict(dict, transform, encrypts_metadata)?,
         Object::Stream(stream) => {
-            crypt_dict(&mut stream.dict, transform, encrypts_metadata, depth + 1);
+            crypt_dict(&mut stream.dict, transform, encrypts_metadata)?;
             if let Some(kind) = stream_data_kind(&stream.dict, encrypts_metadata)
                 && let Some(out) = transform(kind, stream.raw())
             {
@@ -1056,21 +1072,22 @@ pub(crate) fn crypt_object(
         }
         _ => {}
     }
+    Ok(())
 }
 
 pub(crate) fn crypt_dict(
     dict: &mut Dict,
     transform: &CryptFn<'_>,
     encrypts_metadata: bool,
-    depth: usize,
-) {
+) -> Result<()> {
     let signature = is_signature_dict(dict);
     for (key, value) in dict.iter_mut() {
         if signature && key == "Contents" {
             continue;
         }
-        crypt_object(value, transform, encrypts_metadata, depth);
+        crypt_object(value, transform, encrypts_metadata)?;
     }
+    Ok(())
 }
 
 /// Signature dictionaries keep `/Contents` unencrypted (ISO 32000-2 7.6.2).
@@ -1195,7 +1212,7 @@ fn read_xref_chain(data: &Arc<Vec<u8>>, header_offset: usize) -> Result<Chain> {
     let mut seen = HashSet::new();
     let mut next = Some(startxref);
     while let Some(offset) = next.take() {
-        if seen.len() >= MAX_XREF_SECTIONS || !seen.insert(offset) {
+        if !seen.insert(offset) {
             break;
         }
         let section = match read_section(data, offset, header_offset) {
@@ -1369,7 +1386,7 @@ fn read_xref_stream(data: &Arc<Vec<u8>>, at: usize) -> Result<Section> {
         None => vec![0, size],
     };
     let chain = filters::filter_chain(stream.dict.get(b"Filter"), stream.dict.get(b"DecodeParms"));
-    let decoded = filters::decode(stream.raw(), &chain, DEFAULT_DECODE_LIMIT)?.data;
+    let decoded = filters::decode(stream.raw(), &chain)?.data;
     let mut rows = decoded.chunks_exact(row);
     let mut entries = BTreeMap::new();
     for [start, count] in index.as_chunks::<2>().0 {

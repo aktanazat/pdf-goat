@@ -2,8 +2,8 @@
 //! DCTDecode, JPXDecode, JBIG2Decode), JPEG and PNG encoders, raster file
 //! decoding for `from-images`, and sample-unpacking helpers for rendering.
 //!
-//! Every decoder returns [`CodecError`] on malformed input and never panics;
-//! dimensions are bounded by [`MAX_DIMENSION`] and [`MAX_PIXELS`].
+//! Every decoder returns [`CodecError`] on malformed input and never panics; an image
+//! whose decoded samples the memory available cannot hold fails, saying how much it needs.
 
 mod bits;
 mod bmp;
@@ -25,7 +25,7 @@ mod webp;
 
 pub use ccitt::{CcittImage, CcittParams, decode_ccitt, encode_ccitt_g4};
 pub use dct::{DctImage, DctParams, JpegInfo, decode_dct, is_jpeg, jpeg_info};
-pub use error::{CodecError, MAX_DIMENSION, MAX_PIXELS, Result};
+pub use error::{CodecError, Result};
 pub use image::{BilevelImage, DecodedImage, PixelLayout, row_stride};
 pub use imagefile::{
     ImageFormat, ImageProbe, JpegPassthrough, JpxPassthrough, PdfColorSpace, PngPassthrough,

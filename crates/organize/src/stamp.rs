@@ -289,7 +289,7 @@ fn header(matches: &ArgMatches, ctx: &Ctx) -> Output {
 fn footer(matches: &ArgMatches, ctx: &Ctx) -> Output {
     header_footer(matches, ctx, false)
 }
-fn header_footer(matches: &ArgMatches, _ctx: &Ctx, top: bool) -> Output {
+fn header_footer(matches: &ArgMatches, ctx: &Ctx, top: bool) -> Output {
     let src = source(matches)?;
     let name = if top { "header" } else { "footer" };
     let out = out_path(matches, &src, name)?;
@@ -308,7 +308,7 @@ fn header_footer(matches: &ArgMatches, _ctx: &Ctx, top: bool) -> Output {
         *required::<f64>(matches, "size")?,
         &color,
     )?;
-    open::save_mupdf(&doc, &out)?;
+    open::save_mupdf(ctx, &doc, &out)?;
     let mut map = result(
         &format!("pages-{name}"),
         vec![display(&src)],
@@ -318,7 +318,7 @@ fn header_footer(matches: &ArgMatches, _ctx: &Ctx, top: bool) -> Output {
     Ok(map)
 }
 
-fn numbers(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn numbers(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let out = out_path(matches, &src, "numbered")?;
     let mut doc = open::load(&src, Lib::PyMuPdf)?;
@@ -336,7 +336,7 @@ fn numbers(matches: &ArgMatches, _ctx: &Ctx) -> Output {
         *required::<f64>(matches, "size")?,
         &[0.2; 3],
     )?;
-    open::save_mupdf(&doc, &out)?;
+    open::save_mupdf(ctx, &doc, &out)?;
     Ok(result(
         "pages-numbers",
         vec![display(&src)],
@@ -344,7 +344,7 @@ fn numbers(matches: &ArgMatches, _ctx: &Ctx) -> Output {
     ))
 }
 
-fn bates(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn bates(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let out = out_path(matches, &src, "bates")?;
     let mut doc = open::load(&src, Lib::PyMuPdf)?;
@@ -364,13 +364,13 @@ fn bates(matches: &ArgMatches, _ctx: &Ctx) -> Output {
         *required::<f64>(matches, "size")?,
         &[0.1; 3],
     )?;
-    open::save_mupdf(&doc, &out)?;
+    open::save_mupdf(ctx, &doc, &out)?;
     let mut map = result("pages-bates", vec![display(&src)], vec![display(&out)]);
     map.insert("first".into(), first.into());
     Ok(map)
 }
 
-fn watermark(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn watermark(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let out = out_path(matches, &src, "watermarked")?;
     let mut doc = open::load(&src, Lib::PyMuPdf)?;
@@ -460,7 +460,7 @@ fn watermark(matches: &ArgMatches, _ctx: &Ctx) -> Output {
         content.push_str("ET\nQ\n");
         append_contents(&mut doc, index, content.into_bytes())?;
     }
-    open::save_mupdf(&doc, &out)?;
+    open::save_mupdf(ctx, &doc, &out)?;
     let mut map = result("watermark", vec![display(&src)], vec![display(&out)]);
     map.insert("text".into(), text.clone().into());
     Ok(map)

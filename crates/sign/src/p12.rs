@@ -30,8 +30,6 @@ use x509_cert::Certificate;
 const PBES2: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.5.13");
 /// PKCS#5 `hmacWithSHA1`, the PBKDF2 default; const-oid's `HMAC_SHA_1` is the IPsec one.
 const HMAC_WITH_SHA_1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.2.7");
-/// Nested bags, one level at a time, as far as any real file goes.
-const MAX_BAG_DEPTH: usize = 8;
 
 /// A private key `security sign` can sign with.
 pub enum PrivateKey {
@@ -110,7 +108,7 @@ pub fn load(data: &[u8], password: &str) -> Result<Identity, String> {
                 info.content_type
             ));
         };
-        read_bags(&safe_contents, password, &mut keys, &mut certs, 0)?;
+        read_bags(&safe_contents, password, &mut keys, &mut certs)?;
     }
     let mut keys = keys.into_iter();
     let key = keys.next().ok_or("the PKCS#12 file holds no private key")?;
@@ -131,11 +129,11 @@ fn read_bags(
     password: &str,
     keys: &mut Vec<PrivateKey>,
     certs: &mut Vec<Certificate>,
-    depth: usize,
 ) -> Result<(), String> {
-    if depth > MAX_BAG_DEPTH {
-        return Err("PKCS#12 bags nest too deeply".to_owned());
-    }
+    // Each nested bag lies inside its parent's bytes, so nesting ends; it goes as deep as
+    // the stack holds.
+    pdf_host::stack::check()
+        .map_err(|_| "PKCS#12 bags nest deeper than the stack holds".to_owned())?;
     let bags = Vec::<SafeBag>::from_der(safe_contents).map_err(|e| format!("PKCS#12 bags: {e}"))?;
     for bag in bags {
         // `bag_value` is the whole `[0] EXPLICIT` value.
@@ -162,7 +160,7 @@ fn read_bags(
         } else if bag.bag_id == pkcs12::PKCS_12_KEY_BAG_OID {
             keys.push(private_key(value)?);
         } else if bag.bag_id == pkcs12::PKCS_12_SAFE_CONTENTS_BAG_OID {
-            read_bags(value, password, keys, certs, depth + 1)?;
+            read_bags(value, password, keys, certs)?;
         }
     }
     Ok(())

@@ -5,9 +5,6 @@ use std::collections::HashMap;
 
 use pdf_core::{Dict, Document, ObjRef, Object};
 
-/// Nested membership dictionaries deeper than this count as visible.
-const MAX_DEPTH: usize = 32;
-
 /// The /Intent of the default configuration.
 #[derive(Debug)]
 enum Intents {
@@ -119,7 +116,8 @@ impl OptionalContent {
     }
 
     fn hidden(&self, doc: &Document, usage: &str, ocg: &Object, chain: &mut Vec<ObjRef>) -> bool {
-        if chain.len() > MAX_DEPTH {
+        // Membership nested deeper than the stack holds counts as visible.
+        if pdf_host::stack::check().is_err() {
             return false;
         }
         let id = match ocg {

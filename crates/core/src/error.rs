@@ -23,8 +23,8 @@ pub enum Error {
     WrongPassword,
     /// A feature this crate does not implement.
     Unsupported(String),
-    /// A safety bound was hit: nesting depth, decoded size, object count, or
-    /// the length of a reference chain.
+    /// A bound was hit: nesting deeper than the thread's stack holds, an allocation larger than
+    /// the memory available, or more objects than a cross-reference section can number.
     LimitExceeded(String),
 }
 
@@ -40,6 +40,16 @@ impl Error {
 
     pub(crate) fn invalid(message: impl Into<String>) -> Error {
         Error::Invalid(message.into())
+    }
+
+    /// `what` nests deeper than the running thread's stack holds.
+    pub(crate) fn nesting(what: &str) -> Error {
+        Error::LimitExceeded(format!("{what} {}", pdf_host::stack::Exhausted))
+    }
+
+    /// `what` needs more memory than is available, by `shortfall`.
+    pub fn memory(what: &str, shortfall: pdf_host::memory::Shortfall) -> Error {
+        Error::LimitExceeded(format!("{what} {shortfall}"))
     }
 }
 

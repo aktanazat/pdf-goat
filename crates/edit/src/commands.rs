@@ -7,7 +7,7 @@ use clap::parser::ValueSource;
 use goat_common::args::{optional, required};
 use goat_common::parse::{parse_color, parse_pages, parse_point, parse_rect, selected_page};
 use goat_common::paths::{
-    check_new_output, default_out, ensure_parent, new_output, out_dir, resolve,
+    Access, check_new_output, default_out, new_output, out_dir, resolve, write_new,
 };
 use goat_common::py::parse_float;
 use goat_common::{Ctx, GoatError};
@@ -36,7 +36,7 @@ fn requested(
 }
 
 fn output(matches: &ArgMatches, src: &Path, suffix: &str, ext: &str) -> Result<PathBuf, GoatError> {
-    ensure_parent(&requested(matches, src, suffix, ext)?)
+    new_output(&requested(matches, src, suffix, ext)?)
 }
 
 fn open(src: &Path) -> Result<Document, GoatError> {
@@ -61,22 +61,20 @@ fn receipt(verb: &str, src: &Path, outputs: &[PathBuf]) -> Map<String, Value> {
     result
 }
 
-fn write(path: &Path, data: &[u8]) -> Result<(), GoatError> {
-    fs::write(path, data).map_err(|e| GoatError::os(&e, path))
+fn write(ctx: &Ctx, path: &Path, data: &[u8]) -> Result<(), GoatError> {
+    write_new(ctx, path, Access::Default, data)
 }
 
-fn save(doc: &Document, path: &Path) -> Result<(), GoatError> {
-    doc.save(
-        path,
-        &SaveOptions {
+fn save(ctx: &Ctx, doc: &Document, path: &Path) -> Result<(), GoatError> {
+    let bytes = doc
+        .save_to_bytes(&SaveOptions {
             compress_streams: true,
             object_streams: true,
             garbage_collect: true,
             ..SaveOptions::default()
-        },
-    )
-    .map_err(EditError::from)?;
-    Ok(())
+        })
+        .map_err(EditError::from)?;
+    write(ctx, path, &bytes)
 }
 
 pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
@@ -314,8 +312,7 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
         return Ok(result);
     }
     let out = new_output(&requested)?;
-    let published = goat_common::paths::write_new(ctx, &out, reopened.source_bytes())?;
-    warnings.extend(published.warning().map(str::to_owned));
+    write_new(ctx, &out, Access::Owner, reopened.source_bytes())?;
     result.insert("warnings".into(), serde_json::json!(warnings));
     result.insert("outputs".into(), serde_json::json!([out.to_string_lossy()]));
     Ok(result)
@@ -331,7 +328,7 @@ fn removed_json(removed: &redact::Removed) -> Value {
     })
 }
 
-pub(crate) fn edit_text(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+pub(crate) fn edit_text(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let src = source(matches)?;
     let out = output(matches, &src, "edited", "pdf")?;
     let find = required::<String>(matches, "find")?;
@@ -379,7 +376,7 @@ pub(crate) fn edit_text(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, 
             count += edits.len();
         }
     }
-    save(&doc, &out)?;
+    save(ctx, &doc, &out)?;
     let mut result = receipt("edit-text", &src, &[out]);
     result.insert("find".into(), find.clone().into());
     result.insert("replace".into(), replace.clone().into());
@@ -391,7 +388,7 @@ pub(crate) fn edit_text(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, 
     Ok(result)
 }
 
-pub(crate) fn tables(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+pub(crate) fn tables(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let src = source(matches)?;
     let dir = out_dir(
         optional::<String>(matches, "outdir")?.map(String::as_str),
@@ -413,7 +410,7 @@ pub(crate) fn tables(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Val
                 let fields = row.iter().map(Option::as_deref).collect::<Vec<_>>();
                 csv.push_str(&pyfmt::csv_row(&fields));
             }
-            write(&path, csv.as_bytes())?;
+            write(ctx, &path, csv.as_bytes())?;
             outputs.push(path);
         }
     }
@@ -422,7 +419,7 @@ pub(crate) fn tables(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Val
     Ok(result)
 }
 
-pub(crate) fn xlsx(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+pub(crate) fn xlsx(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let src = source(matches)?;
     let out = output(matches, &src, "from-pdf", "xlsx")?;
     let doc = open(&src)?;
@@ -453,13 +450,13 @@ pub(crate) fn xlsx(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value
     if sheets.is_empty() {
         sheets.push(("empty".into(), Vec::new()));
     }
-    write(&out, &ooxml::xlsx(&sheets))?;
+    write(ctx, &out, &ooxml::xlsx(&sheets))?;
     let mut result = receipt("convert-xlsx", &src, &[out]);
     result.insert("sheets".into(), count.into());
     Ok(result)
 }
 
-pub(crate) fn docx(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+pub(crate) fn docx(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let src = source(matches)?;
     let out = output(matches, &src, "from-pdf", "docx")?;
     let doc = open(&src)?;
@@ -467,11 +464,11 @@ pub(crate) fn docx(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value
     for index in 0..doc.page_count().map_err(EditError::from)? {
         pages.push(crate::word::page(&doc, index)?);
     }
-    write(&out, &ooxml::docx(&pages))?;
+    write(ctx, &out, &ooxml::docx(&pages))?;
     Ok(receipt("convert-docx", &src, &[out]))
 }
 
-pub(crate) fn pptx(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+pub(crate) fn pptx(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let src = source(matches)?;
     let out = output(matches, &src, "from-pdf", "pptx")?;
     let dpi = *required::<i64>(matches, "dpi")?;
@@ -504,7 +501,7 @@ pub(crate) fn pptx(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value
             png,
         });
     }
-    write(&out, &ooxml::pptx(&slides))?;
+    write(ctx, &out, &ooxml::pptx(&slides))?;
     let mut result = receipt("convert-pptx", &src, &[out]);
     result.insert("slides".into(), slides.len().into());
     Ok(result)
@@ -579,7 +576,7 @@ fn insert_placements(result: &mut Map<String, Value>, placements: &[(usize, Rect
     );
 }
 
-pub(crate) fn add_text(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+pub(crate) fn add_text(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let src = source(matches)?;
     let out = output(matches, &src, "edited", "pdf")?;
     let anchor = if matches.get_flag("fit") {
@@ -617,7 +614,7 @@ pub(crate) fn add_text(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, V
             opacity: *required::<f64>(matches, "opacity")?,
         },
     )?;
-    save(&doc, &out)?;
+    save(ctx, &doc, &out)?;
     let mut result = receipt("edit-add-text", &src, &[out]);
     insert_placements(&mut result, &drawn.placements);
     result.insert("font".into(), drawn.font.into());
@@ -631,7 +628,7 @@ pub(crate) fn add_text(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, V
     Ok(result)
 }
 
-pub(crate) fn add_image(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+pub(crate) fn add_image(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let src = source(matches)?;
     let image = resolve(required::<String>(matches, "image")?)?;
     let out = output(matches, &src, "edited", "pdf")?;
@@ -645,7 +642,7 @@ pub(crate) fn add_image(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, 
     let mut doc = open(&src)?;
     let pages = page_list(matches, &doc)?;
     let placements = place::add_image(&mut doc, &pages, &data, &picture)?;
-    save(&doc, &out)?;
+    save(ctx, &doc, &out)?;
     let mut result = receipt("edit-add-image", &src, &[out]);
     result.insert(
         "inputs".into(),

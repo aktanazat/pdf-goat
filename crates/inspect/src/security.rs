@@ -10,7 +10,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use goat_common::args::{flag, optional, required};
-use goat_common::paths::Published;
+use goat_common::paths;
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use pdf_core::{Dict, Document, Encryption, NewEncryption, NewMethod, Object, Stream};
 use serde_json::{Map, Value};
@@ -168,7 +168,7 @@ fn aes256(user: &[u8], owner: &[u8], permissions: i32) -> Encryption {
 
 fn encrypt(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let opened = doc::open_pikepdf(required::<String>(matches, "file")?)?;
-    let out = doc::new_output_path(matches, &opened.display(), "encrypted")?;
+    let out = doc::output_path(matches, &opened.display(), "encrypted")?;
     distinct_descriptors(matches, "password_fd", "owner_fd")?;
     let password = password(matches, "password_fd")?;
     if password.is_empty() {
@@ -189,7 +189,7 @@ fn encrypt(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatEr
         encryption: aes256(&password, owner, DEFAULT_PERMISSIONS),
         ..doc::pikepdf_save_options()
     };
-    let published = save_checked(
+    save_checked(
         ctx,
         &opened.doc,
         &out,
@@ -198,7 +198,6 @@ fn encrypt(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatEr
     )?;
     let mut result = doc::result("sec-encrypt", opened.inputs(), vec![out]);
     result.insert("algorithm".to_owned(), Value::String("AES-256".to_owned()));
-    warn_if_in_place(&mut result, published);
     Ok(result)
 }
 
@@ -212,22 +211,21 @@ fn decrypt(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatEr
     if opened.doc.needs_password() {
         return Err(doc::invalid_password(&opened.path));
     }
-    let out = doc::new_output_path(matches, &opened.display(), "decrypted")?;
-    let published = save_checked(
+    let out = doc::output_path(matches, &opened.display(), "decrypted")?;
+    save_checked(
         ctx,
         &opened.doc,
         &out,
         &mut doc::pikepdf_save_options(),
         None,
     )?;
-    let mut result = doc::result("sec-decrypt", opened.inputs(), vec![out]);
-    warn_if_in_place(&mut result, published);
+    let result = doc::result("sec-decrypt", opened.inputs(), vec![out]);
     Ok(result)
 }
 
 fn permissions(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let opened = doc::open_pikepdf(required::<String>(matches, "file")?)?;
-    let out = doc::new_output_path(matches, &opened.display(), "restricted")?;
+    let out = doc::output_path(matches, &opened.display(), "restricted")?;
     distinct_descriptors(matches, "owner_fd", "user_fd")?;
     let owner = password(matches, "owner_fd")?;
     if owner.is_empty() {
@@ -258,7 +256,7 @@ fn permissions(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, Go
         encryption: aes256(user, &owner, bits),
         ..doc::pikepdf_save_options()
     };
-    let published = save_checked(
+    save_checked(
         ctx,
         &opened.doc,
         &out,
@@ -269,15 +267,7 @@ fn permissions(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, Go
     result.insert("no_print".to_owned(), Value::Bool(no_print));
     result.insert("no_copy".to_owned(), Value::Bool(no_copy));
     result.insert("no_modify".to_owned(), Value::Bool(no_modify));
-    warn_if_in_place(&mut result, published);
     Ok(result)
-}
-
-/// A receipt names an output written in place, where a cut-short write leaves a partial file.
-fn warn_if_in_place(result: &mut Map<String, Value>, published: Published) {
-    if let Some(warning) = published.warning() {
-        result.insert("warnings".to_owned(), serde_json::json!([warning]));
-    }
 }
 
 fn save_checked(
@@ -286,7 +276,7 @@ fn save_checked(
     out: &str,
     options: &mut pdf_core::SaveOptions,
     passwords: Option<(&[u8], &[u8], i32)>,
-) -> Result<Published, GoatError> {
+) -> Result<(), GoatError> {
     let bytes = source.save_to_bytes(options);
     if let Encryption::New(encryption) = &mut options.encryption {
         encryption.user_password.zeroize();
@@ -332,7 +322,12 @@ fn save_checked(
             ));
         }
     }
-    goat_common::paths::write_new(ctx, Path::new(out), reopened.source_bytes())
+    paths::write_new(
+        ctx,
+        Path::new(out),
+        paths::Access::Owner,
+        reopened.source_bytes(),
+    )
 }
 
 /// A dictionary that PyMuPDF's scrub prints with `/S /JavaScript` somewhere inside.
@@ -346,11 +341,12 @@ fn mentions_javascript(object: &Object) -> bool {
     found
 }
 
-/// Nulls every `/Metadata` entry inside `object`; true when one was found.
-fn null_metadata_keys(object: &mut Object, depth: usize) -> bool {
-    if depth > 64 {
-        return false;
-    }
+/// Nulls every `/Metadata` entry inside `object`; true when one was found. Direct objects
+/// cannot contain themselves; one nested deeper than the stack holds fails, so no entry is
+/// left behind unread.
+fn null_metadata_keys(object: &mut Object) -> Result<bool, GoatError> {
+    pdf_host::stack::check()
+        .map_err(|_| GoatError::message("an object nests deeper than the stack holds"))?;
     let mut changed = false;
     match object {
         Object::Dict(dict) => {
@@ -359,7 +355,7 @@ fn null_metadata_keys(object: &mut Object, depth: usize) -> bool {
                 changed = true;
             }
             for (_, value) in dict.iter_mut() {
-                changed |= null_metadata_keys(value, depth + 1);
+                changed |= null_metadata_keys(value)?;
             }
         }
         Object::Stream(stream) => {
@@ -370,12 +366,12 @@ fn null_metadata_keys(object: &mut Object, depth: usize) -> bool {
         }
         Object::Array(items) => {
             for item in items {
-                changed |= null_metadata_keys(item, depth + 1);
+                changed |= null_metadata_keys(item)?;
             }
         }
         _ => {}
     }
-    changed
+    Ok(changed)
 }
 
 /// `doc.scrub(attached_files, embedded_files, javascript, xml_metadata, thumbnails)`.
@@ -429,21 +425,21 @@ fn scrub(document: &mut Document) -> Result<(), GoatError> {
             document.set(id, Stream::new(Dict::new(), b"deleted".to_vec()));
             continue;
         }
-        if null_metadata_keys(&mut object, 0) {
+        if null_metadata_keys(&mut object)? {
             document.set(id, object);
         }
     }
     Ok(())
 }
 
-fn sanitize(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn sanitize(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let mut opened = doc::open(required::<String>(matches, "file")?, Lib::PyMuPdf)?;
     let out = doc::output_path(matches, &opened.display(), "sanitized")?;
     if opened.doc.needs_password() {
         return Err(GoatError::value_error("closed or encrypted doc"));
     }
     scrub(&mut opened.doc)?;
-    doc::save(&opened.doc, &out, &doc::mupdf_save_options())?;
+    doc::save(ctx, &opened.doc, &out, &doc::mupdf_save_options())?;
     let mut result = doc::result("sec-sanitize", opened.inputs(), vec![out]);
     result.insert(
         "removed".to_owned(),

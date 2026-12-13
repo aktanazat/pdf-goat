@@ -82,12 +82,8 @@ pub fn filter_chain(filter: Option<&Object>, parms: Option<&Object>) -> Vec<(Nam
 }
 
 /// Run `filters` in order over `data`, stopping before an image filter.
-/// Output larger than `limit` bytes is an error.
-pub fn decode(
-    data: &[u8],
-    filters: &[(Name, Option<Dict>)],
-    limit: usize,
-) -> Result<DecodedStream> {
+/// Output the memory available cannot hold is an error that says how much it needed.
+pub fn decode(data: &[u8], filters: &[(Name, Option<Dict>)]) -> Result<DecodedStream> {
     let mut current: Cow<'_, [u8]> = Cow::Borrowed(data);
     for (name, parms) in filters {
         let canonical = canonical_filter_name(name.as_bytes());
@@ -103,14 +99,14 @@ pub fn decode(
         }
         let parms = parms.as_ref();
         let out = match canonical {
-            b"FlateDecode" => predict(flate_decode(&current, limit)?, parms, limit)?,
+            b"FlateDecode" => predict(flate_decode(&current)?, parms)?,
             b"LZWDecode" => {
                 let early = parms.and_then(|p| p.get_i64(b"EarlyChange")).unwrap_or(1) != 0;
-                predict(lzw_decode(&current, early, limit)?, parms, limit)?
+                predict(lzw_decode(&current, early)?, parms)?
             }
             b"ASCIIHexDecode" => ascii_hex_decode(&current),
             b"ASCII85Decode" => ascii85_decode(&current),
-            b"RunLengthDecode" => run_length_decode(&current, limit)?,
+            b"RunLengthDecode" => run_length_decode(&current)?,
             // Decryption happens when the stream is loaded.
             b"Crypt" => continue,
             other => {
@@ -120,7 +116,6 @@ pub fn decode(
                 )));
             }
         };
-        check_limit(out.len(), limit)?;
         current = Cow::Owned(out);
     }
     Ok(DecodedStream {
@@ -129,12 +124,17 @@ pub fn decode(
     })
 }
 
-fn check_limit(len: usize, limit: usize) -> Result<()> {
-    if len > limit {
-        return Err(Error::LimitExceeded(format!(
-            "decoded stream is larger than {limit} bytes"
-        )));
+/// Makes room in `out` for `more` bytes, if the memory available holds the growth. Capacity
+/// doubles as a vector's does, so memory is asked about once per doubling.
+fn room(out: &mut Vec<u8>, more: usize) -> Result<()> {
+    let needed = out.len().saturating_add(more);
+    if needed <= out.capacity() {
+        return Ok(());
     }
+    let target = needed.max(out.capacity().saturating_mul(2));
+    pdf_host::memory::check((target - out.capacity()) as u64)
+        .map_err(|shortfall| Error::memory("decoding a stream", shortfall))?;
+    out.reserve_exact(target - out.len());
     Ok(())
 }
 
@@ -145,7 +145,7 @@ pub fn flate_encode(data: &[u8]) -> Vec<u8> {
 
 /// Inflate zlib (or raw deflate) data. Corrupt or truncated input returns
 /// what decoded before the damage; a bad checksum is ignored.
-pub fn flate_decode(data: &[u8], limit: usize) -> Result<Vec<u8>> {
+pub fn flate_decode(data: &[u8]) -> Result<Vec<u8>> {
     let start = data
         .iter()
         .take(8)
@@ -157,26 +157,26 @@ pub fn flate_decode(data: &[u8], limit: usize) -> Result<Vec<u8>> {
         && body[0] >> 4 <= 7
         && (u16::from(body[0]) << 8 | u16::from(body[1])) % 31 == 0;
     if zlib_header {
-        let (out, ok) = inflate_all(body, DataFormat::ZLibIgnoreChecksum, limit)?;
+        let (out, ok) = inflate_all(body, DataFormat::ZLibIgnoreChecksum)?;
         if ok || !out.is_empty() {
             return Ok(out);
         }
     }
-    let (raw, _) = inflate_all(body, DataFormat::Raw, limit)?;
+    let (raw, _) = inflate_all(body, DataFormat::Raw)?;
     Ok(raw)
 }
 
 /// Returns the output and whether the stream ended cleanly.
-fn inflate_all(data: &[u8], format: DataFormat, limit: usize) -> Result<(Vec<u8>, bool)> {
+fn inflate_all(data: &[u8], format: DataFormat) -> Result<(Vec<u8>, bool)> {
     let mut state = InflateState::new_boxed(format);
-    let mut out = Vec::with_capacity(data.len().saturating_mul(3).min(limit));
+    let mut out = Vec::with_capacity(data.len());
     let mut buf = vec![0u8; 64 * 1024];
     let mut input = data;
     loop {
         let result = inflate(&mut state, input, &mut buf, MZFlush::None);
         input = input.get(result.bytes_consumed..).unwrap_or(&[]);
+        room(&mut out, result.bytes_written)?;
         out.extend_from_slice(&buf[..result.bytes_written]);
-        check_limit(out.len(), limit)?;
         match result.status {
             Ok(MZStatus::StreamEnd) => return Ok((out, true)),
             Ok(MZStatus::Ok) if result.bytes_consumed > 0 || result.bytes_written > 0 => {}
@@ -186,7 +186,7 @@ fn inflate_all(data: &[u8], format: DataFormat, limit: usize) -> Result<(Vec<u8>
 }
 
 /// Undo a PNG (10-15) or TIFF (2) predictor per `/DecodeParms`.
-fn predict(data: Vec<u8>, parms: Option<&Dict>, limit: usize) -> Result<Vec<u8>> {
+fn predict(data: Vec<u8>, parms: Option<&Dict>) -> Result<Vec<u8>> {
     let Some(parms) = parms else { return Ok(data) };
     let predictor = parms.get_i64(b"Predictor").unwrap_or(1);
     if predictor <= 1 {
@@ -208,13 +208,14 @@ fn predict(data: Vec<u8>, parms: Option<&Dict>, limit: usize) -> Result<Vec<u8>>
     ) else {
         return Err(Error::invalid(format!("predictor /Columns {columns}")));
     };
-    let row_bits = columns
-        .checked_mul(colors * bpc)
-        .filter(|&bits| bits / 8 <= limit);
-    let Some(row_bits) = row_bits.filter(|&bits| bits > 0) else {
+    let Some(row_bits) = columns.checked_mul(colors * bpc).filter(|&bits| bits > 0) else {
         return Err(Error::invalid(format!("predictor /Columns {columns}")));
     };
     let row_len = row_bits.div_ceil(8);
+    // The rows being undone, and the output: at most the input and one row more.
+    pdf_host::memory::check_items(row_len as u64, 3)
+        .and_then(|()| pdf_host::memory::check(data.len() as u64))
+        .map_err(|shortfall| Error::memory("undoing a predictor", shortfall))?;
     let pixel_len = (colors * bpc).div_ceil(8);
     match predictor {
         2 => Ok(tiff_predictor(data, row_len, columns * colors, colors, bpc)),
@@ -340,7 +341,7 @@ fn set_bits(row: &mut [u8], index: usize, bpc: usize, value: u16) {
 
 /// LZW with 9- to 12-bit codes, clear (256) and end (257) codes. With
 /// `early_change` the code width grows one code early, as most writers do.
-fn lzw_decode(data: &[u8], early_change: bool, limit: usize) -> Result<Vec<u8>> {
+fn lzw_decode(data: &[u8], early_change: bool) -> Result<Vec<u8>> {
     const CLEAR: usize = 256;
     const END: usize = 257;
     const MAX_CODES: usize = 4096;
@@ -362,7 +363,7 @@ fn lzw_decode(data: &[u8], early_change: bool, limit: usize) -> Result<Vec<u8>> 
         first.push(0);
         length.push(0);
     }
-    let mut out = Vec::with_capacity(data.len() * 2);
+    let mut out = Vec::with_capacity(data.len());
     let mut width = 9;
     let mut previous: Option<usize> = None;
     let mut bits: u32 = 0;
@@ -394,10 +395,12 @@ fn lzw_decode(data: &[u8], early_change: bool, limit: usize) -> Result<Vec<u8>> 
         let table_len = prefix.len();
         let head = match previous {
             _ if code < table_len && code != CLEAR && code != END => {
+                room(&mut out, length[code])?;
                 emit(&mut out, code, &prefix, &last, &length);
                 first[code]
             }
             Some(p) if code == table_len => {
+                room(&mut out, length[p] + 1)?;
                 emit(&mut out, p, &prefix, &last, &length);
                 out.push(first[p]);
                 first[p]
@@ -414,7 +417,6 @@ fn lzw_decode(data: &[u8], early_change: bool, limit: usize) -> Result<Vec<u8>> 
         if prefix.len() + early >= 1 << width && width < 12 {
             width += 1;
         }
-        check_limit(out.len(), limit)?;
     }
 }
 
@@ -495,26 +497,27 @@ fn ascii85_decode(data: &[u8]) -> Vec<u8> {
 
 /// Runs: a length byte 0-127 copies the next length+1 bytes, 129-255 repeats
 /// the next byte 257-length times, 128 ends the data.
-fn run_length_decode(data: &[u8], limit: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(data.len() * 2);
+fn run_length_decode(data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len());
     let mut i = 0;
     while let Some(&len) = data.get(i) {
         i += 1;
         match len {
             0..=127 => {
                 let end = (i + usize::from(len) + 1).min(data.len());
+                room(&mut out, end - i)?;
                 out.extend_from_slice(&data[i..end]);
                 i = end;
             }
             128 => break,
             _ => {
                 if let Some(&byte) = data.get(i) {
+                    room(&mut out, 257 - usize::from(len))?;
                     out.resize(out.len() + 257 - usize::from(len), byte);
                 }
                 i += 1;
             }
         }
-        check_limit(out.len(), limit)?;
     }
     Ok(out)
 }

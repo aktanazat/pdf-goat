@@ -1,5 +1,8 @@
 //! TrueType `glyf` outlines: simple glyphs and composites with transforms and point matching.
 
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
 use crate::error::{FontError, Result};
 use crate::outline::{Outline, OutlineBuilder, Rect};
 use crate::reader::{Reader, read_i16, read_u16, read_u32};
@@ -21,13 +24,6 @@ const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
 const USE_MY_METRICS: u16 = 0x0200;
 const SCALED_COMPONENT_OFFSET: u16 = 0x0800;
 const UNSCALED_COMPONENT_OFFSET: u16 = 0x1000;
-
-/// Deepest composite nesting followed.
-const MAX_DEPTH: u32 = 16;
-/// Most points one glyph may expand to, composites included.
-const MAX_POINTS: usize = 1 << 20;
-/// Most component references followed for one glyph.
-const MAX_COMPONENTS: u32 = 16_384;
 
 #[cfg(test)]
 std::thread_local! {
@@ -80,11 +76,7 @@ impl GlyfTables {
     pub(crate) fn outline(&self, data: &[u8], gid: u16) -> Result<Outline> {
         #[cfg(test)]
         OUTLINE_LOADS.with(|loads| loads.set(loads.get() + 1));
-        let mut state = LoadState {
-            points: 0,
-            components: 0,
-        };
-        let contours = self.load(data, gid, 0, &mut state)?;
+        let contours = self.load(data, gid, &mut LoadState::default())?;
         contours.to_outline()
     }
 
@@ -150,10 +142,28 @@ impl GlyfTables {
         Ok(has_segments.then_some(bounds))
     }
 
-    fn load(&self, data: &[u8], gid: u16, depth: u32, state: &mut LoadState) -> Result<Contours> {
-        if depth > MAX_DEPTH {
-            return Err(FontError::LimitExceeded("composite glyph depth"));
+    /// The points of `gid`, its components placed. Each glyph is loaded once per outline,
+    /// however many components use it, so the work follows the font's size and the points
+    /// the outline has, which must fit the memory available.
+    fn load(&self, data: &[u8], gid: u16, state: &mut LoadState) -> Result<Rc<Contours>> {
+        if let Some(contours) = state.loaded.get(&gid) {
+            return Ok(Rc::clone(contours));
         }
+        if state.chain.contains(&gid) {
+            return Err(FontError::Malformed("composite glyph contains itself"));
+        }
+        pdf_host::stack::check().map_err(|_| {
+            FontError::LimitExceeded("composite glyphs nested deeper than the stack holds")
+        })?;
+        state.chain.push(gid);
+        let contours = self.load_new(data, gid, state);
+        state.chain.pop();
+        let contours = Rc::new(contours?);
+        state.loaded.insert(gid, Rc::clone(&contours));
+        Ok(contours)
+    }
+
+    fn load_new(&self, data: &[u8], gid: u16, state: &mut LoadState) -> Result<Contours> {
         let glyph = self.glyph_data(data, gid)?;
         if glyph.is_empty() {
             return Ok(Contours::default());
@@ -162,19 +172,10 @@ impl GlyfTables {
         let num_contours = r.i16()?;
         r.skip(8)?;
         if num_contours >= 0 {
-            let contours = parse_simple(&mut r, num_contours as usize)?;
-            state.points += contours.points.len();
-            if state.points > MAX_POINTS {
-                return Err(FontError::LimitExceeded("glyph point count"));
-            }
-            return Ok(contours);
+            return parse_simple(&mut r, num_contours as usize);
         }
         let mut out = Contours::default();
         loop {
-            state.components += 1;
-            if state.components > MAX_COMPONENTS {
-                return Err(FontError::LimitExceeded("composite glyph components"));
-            }
             let flags = r.u16()?;
             let component = r.u16()?;
             let (arg1, arg2) = if flags & ARG_1_AND_2_ARE_WORDS != 0 {
@@ -203,12 +204,9 @@ impl GlyfTables {
                     f2dot14(r.i16()?),
                 ];
             }
-            let mut child = self.load(data, component, depth + 1, state)?;
-            for p in &mut child.points {
-                let (x, y) = (p.0, p.1);
-                p.0 = m[0] * x + m[2] * y;
-                p.1 = m[1] * x + m[3] * y;
-            }
+            let child = self.load(data, component, state)?;
+            let place =
+                |&(x, y, on): &(f32, f32, bool)| (m[0] * x + m[2] * y, m[1] * x + m[3] * y, on);
             let (dx, dy) = if flags & ARGS_ARE_XY_VALUES != 0 {
                 let (x, y) = (arg1 as f32, arg2 as f32);
                 if flags & SCALED_COMPONENT_OFFSET != 0 && flags & UNSCALED_COMPONENT_OFFSET == 0 {
@@ -222,15 +220,24 @@ impl GlyfTables {
                     .points
                     .get(arg1 as usize)
                     .ok_or(FontError::Malformed("composite anchor point"))?;
-                let own = child
-                    .points
-                    .get(arg2 as usize)
-                    .ok_or(FontError::Malformed("composite anchor point"))?;
+                let own = place(
+                    child
+                        .points
+                        .get(arg2 as usize)
+                        .ok_or(FontError::Malformed("composite anchor point"))?,
+                );
                 (parent.0 - own.0, parent.1 - own.1)
             };
+            let more = child.points.len() * size_of::<(f32, f32, bool)>()
+                + child.ends.len() * size_of::<usize>();
+            pdf_host::memory::check(more as u64).map_err(|_| {
+                FontError::LimitExceeded("composite glyph points beyond the memory available")
+            })?;
             let base = out.points.len();
-            out.points
-                .extend(child.points.iter().map(|&(x, y, on)| (x + dx, y + dy, on)));
+            out.points.extend(child.points.iter().map(|point| {
+                let (x, y, on) = place(point);
+                (x + dx, y + dy, on)
+            }));
             out.ends.extend(child.ends.iter().map(|e| e + base));
             if flags & MORE_COMPONENTS == 0 {
                 break;
@@ -251,7 +258,9 @@ impl GlyfTables {
     ) -> Option<i32> {
         let mut gid = gid;
         let mut origin = None;
-        for _ in 0..=MAX_DEPTH {
+        // A chain of USE_MY_METRICS components that comes back to a glyph ends there.
+        let mut seen = HashSet::new();
+        while seen.insert(gid) {
             let glyph = self.glyph_data(data, gid).ok()?;
             let (Some(x_min), Some(lsb)) = (read_i16(glyph, 2), hmtx_lsb(hmtx, num_hmetrics, gid))
             else {
@@ -290,9 +299,6 @@ pub(crate) fn composite_refs(glyph: &[u8]) -> Result<Vec<ComponentRef>> {
     let mut refs = Vec::new();
     let mut pos = 10usize;
     loop {
-        if refs.len() >= MAX_COMPONENTS as usize {
-            return Err(FontError::LimitExceeded("composite glyph components"));
-        }
         let flags = read_u16(glyph, pos).ok_or(FontError::Truncated("composite glyph"))?;
         let gid = read_u16(glyph, pos + 2).ok_or(FontError::Truncated("composite glyph"))?;
         refs.push(ComponentRef {
@@ -324,9 +330,11 @@ pub(crate) fn composite_refs(glyph: &[u8]) -> Result<Vec<ComponentRef>> {
     Ok(refs)
 }
 
+/// The glyphs one outline has loaded, and the chain of composites loading now.
+#[derive(Default)]
 struct LoadState {
-    points: usize,
-    components: u32,
+    loaded: HashMap<u16, Rc<Contours>>,
+    chain: Vec<u16>,
 }
 
 fn f2dot14(v: i16) -> f32 {

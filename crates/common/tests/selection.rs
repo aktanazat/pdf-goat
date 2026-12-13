@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 use goat_common::Ctx;
-use goat_common::paths::{new_output, write_new};
+use goat_common::paths::{Access, new_output, write_new};
 use goat_common::selection::{coordinates, require_sha256, sha256};
 
 #[test]
@@ -43,7 +43,7 @@ fn a_new_candidate_never_replaces_an_existing_file_or_source_alias() {
     symlink(&source, &soft).expect("symlink");
     symlink(elsewhere.join("planted.pdf"), &dangling).expect("dangling symlink");
     for path in [&source, &hard, &soft] {
-        write_new(&ctx, path, b"replacement must fail").expect_err("no overwrite");
+        write_new(&ctx, path, Access::Owner, b"replacement must fail").expect_err("no overwrite");
         assert_eq!(
             fs::read(path).expect("original bytes"),
             b"unchanged source fixture"
@@ -58,10 +58,22 @@ fn a_new_candidate_never_replaces_an_existing_file_or_source_alias() {
             .expect("directory")
             .join("dangling.pdf")
     );
-    write_new(&ctx, &output, b"must not land at the link's target").expect_err("no follow");
+    write_new(
+        &ctx,
+        &output,
+        Access::Owner,
+        b"must not land at the link's target",
+    )
+    .expect_err("no follow");
     assert!(!elsewhere.exists());
     let candidate = dir.path().join("candidate.pdf");
-    write_new(&ctx, &candidate, b"complete synthetic candidate").expect("new candidate");
+    write_new(
+        &ctx,
+        &candidate,
+        Access::Owner,
+        b"complete synthetic candidate",
+    )
+    .expect("new candidate");
     assert_eq!(
         fs::read(&candidate).expect("read candidate"),
         b"complete synthetic candidate"
@@ -101,6 +113,7 @@ fn any_name_the_volume_allows_can_be_published() {
     write_new(
         &Ctx::new(home.path()),
         &output,
+        Access::Default,
         b"complete synthetic candidate",
     )
     .expect("a long name");

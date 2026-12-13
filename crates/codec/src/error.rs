@@ -85,31 +85,24 @@ impl std::error::Error for CodecError {}
 
 pub type Result<T, E = CodecError> = std::result::Result<T, E>;
 
-/// Largest image dimension (width or height) any decoder accepts.
-pub const MAX_DIMENSION: u32 = 1 << 20;
-
-/// Largest pixel count (width × height) any decoder accepts.
-pub const MAX_PIXELS: u64 = 1 << 28;
-
-/// Rejects dimensions that would make output allocations unreasonable.
-pub(crate) fn check_dimensions(codec: &'static str, width: u32, height: u32) -> Result<()> {
+/// Rejects an empty image, and one whose decoded samples, `bits` per pixel, the memory
+/// available cannot hold, saying how much they need.
+pub(crate) fn check_dimensions(
+    codec: &'static str,
+    width: u32,
+    height: u32,
+    bits: u64,
+) -> Result<()> {
     if width == 0 || height == 0 {
         return Err(CodecError::malformed(
             codec,
             format!("empty image {width}x{height}"),
         ));
     }
-    if width > MAX_DIMENSION || height > MAX_DIMENSION {
-        return Err(CodecError::limit(
-            codec,
-            format!("dimension {width}x{height} exceeds {MAX_DIMENSION}"),
-        ));
-    }
-    if u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return Err(CodecError::limit(
-            codec,
-            format!("{width}x{height} exceeds {MAX_PIXELS} pixels"),
-        ));
-    }
-    Ok(())
+    let bytes = (u64::from(width) * u64::from(height))
+        .checked_mul(bits)
+        .map_or(u64::MAX, |bits| bits.div_ceil(8));
+    pdf_host::memory::check(bytes).map_err(|shortfall| {
+        CodecError::limit(codec, format!("a {width}x{height} image {shortfall}"))
+    })
 }

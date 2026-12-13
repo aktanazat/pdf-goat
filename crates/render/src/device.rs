@@ -7,9 +7,6 @@ use pdf_raster as raster;
 
 use crate::RenderError;
 
-const MAX_LAYER_BYTES: u64 = 1 << 30;
-const MAX_NESTING: usize = 32;
-
 fn limit(message: &str) -> RenderError {
     interp::InterpError::Limit(message.to_owned()).into()
 }
@@ -185,7 +182,6 @@ struct Group {
 pub(crate) struct RasterDevice {
     canvas: raster::Canvas,
     draw_text: bool,
-    depth: usize,
     error: Option<RenderError>,
     glyphs: HashMap<(u64, u32), Arc<Outline>>,
     glyph_cache: raster::GlyphCache,
@@ -216,7 +212,6 @@ impl RasterDevice {
         Ok(Self {
             canvas,
             draw_text,
-            depth: 0,
             error: None,
             glyphs: HashMap::new(),
             glyph_cache: raster::GlyphCache::new(),
@@ -253,17 +248,10 @@ impl RasterDevice {
         )
     }
 
+    /// A device for a soft mask's or pattern cell's offscreen image: its canvas claims its
+    /// memory, so offscreen images nest as deep as memory holds them.
     fn child(&self, bounds: raster::IntRect) -> Result<Self, RenderError> {
-        let depth = self.depth + self.groups.len() + 1;
-        if depth > MAX_NESTING
-            || u64::from(bounds.width()) * u64::from(bounds.height()) * 4 * (depth as u64 + 1)
-                > MAX_LAYER_BYTES
-        {
-            return Err(limit("rendering layers exceed the memory limit"));
-        }
-        let mut child = Self::new_at(bounds, true, true)?;
-        child.depth = depth;
-        Ok(child)
+        Self::new_at(bounds, true, true)
     }
 
     pub(crate) fn finish(self) -> Result<raster::Pixmap, RenderError> {
@@ -358,10 +346,6 @@ impl RasterDevice {
                 let step_y = tile.y_step.abs();
                 if !step_x.is_finite() || !step_y.is_finite() || step_x == 0.0 || step_y == 0.0 {
                     return Err(limit("tiling pattern has an invalid step"));
-                }
-                if (tile.bbox.width() / step_x + 1.0) * (tile.bbox.height() / step_y + 1.0) > 1024.0
-                {
-                    return Err(limit("tiling pattern overlap exceeds the work limit"));
                 }
                 let mut image = self.child(bounds)?;
                 image.cell_scissor = true;
@@ -730,11 +714,7 @@ impl interp::Device for RasterDevice {
 
     fn begin_group(&mut self, event: &interp::GroupEvent<'_>) {
         self.apply(|this| {
-            let layers = this.depth + this.groups.len() + 1;
-            let bytes = u64::from(this.canvas.width()) * u64::from(this.canvas.height()) * 4;
-            if layers > MAX_NESTING || bytes * (layers as u64 + 1) > MAX_LAYER_BYTES {
-                return Err(limit("transparency groups exceed the memory limit"));
-            }
+            // The canvas claims the group's buffers, or fails saying what they need.
             let mask = this.mask(event.soft_mask)?;
             this.canvas.begin_group(event.isolated, event.knockout)?;
             this.groups.push(Group {

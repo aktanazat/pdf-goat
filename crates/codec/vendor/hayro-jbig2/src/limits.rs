@@ -1,85 +1,50 @@
-//! Per-decode bounds for intermediate images and entropy-driven loops.
+//! Storage for intermediate images, sized from the memory the machine has available, and the
+//! end of entropy-driven loops that could otherwise run forever.
 
-use core::cell::Cell;
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hasher};
 
-use crate::error::{OverflowError, Result};
+use crate::error::{OverflowError, ParseError, Result};
 
-#[derive(Clone, Copy)]
-struct Budget {
-    bits: u64,
-    steps: u64,
-}
-
-thread_local! {
-    static CURRENT: Cell<Budget> = const {
-        Cell::new(Budget { bits: u64::MAX, steps: u64::MAX })
-    };
-}
-
-/// Restores the caller's budget on success, error or unwinding.
-/// Decoding is synchronous; nesting on the same thread is supported.
-pub(crate) struct Guard(Budget);
-
-impl Guard {
-    pub(crate) fn enter(width: u32, height: u32, max_pixels: u64) -> Result<Self> {
-        let page_pixels = u64::from(width) * u64::from(height);
-        if page_pixels > max_pixels {
-            return Err(OverflowError::PixelBudget.into());
-        }
-        let bits = page_pixels
-            .saturating_mul(8)
-            .saturating_add(1 << 24)
-            .min(max_pixels);
-        let budget = Budget {
-            bits,
-            steps: bits.min(1 << 16),
-        };
-        Ok(Self(CURRENT.with(|cell| cell.replace(budget))))
-    }
-}
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        CURRENT.with(|cell| cell.set(self.0));
-    }
-}
-
-/// Preflights entropy-coded dimensions against the remaining storage budget.
+/// Fails unless a `width` x `height` bitmap fits the memory available, before it is decoded.
 /// Regions can legally extend beyond the page and are clipped when combined.
 pub(crate) fn check_dimensions(width: u32, height: u32) -> Result<()> {
-    CURRENT.with(|cell| {
-        if u64::from(width) * u64::from(height) > cell.get().bits {
-            return Err(OverflowError::PixelBudget.into());
-        }
-        Ok(())
-    })
+    charge_bits(u64::from(width) * u64::from(height))
 }
 
-/// Charges storage in bits, including padding and auxiliary buffers, before
-/// allocating. Charges are cumulative; freeing or reusing storage cannot
-/// conceal repeated decoding work.
+/// Fails unless `bits` of storage, padding and auxiliary buffers included, fit the memory
+/// available, before they are allocated.
 pub(crate) fn charge_bits(bits: u64) -> Result<()> {
-    CURRENT.with(|cell| {
-        let mut budget = cell.get();
-        budget.bits = budget
-            .bits
-            .checked_sub(bits)
-            .ok_or(OverflowError::PixelBudget)?;
-        cell.set(budget);
-        Ok(())
-    })
+    pdf_host::memory::check(bits.div_ceil(8))
+        .map_err(|shortfall| OverflowError::Memory(shortfall).into())
 }
 
-/// Arithmetic coding permits implicit trailing bits. A corrupt stream can
-/// therefore return endless zero-length runs without allocating any pixels.
-pub(crate) fn step() -> Result<()> {
-    CURRENT.with(|cell| {
-        let mut budget = cell.get();
-        budget.steps = budget
-            .steps
-            .checked_sub(1)
-            .ok_or(OverflowError::DecodeBudget)?;
-        cell.set(budget);
-        Ok(())
-    })
+/// The states an entropy-driven loop was in at iterations that decoded nothing after its
+/// arithmetic decoder had read all its data. Fed only the 0xFF bytes the coder is extended
+/// with, a decoder back in a state it was in decodes the same nothing forever: that is a loop
+/// that never ends, and the stream is broken. Progress forgets the states seen.
+#[derive(Default)]
+pub(crate) struct Stalls(HashSet<u64>);
+
+impl Stalls {
+    /// Notes one iteration of the loop. `state` feeds everything that decides what it decodes
+    /// next: the decoder's registers, its contexts and the loop's own variables.
+    pub(crate) fn note(
+        &mut self,
+        progressed: bool,
+        exhausted: bool,
+        state: impl FnOnce(&mut DefaultHasher),
+    ) -> Result<()> {
+        if progressed || !exhausted {
+            self.0.clear();
+            return Ok(());
+        }
+        let mut hasher = DefaultHasher::new();
+        state(&mut hasher);
+        if self.0.insert(hasher.finish()) {
+            Ok(())
+        } else {
+            Err(ParseError::UnexpectedEof.into())
+        }
+    }
 }

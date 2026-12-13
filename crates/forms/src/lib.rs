@@ -3,7 +3,7 @@
 //! [`register`] adds the `form` and `annotate` families and `pages flatten`.
 //! Field listing is widget-level; export is field-level, so widgets sharing a
 //! parent retain separate page bounds but export one value. Parent resolution
-//! rejects cycles and stops at 128 levels.
+//! rejects cycles.
 //!
 //! Filling follows pypdf's value/state rules. The public widget-update helpers
 //! follow MuPDF's rules, including retaining a text value on an empty-string
@@ -66,11 +66,11 @@ pub(crate) fn error(error: pdf_core::Error) -> GoatError {
     GoatError::message(error.to_string())
 }
 
-/// Resolve a field property through its parent chain, rejecting cycles and excessive depth.
+/// Resolve a field property through its parent chain, rejecting cycles.
 pub fn inherited(doc: &Document, field: &Dict, key: &[u8]) -> Result<Object, GoatError> {
     let mut current = field.clone();
     let mut seen = HashSet::new();
-    for _ in 0..128 {
+    loop {
         if let Some(value) = current.get(key) {
             return doc.resolve(value).map_err(error);
         }
@@ -87,7 +87,6 @@ pub fn inherited(doc: &Document, field: &Dict, key: &[u8]) -> Result<Object, Goa
         };
         current = next;
     }
-    Err(GoatError::message("form field parent nesting exceeds 128"))
 }
 
 pub fn widget_type(doc: &Document, field: &Dict) -> Result<WidgetType, GoatError> {
@@ -115,7 +114,7 @@ pub fn field_full_name(doc: &Document, field: &Dict) -> Result<String, GoatError
     let mut parts = Vec::new();
     let mut current = field.clone();
     let mut seen = HashSet::new();
-    for _ in 0..128 {
+    loop {
         let part = text(&doc.resolve_key(&current, b"T").map_err(error)?);
         if !part.is_empty() {
             parts.push(part);
@@ -135,7 +134,6 @@ pub fn field_full_name(doc: &Document, field: &Dict) -> Result<String, GoatError
         };
         current = next;
     }
-    Err(GoatError::message("form field parent nesting exceeds 128"))
 }
 
 pub fn field_value_text(doc: &Document, field: &Dict) -> Result<String, GoatError> {

@@ -1,7 +1,7 @@
 //! 8-bit coverage masks: fill coverage, clip masks, and soft masks.
 
 use crate::geom::IntRect;
-use crate::pixmap::{Pixmap, RasterError, check_size, luma, mul255};
+use crate::pixmap::{Pixmap, RasterError, check_memory, check_size, luma, mul255};
 
 /// An 8-bit mask over a device rectangle. `255` means fully covered or
 /// opaque. Pixels outside `rect` read as `outside`.
@@ -13,13 +13,15 @@ pub struct Mask {
 }
 
 impl Mask {
-    /// A mask over `rect` with every inside pixel set to `value`.
+    /// A mask over `rect` with every inside pixel set to `value`, if the memory available
+    /// holds it.
     pub fn new(rect: IntRect, value: u8, outside: u8) -> Result<Mask, RasterError> {
         let n = if rect.is_empty() {
             0
         } else {
             check_size(rect.width(), rect.height())?
         };
+        check_memory(n)?;
         Ok(Mask {
             rect,
             data: vec![value; n],

@@ -88,7 +88,7 @@ pub(crate) fn decode_bmp(data: &[u8]) -> Result<DecodedImage> {
     let top_down = height_raw < 0;
     let width = width as u32;
     let height = height_raw.unsigned_abs();
-    check_dimensions(CODEC, width, height)?;
+    check_dimensions(CODEC, width, height, 32)?;
 
     let mut masks = None;
     if compression == 3 || compression == 6 {

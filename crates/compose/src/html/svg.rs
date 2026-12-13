@@ -59,10 +59,9 @@ pub fn rasterize(bytes: &[u8], assets: &Assets, base: &Url, fonts: &mut Fonts) -
     let size = tree.size();
     let width = (size.width() * 2.0).ceil() as u32;
     let height = (size.height() * 2.0).ceil() as u32;
-    let count = width.checked_mul(height)?;
-    if count > 16_777_216 {
-        return None;
-    }
+    // An image the memory available cannot hold, four bytes a pixel, is left out.
+    let count = u64::from(width) * u64::from(height);
+    pdf_host::memory::check(count * 4).ok()?;
     let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
     let transform =
         Transform::from_scale(width as f32 / size.width(), height as f32 / size.height());

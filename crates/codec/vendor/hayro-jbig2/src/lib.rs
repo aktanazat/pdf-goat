@@ -5,15 +5,17 @@ A memory-safe, pure-Rust JBIG2 decoder.
 ISO/IEC 14492). JBIG2 is a bi-level image compression standard commonly used
 in PDF documents for compressing scanned text documents.
 
-The vendored pdf-goat build uses per-decode resource limits and requires `std`.
+The vendored pdf-goat build checks bitmap storage against the memory available and
+requires `std`.
 
 # Safety
 This crate forbids unsafe code via a crate-level attribute.
 */
 
 // pdf-goat: vendored from hayro-jbig2 0.3.0 (Apache-2.0 OR MIT, see
-// LICENSE-APACHE / LICENSE-MIT in this directory) with a per-decode bitmap
-// budget added in `limits.rs`; std is always available here.
+// LICENSE-APACHE / LICENSE-MIT in this directory) with bitmap storage sized from
+// the memory available in `limits.rs`, and entropy-driven loops that stop when their
+// decoder runs out of data without progress; std is always available here.
 #![forbid(unsafe_code)]
 
 extern crate alloc;
@@ -181,23 +183,17 @@ impl<'a> Image<'a> {
     }
 
     /// Decode the image data through the given [`Decoder`].
-    pub fn decode<D: Decoder>(&self, decoder: &mut D, max_pixels: u64) -> Result<()> {
+    pub fn decode<D: Decoder>(&self, decoder: &mut D) -> Result<()> {
         let mut ctx = DecoderContext::default();
 
-        self.decode_with(decoder, &mut ctx, max_pixels)
+        self.decode_with(decoder, &mut ctx)
     }
 
     /// Decode the image data through the given [`Decoder`] and [`DecoderContext`].
     ///
     /// This is useful in case you want to convert multiple JBIG2 images,
     /// as it allows `hayro-jbig2` to reuse allocations during decoding.
-    pub fn decode_with<D: Decoder>(
-        &self,
-        decoder: &mut D,
-        ctx: &mut DecoderContext,
-        max_pixels: u64,
-    ) -> Result<()> {
-        let _limits = limits::Guard::enter(self.width, self.height, max_pixels)?;
+    pub fn decode_with<D: Decoder>(&self, decoder: &mut D, ctx: &mut DecoderContext) -> Result<()> {
         decode_segments(&self.segments, self.height_from_stripes, ctx)?;
         emit_bitmap(&ctx.page_bitmap, decoder);
 
@@ -289,7 +285,6 @@ fn decode_segments(
 
     // Process all segments.
     for seg in segments {
-        limits::step()?;
         let mut reader = Reader::new(seg.data);
 
         match seg.header.segment_type {

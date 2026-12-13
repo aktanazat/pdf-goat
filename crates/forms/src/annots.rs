@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use goat_common::args::{float_value, int_value, optional, required};
+use goat_common::paths::{Access, write_new};
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use pdf_core::{Dict, Document, Matrix, Object, Point, Rect};
 use pdf_font::Standard14;
@@ -77,9 +78,9 @@ impl Context {
             inverse,
         })
     }
-    fn finish(self, matches: &ArgMatches, kind: &str) -> ResultMap {
+    fn finish(self, env: &Ctx, matches: &ArgMatches, kind: &str) -> ResultMap {
         let path = output(matches, &self.source, kind, "pdf")?;
-        save(&self.doc, &path, true)?;
+        save(env, &self.doc, &path, true)?;
         let mut result = result(
             &format!("annot-{kind}"),
             &self.source,
@@ -122,7 +123,7 @@ fn add(
     Ok(())
 }
 
-fn note(matches: &ArgMatches, _: &Ctx) -> ResultMap {
+fn note(matches: &ArgMatches, env: &Ctx) -> ResultMap {
     let mut ctx = Context::new(matches)?;
     let (x, y) = goat_common::parse::parse_point(required::<String>(matches, "at")?)?;
     let rect = Rect::new(x, y, x + 16.0, y + 16.0).transform(&ctx.inverse);
@@ -151,7 +152,7 @@ fn note(matches: &ArgMatches, _: &Ctx) -> ResultMap {
     let mut d = dict(&ctx.doc, &Object::Reference(id))?;
     d.insert("Popup", Object::Reference(popup));
     ctx.doc.set(id, d);
-    let mut result = ctx.finish(matches, "note")?;
+    let mut result = ctx.finish(env, matches, "note")?;
     result.insert("text".into(), json!(contents));
     Ok(result)
 }
@@ -246,7 +247,7 @@ fn free_text(doc: &mut Document, index: usize, args: FreeText<'_>) -> Result<(),
     let font = font_resource(doc, Standard14::Helvetica);
     add(doc, index, d, rect, content, font_resources("Helv", font))
 }
-fn textbox(matches: &ArgMatches, _: &Ctx) -> ResultMap {
+fn textbox(matches: &ArgMatches, env: &Ctx) -> ResultMap {
     let mut ctx = Context::new(matches)?;
     let rect = rect_arg(matches, &ctx.inverse)?;
     let contents = required::<String>(matches, "text")?;
@@ -265,21 +266,21 @@ fn textbox(matches: &ArgMatches, _: &Ctx) -> ResultMap {
             inverse: ctx.inverse,
         },
     )?;
-    let mut result = ctx.finish(matches, "textbox")?;
+    let mut result = ctx.finish(env, matches, "textbox")?;
     result.insert("text".into(), json!(contents));
     Ok(result)
 }
 
-fn square(matches: &ArgMatches, _: &Ctx) -> ResultMap {
-    shape(matches, false, false)
+fn square(matches: &ArgMatches, env: &Ctx) -> ResultMap {
+    shape(matches, env, false, false)
 }
-fn circle(matches: &ArgMatches, _: &Ctx) -> ResultMap {
-    shape(matches, true, false)
+fn circle(matches: &ArgMatches, env: &Ctx) -> ResultMap {
+    shape(matches, env, true, false)
 }
-fn area(matches: &ArgMatches, _: &Ctx) -> ResultMap {
-    shape(matches, false, true)
+fn area(matches: &ArgMatches, env: &Ctx) -> ResultMap {
+    shape(matches, env, false, true)
 }
-fn shape(matches: &ArgMatches, circle: bool, area: bool) -> ResultMap {
+fn shape(matches: &ArgMatches, env: &Ctx, circle: bool, area: bool) -> ResultMap {
     let opacity = if area {
         *required::<f64>(matches, "opacity")?
     } else {
@@ -367,6 +368,7 @@ fn shape(matches: &ArgMatches, circle: bool, area: bool) -> ResultMap {
     }
     add(&mut ctx.doc, ctx.index, d, rect, content, resources)?;
     let mut result = ctx.finish(
+        env,
         matches,
         if area {
             "area-highlight"
@@ -443,13 +445,13 @@ fn draw_line(doc: &mut Document, index: usize, line: Line<'_>) -> Result<(), Goa
     }
     add(doc, index, d, rect, content.into_bytes(), Dict::new())
 }
-fn line(matches: &ArgMatches, _: &Ctx) -> ResultMap {
-    line_command(matches, false)
+fn line(matches: &ArgMatches, env: &Ctx) -> ResultMap {
+    line_command(matches, env, false)
 }
-fn arrow(matches: &ArgMatches, _: &Ctx) -> ResultMap {
-    line_command(matches, true)
+fn arrow(matches: &ArgMatches, env: &Ctx) -> ResultMap {
+    line_command(matches, env, true)
 }
-fn line_command(matches: &ArgMatches, arrow: bool) -> ResultMap {
+fn line_command(matches: &ArgMatches, env: &Ctx, arrow: bool) -> ResultMap {
     let mut ctx = Context::new(matches)?;
     let start = point_arg(matches, "start", &ctx.inverse)?;
     let end = point_arg(matches, "end", &ctx.inverse)?;
@@ -466,9 +468,9 @@ fn line_command(matches: &ArgMatches, arrow: bool) -> ResultMap {
             arrow,
         },
     )?;
-    ctx.finish(matches, if arrow { "arrow" } else { "line" })
+    ctx.finish(env, matches, if arrow { "arrow" } else { "line" })
 }
-fn callout(matches: &ArgMatches, _: &Ctx) -> ResultMap {
+fn callout(matches: &ArgMatches, env: &Ctx) -> ResultMap {
     let mut ctx = Context::new(matches)?;
     let rect = rect_arg(matches, &ctx.inverse)?;
     let contents = required::<String>(matches, "text")?;
@@ -499,16 +501,16 @@ fn callout(matches: &ArgMatches, _: &Ctx) -> ResultMap {
             arrow: true,
         },
     )?;
-    ctx.finish(matches, "callout")
+    ctx.finish(env, matches, "callout")
 }
 
-fn ink(matches: &ArgMatches, _: &Ctx) -> ResultMap {
-    path_command(matches, false)
+fn ink(matches: &ArgMatches, env: &Ctx) -> ResultMap {
+    path_command(matches, env, false)
 }
-fn polygon(matches: &ArgMatches, _: &Ctx) -> ResultMap {
-    path_command(matches, true)
+fn polygon(matches: &ArgMatches, env: &Ctx) -> ResultMap {
+    path_command(matches, env, true)
 }
-fn path_command(matches: &ArgMatches, polygon: bool) -> ResultMap {
+fn path_command(matches: &ArgMatches, env: &Ctx, polygon: bool) -> ResultMap {
     let points = points_arg(matches)?;
     if polygon && points.len() < 3 {
         return Err(GoatError::message(
@@ -592,12 +594,12 @@ fn path_command(matches: &ArgMatches, polygon: bool) -> ResultMap {
         content.into_bytes(),
         Dict::new(),
     )?;
-    let mut result = ctx.finish(matches, if polygon { "polygon" } else { "ink" })?;
+    let mut result = ctx.finish(env, matches, if polygon { "polygon" } else { "ink" })?;
     result.insert("points".into(), json!(points.len()));
     Ok(result)
 }
 
-fn stamp(matches: &ArgMatches, _: &Ctx) -> ResultMap {
+fn stamp(matches: &ArgMatches, env: &Ctx) -> ResultMap {
     let stamp = *required::<i64>(matches, "stamp")?;
     let mut ctx = Context::new(matches)?;
     let rect = rect_arg(matches, &ctx.inverse)?;
@@ -660,7 +662,7 @@ fn stamp(matches: &ArgMatches, _: &Ctx) -> ResultMap {
         content,
         font_resources("Times", font),
     )?;
-    let mut result = ctx.finish(matches, "stamp")?;
+    let mut result = ctx.finish(env, matches, "stamp")?;
     result.insert("stamp".into(), json!(stamp));
     Ok(result)
 }
@@ -761,12 +763,7 @@ fn markup(matches: &ArgMatches, ctx: &Ctx, kind: &str) -> ResultMap {
             &ink,
         )?;
     }
-    let path = if digest.is_some() {
-        goat_common::paths::new_output(&crate::forms::requested(matches, &source, kind, "pdf")?)?
-    } else {
-        output(matches, &source, kind, "pdf")?
-    };
-    let mut published = None;
+    let path = output(matches, &source, kind, "pdf")?;
     if digest.is_some() {
         let bytes = doc
             .save_to_bytes(&pdf_core::SaveOptions {
@@ -783,9 +780,9 @@ fn markup(matches: &ArgMatches, ctx: &Ctx, kind: &str) -> ResultMap {
                 "annotated candidate lost pages when reopened",
             ));
         }
-        published = goat_common::paths::write_new(ctx, &path, reopened.source_bytes())?.warning();
+        write_new(ctx, &path, Access::Owner, reopened.source_bytes())?;
     } else {
-        save(&doc, &path, true)?;
+        save(ctx, &doc, &path, true)?;
     }
     let mut result = result(
         &format!("annot-{kind}"),
@@ -797,9 +794,6 @@ fn markup(matches: &ArgMatches, ctx: &Ctx, kind: &str) -> ResultMap {
     }
     if let Some(digest) = digest {
         result.insert("source_sha256".into(), json!(digest));
-    }
-    if let Some(warning) = published {
-        result.insert("warnings".into(), json!([warning]));
     }
     result.insert("marks".into(), json!(selected.len()));
     result.insert("quads".into(), selected.iter().map(|(index, points)| {
@@ -945,7 +939,7 @@ fn list(matches: &ArgMatches, _: &Ctx) -> ResultMap {
     result.insert("annotations".into(), Value::Array(items));
     Ok(result)
 }
-fn delete(matches: &ArgMatches, _: &Ctx) -> ResultMap {
+fn delete(matches: &ArgMatches, env: &Ctx) -> ResultMap {
     let (mut doc, source) = open(required::<String>(matches, "file")?, "pymupdf")?;
     let pages = goat_common::parse::page_indices(
         optional::<String>(matches, "pages")?.map(String::as_str),
@@ -986,7 +980,7 @@ fn delete(matches: &ArgMatches, _: &Ctx) -> ResultMap {
         doc.set(page.id, d);
     }
     let output = output(matches, &source, "noannots", "pdf")?;
-    save(&doc, &output, true)?;
+    save(env, &doc, &output, true)?;
     let mut result = result(
         "annot-delete",
         &source,
@@ -995,11 +989,11 @@ fn delete(matches: &ArgMatches, _: &Ctx) -> ResultMap {
     result.insert("removed".into(), json!(removed));
     Ok(result)
 }
-fn flatten(matches: &ArgMatches, _: &Ctx) -> ResultMap {
+fn flatten(matches: &ArgMatches, env: &Ctx) -> ResultMap {
     let (mut doc, source) = open(required::<String>(matches, "file")?, "pymupdf")?;
     let output = output(matches, &source, "flat", "pdf")?;
     crate::flatten::flatten(&mut doc, false)?;
-    save(&doc, &output, true)?;
+    save(env, &doc, &output, true)?;
     Ok(result(
         "annot-flatten",
         &source,

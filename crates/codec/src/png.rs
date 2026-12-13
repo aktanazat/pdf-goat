@@ -86,7 +86,7 @@ fn parse_ihdr(body: &[u8]) -> Result<PngInfo> {
     }
     let width = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
     let height = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
-    check_dimensions(CODEC, width, height)?;
+    check_dimensions(CODEC, width, height, 64)?;
     let bit_depth = body[8];
     let color_type = body[9];
     let valid = match color_type {
@@ -181,8 +181,10 @@ fn parse(data: &[u8], want_idat: bool) -> Result<Parsed> {
                     && body[nul + 1] == 0
                 {
                     let compressed = &body[nul + 2..];
+                    // A profile may inflate to as much as the memory available holds.
+                    let room = usize::try_from(pdf_host::memory::available()).unwrap_or(usize::MAX);
                     if let Ok(profile) =
-                        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed, 1 << 24)
+                        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed, room)
                     {
                         info.icc_profile = Some(profile);
                     }
@@ -539,7 +541,12 @@ pub fn encode_png(
     color: PngColor,
     dpi: Option<(f64, f64)>,
 ) -> Result<Vec<u8>> {
-    check_dimensions(CODEC, width, height)?;
+    check_dimensions(
+        CODEC,
+        width,
+        height,
+        color.channels() as u64 * u64::from(color.bit_depth()),
+    )?;
     let channels = color.channels();
     let bit_depth = color.bit_depth();
     check_len(CODEC, data, width, height, channels, bit_depth)?;

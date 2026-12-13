@@ -8,7 +8,7 @@
 //! are moved aside to be compiled again, each named in the warnings.
 
 use pdf_core::{
-    Dict, Document, Encryption, Matrix, Object, Operation, Page, Rect, SaveOptions, Stream,
+    Dict, Document, Encryption, Matrix, ObjRef, Object, Operation, Page, Rect, SaveOptions, Stream,
     parse_content,
 };
 use pdf_inspect::PdfaLevel;
@@ -27,14 +27,12 @@ const DPI: f64 = 300.0;
 /// read as they are and in 600 dpi scans resampled to 300 dpi.
 const MIN_DPI: f64 = 150.0;
 const MAX_DPI: f64 = 600.0;
-/// Largest bitmap, in pixels, a scan's own resolution may ask for; a larger
-/// page is read at [`DPI`] as before.
-const MAX_SCAN_PIXELS: f64 = 67_108_864.0;
+/// Bytes one pixel of a page costs while it is read: the RGBA page, its gray copy, and
+/// the copy recognition reads. A scan's own resolution may ask for as many pixels as the
+/// memory available holds at that cost; a larger page is read at [`DPI`] as before.
+const SCAN_BYTES_PER_PIXEL: f64 = 6.0;
 /// An image covering this share of the page is the page's scan.
 const SCAN_COVER: f64 = 0.5;
-const MAX_XOBJECT_DEPTH: usize = 8;
-/// Nesting walked when looking for fonts inside one object.
-const MAX_NESTING: usize = 32;
 
 /// The OCR result and the standard it was saved to.
 pub struct OcrOutput {
@@ -175,23 +173,23 @@ fn pdfa(plain: &[u8]) -> Result<(Vec<u8>, &'static str), String> {
 fn fonts_map_to_unicode(doc: &Document) -> bool {
     doc.object_ids().into_iter().all(|id| {
         doc.get(id)
-            .is_ok_and(|object| object_maps_to_unicode(&object, 0))
+            .is_ok_and(|object| object_maps_to_unicode(&object))
     })
 }
 
 /// Whether every font dictionary in `object` that shows text has a
 /// ToUnicode map. CIDFonts show text through their Type0 parent.
-fn object_maps_to_unicode(object: &Object, depth: usize) -> bool {
-    if depth >= MAX_NESTING {
+/// Direct objects cannot contain themselves; one nested deeper than the stack holds counts
+/// as not mapped.
+fn object_maps_to_unicode(object: &Object) -> bool {
+    if pdf_host::stack::check().is_err() {
         return false;
     }
     let dict = match object {
         Object::Dict(dict) => dict,
         Object::Stream(stream) => &stream.dict,
         Object::Array(items) => {
-            return items
-                .iter()
-                .all(|item| object_maps_to_unicode(item, depth + 1));
+            return items.iter().all(object_maps_to_unicode);
         }
         _ => return true,
     };
@@ -203,8 +201,7 @@ fn object_maps_to_unicode(object: &Object, depth: usize) -> bool {
     if font && !descendant && dict.get(b"ToUnicode").is_none() {
         return false;
     }
-    dict.iter()
-        .all(|(_, value)| object_maps_to_unicode(value, depth + 1))
+    dict.iter().all(|(_, value)| object_maps_to_unicode(value))
 }
 
 /// The resolution to read `page` at: its scan's own, clamped to
@@ -226,7 +223,8 @@ fn page_dpi(doc: &Document, page: &Page) -> f64 {
         return DPI;
     };
     let square_inches = bounds.width() * bounds.height() / (72.0 * 72.0);
-    let budget = (MAX_SCAN_PIXELS / square_inches).sqrt();
+    let pixels = pdf_host::memory::available() as f64 / SCAN_BYTES_PER_PIXEL;
+    let budget = (pixels / square_inches).sqrt();
     dpi.clamp(MIN_DPI, MAX_DPI).min(budget.max(DPI))
 }
 
@@ -513,10 +511,17 @@ fn page_has_text(doc: &Document, page: &Page) -> bool {
     let Ok(content) = doc.page_content(page) else {
         return false;
     };
-    content_has_text(doc, &content, &page.resources, 0)
+    content_has_text(doc, &content, &page.resources, &mut Vec::new())
 }
 
-fn content_has_text(doc: &Document, content: &[u8], resources: &Dict, depth: usize) -> bool {
+/// `chain` holds the forms being read, outermost first: a form that shows itself adds no
+/// text, and forms nest as deep as the stack holds.
+fn content_has_text(
+    doc: &Document,
+    content: &[u8],
+    resources: &Dict,
+    chain: &mut Vec<ObjRef>,
+) -> bool {
     let ops = parse_content(content).unwrap_or_default();
     if ops
         .iter()
@@ -524,7 +529,7 @@ fn content_has_text(doc: &Document, content: &[u8], resources: &Dict, depth: usi
     {
         return true;
     }
-    if depth >= MAX_XOBJECT_DEPTH {
+    if pdf_host::stack::check().is_err() {
         return false;
     }
     let xobjects = doc
@@ -538,10 +543,14 @@ fn content_has_text(doc: &Document, content: &[u8], resources: &Dict, depth: usi
             let Some(name) = op.operands.first().and_then(Object::as_name) else {
                 return false;
             };
-            let Some(stream) = xobjects
-                .get(name)
-                .and_then(|x| doc.resolve_stream(x).ok().flatten())
-            else {
+            let Some(object) = xobjects.get(name) else {
+                return false;
+            };
+            let id = object.as_reference();
+            if id.is_some_and(|id| chain.contains(&id)) {
+                return false;
+            }
+            let Some(stream) = doc.resolve_stream(object).ok().flatten() else {
                 return false;
             };
             if stream.dict.get_name(b"Subtype") != Some(b"Form") {
@@ -555,7 +564,12 @@ fn content_has_text(doc: &Document, content: &[u8], resources: &Dict, depth: usi
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            content_has_text(doc, &decoded.data, &inner, depth + 1)
+            chain.extend(id);
+            let text = content_has_text(doc, &decoded.data, &inner, chain);
+            if id.is_some() {
+                chain.pop();
+            }
+            text
         })
 }
 

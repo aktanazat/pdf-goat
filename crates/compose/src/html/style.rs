@@ -89,9 +89,6 @@ button, input, select, textarea { border: 1px solid black; font-size: .85em; pad
 @page { margin: 75px }
 "#;
 
-/// `@import` and `<link>` nesting bound.
-const MAX_IMPORT_DEPTH: usize = 8;
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Color {
     pub r: f32,
@@ -492,7 +489,7 @@ fn collect_rules(
     author: bool,
     assets: &Assets,
     base: &Url,
-    depth: usize,
+    chain: &mut Vec<Url>,
 ) {
     for rule in css::parse_stylesheet(text) {
         match rule {
@@ -519,11 +516,16 @@ fn collect_rules(
             Rule::Page(declarations) => stylist
                 .page
                 .extend(declarations.into_iter().map(|d| (author, d))),
+            // `chain` holds the sheets importing now: a sheet that imports itself, directly
+            // or through others, is read once; imports nest as deep as the stack holds.
             Rule::Import(url) => {
-                if depth < MAX_IMPORT_DEPTH
-                    && let Some((text, url)) = read_sheet(assets, base, &url)
+                if let Some((text, url)) = read_sheet(assets, base, &url)
+                    && !chain.contains(&url)
+                    && pdf_host::stack::check().is_ok()
                 {
-                    collect_rules(stylist, &text, author, assets, &url, depth + 1);
+                    chain.push(url.clone());
+                    collect_rules(stylist, &text, author, assets, &url, chain);
+                    chain.pop();
                 }
             }
         }
@@ -587,7 +589,7 @@ impl Stylist {
             root_font_size: 16.0,
             author_pseudo: false,
         };
-        collect_rules(&mut stylist, UA_CSS, false, assets, base, 0);
+        collect_rules(&mut stylist, UA_CSS, false, assets, base, &mut Vec::new());
         let mut stack = vec![super::dom::DOCUMENT];
         let mut order = Vec::new();
         while let Some(node) = stack.pop() {
@@ -598,7 +600,7 @@ impl Stylist {
             match dom.tag(node) {
                 "style" if media_applies(dom.attr(node, "media")) => {
                     let text = dom.text_content(node);
-                    collect_rules(&mut stylist, &text, true, assets, base, 0);
+                    collect_rules(&mut stylist, &text, true, assets, base, &mut Vec::new());
                 }
                 "link" => {
                     let rel = dom.attr(node, "rel").unwrap_or("").to_ascii_lowercase();
@@ -610,7 +612,14 @@ impl Stylist {
                         && let Some(href) = dom.attr(node, "href")
                         && let Some((text, url)) = read_sheet(assets, base, href)
                     {
-                        collect_rules(&mut stylist, &text, true, assets, &url, 1);
+                        collect_rules(
+                            &mut stylist,
+                            &text,
+                            true,
+                            assets,
+                            &url,
+                            &mut vec![url.clone()],
+                        );
                     }
                 }
                 _ => {}

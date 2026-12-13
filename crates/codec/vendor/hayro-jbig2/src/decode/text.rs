@@ -91,13 +91,6 @@ pub(crate) fn decode_with(
 ) -> Result<()> {
     let strip_size = header.strip_size();
 
-    // Arbitrarily chosen, but we need some limit to prevent timeouts.
-    const MAX_INSTANCES: u32 = 10_000;
-
-    if header.num_instances > MAX_INSTANCES {
-        bail!(SymbolError::TooManyInstances);
-    }
-
     let mut strip_t = ctx
         .read_strip_delta_t(strip_size)?
         .checked_neg()
@@ -105,8 +98,8 @@ pub(crate) fn decode_with(
     let mut first_s: i32 = 0;
     let mut instance_count = 0;
 
+    // Every strip places at least its first symbol, so the strips end within the count.
     while instance_count < header.num_instances {
-        crate::limits::step()?;
         let delta_t = ctx.read_strip_delta_t(strip_size)?;
         strip_t = strip_t
             .checked_add(delta_t)
@@ -116,7 +109,6 @@ pub(crate) fn decode_with(
         let mut current_s = 0;
 
         loop {
-            crate::limits::step()?;
             // Prevent infinite loop for invalid files.
             if instance_count > header.num_instances {
                 bail!(SymbolError::TooManySymbols);
@@ -196,9 +188,6 @@ pub(crate) fn decode_with(
                 }
             };
 
-            crate::limits::charge_bits(
-                u64::from(symbol_bitmap_ref.width) * u64::from(symbol_bitmap_ref.height),
-            )?;
             region.combine(symbol_bitmap_ref, x, y, header.flags.combination_operator);
 
             if !header.flags.transposed

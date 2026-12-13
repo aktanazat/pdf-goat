@@ -8,10 +8,7 @@ use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::geom::Rect;
 use crate::object::{Dict, ObjRef, Object, Stream};
-use crate::parser::MAX_DEPTH;
 
-/// Deepest page tree accepted.
-const MAX_TREE_DEPTH: usize = 64;
 /// Page attributes a page inherits from its ancestors (ISO 32000-2 7.7.3.4).
 pub(crate) const INHERITABLE: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
 /// Keys whose values are resolved to direct objects in [`Page::dict`].
@@ -103,7 +100,7 @@ impl PageTree {
             visited: HashSet::from([root.num]),
             ancestors: Vec::new(),
         };
-        walker.walk(root, &root_dict, &Inherited::default(), 0)?;
+        walker.walk(root, &root_dict, &Inherited::default())?;
         Ok(walker.tree)
     }
 }
@@ -112,25 +109,15 @@ impl PageTree {
 struct Walker<'d> {
     doc: &'d Document,
     tree: PageTree,
-    /// Nodes and pages already reached; a second reference is skipped.
+    /// Nodes and pages already reached; a second reference, a cycle included, is skipped.
     visited: HashSet<u32>,
     /// Nodes from the root to the one being walked.
     ancestors: Vec<ObjRef>,
 }
 
 impl Walker<'_> {
-    fn walk(
-        &mut self,
-        node: ObjRef,
-        dict: &Dict,
-        inherited: &Inherited,
-        depth: usize,
-    ) -> Result<()> {
-        if depth > MAX_TREE_DEPTH {
-            return Err(Error::LimitExceeded(format!(
-                "page tree deeper than {MAX_TREE_DEPTH} levels"
-            )));
-        }
+    fn walk(&mut self, node: ObjRef, dict: &Dict, inherited: &Inherited) -> Result<()> {
+        pdf_host::stack::check().map_err(|_| Error::nesting("page tree"))?;
         let here = inherited.under(dict);
         self.ancestors.push(node);
         let kids = match dict.get(b"Kids") {
@@ -148,7 +135,7 @@ impl Walker<'_> {
                 continue;
             };
             if is_page_tree_node(&kid_dict) {
-                self.walk(*kid_ref, &kid_dict, &here, depth + 1)?;
+                self.walk(*kid_ref, &kid_dict, &here)?;
             } else {
                 let tree = &mut self.tree;
                 tree.index.insert(kid_ref.num, tree.pages.len());
@@ -582,15 +569,15 @@ impl Document {
                 dict.remove(key);
             }
             entry.inherited.fill(&mut dict);
-            let copied = copier.copy(self, Object::Dict(dict), 0)?;
+            let copied = copier.copy(self, Object::Dict(dict))?;
             self.set(*target, copied);
         }
         while let Some((num, target)) = copier.queue.pop() {
             let object = source
-                .fetch(num, 0)?
+                .fetch(num, None)?
                 .map(|o| o.as_ref().clone())
                 .unwrap_or_default();
-            let copied = copier.copy(self, object, 0)?;
+            let copied = copier.copy(self, object)?;
             self.set(target, copied);
         }
         let targets: Vec<ObjRef> = jobs.iter().map(|(_, target)| *target).collect();
@@ -615,34 +602,30 @@ struct Copier<'s> {
 }
 
 impl Copier<'_> {
-    fn copy(&mut self, target: &mut Document, object: Object, depth: usize) -> Result<Object> {
-        if depth > MAX_DEPTH {
-            return Err(Error::LimitExceeded(format!(
-                "objects nested deeper than {MAX_DEPTH} levels"
-            )));
-        }
+    fn copy(&mut self, target: &mut Document, object: Object) -> Result<Object> {
+        pdf_host::stack::check().map_err(|_| Error::nesting("objects"))?;
         Ok(match object {
             Object::Reference(id) => self.map_ref(target, id)?,
             Object::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(self.copy(target, item, depth + 1)?);
+                    out.push(self.copy(target, item)?);
                 }
                 Object::Array(out)
             }
-            Object::Dict(dict) => Object::Dict(self.copy_dict(target, dict, depth)?),
+            Object::Dict(dict) => Object::Dict(self.copy_dict(target, dict)?),
             Object::Stream(mut stream) => {
-                stream.dict = self.copy_dict(target, std::mem::take(&mut stream.dict), depth)?;
+                stream.dict = self.copy_dict(target, std::mem::take(&mut stream.dict))?;
                 Object::Stream(stream)
             }
             other => other,
         })
     }
 
-    fn copy_dict(&mut self, target: &mut Document, dict: Dict, depth: usize) -> Result<Dict> {
+    fn copy_dict(&mut self, target: &mut Document, dict: Dict) -> Result<Dict> {
         let mut out = Dict::with_capacity(dict.len());
         for (key, value) in dict {
-            let value = self.copy(target, value, depth + 1)?;
+            let value = self.copy(target, value)?;
             out.insert(key, value);
         }
         Ok(out)
@@ -658,7 +641,7 @@ impl Copier<'_> {
         if let Some(copy) = self.memo.get(&id.num) {
             return Ok(Object::Reference(*copy));
         }
-        let Some(object) = self.source.fetch(id.num, 0)? else {
+        let Some(object) = self.source.fetch(id.num, None)? else {
             return Ok(Object::Null);
         };
         if let Object::Dict(dict) = object.as_ref()

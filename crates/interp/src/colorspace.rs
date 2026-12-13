@@ -29,7 +29,6 @@ use crate::image::ColorFamily;
 
 /// Most components a colour may have.
 pub(crate) const MAX_COLORANTS: usize = 32;
-const MAX_DEPTH: usize = 8;
 
 pub(crate) type ColorSpaceCache = RefCell<HashMap<ObjRef, Arc<ColorSpace>>>;
 
@@ -347,16 +346,18 @@ impl ColorSpace {
     /// Converts component values (Lab: L*, a*, b*; Indexed: the index) to
     /// sRGB in 0..=1 with the default colour parameters.
     pub(crate) fn to_rgb(&self, values: &[f32]) -> Rgb {
-        self.to_rgb_depth(values, ColorParams::DEFAULT, 0)
+        self.to_rgb_params(values, ColorParams::DEFAULT)
     }
 
     /// [`ColorSpace::to_rgb`] with a fill's rendering intent and black
     /// point compensation (`fz_convert_color` with its `fz_color_params`).
     pub(crate) fn to_rgb_with(&self, values: &[f32], params: ColorParams) -> Rgb {
-        self.to_rgb_depth(values, params, 0)
+        self.to_rgb_params(values, params)
     }
 
-    fn to_rgb_depth(&self, v: &[f32], params: ColorParams, depth: usize) -> Rgb {
+    /// Nested spaces convert through their bases; past what the stack holds, a space
+    /// converts as its precomputed palette or as black.
+    fn to_rgb_params(&self, v: &[f32], params: ColorParams) -> Rgb {
         let at = |i: usize| v.get(i).copied().unwrap_or(0.0);
         let unit = |x: f32| if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) };
         match &self.kind {
@@ -386,17 +387,17 @@ impl ColorSpace {
                 } else {
                     at(0).round().clamp(0.0, *hival as f32) as usize
                 };
-                if params == ColorParams::DEFAULT || depth > MAX_DEPTH {
+                if params == ColorParams::DEFAULT || pdf_host::stack::check().is_err() {
                     return palette.get(index).copied().unwrap_or([0.0; 3]);
                 }
                 let (comps, n) = indexed_entry(base, lookup, index);
-                base.to_rgb_depth(&comps[..n], params, depth + 1)
+                base.to_rgb_params(&comps[..n], params)
             }
             Kind::Separation { alternate, tint }
             | Kind::DeviceN {
                 alternate, tint, ..
             } => {
-                if depth > MAX_DEPTH {
+                if pdf_host::stack::check().is_err() {
                     return [0.0; 3];
                 }
                 let n = self.components().min(MAX_COLORANTS);
@@ -411,10 +412,10 @@ impl ColorSpace {
                 for (slot, value) in alt.iter_mut().zip(&out[..m]) {
                     *slot = *value as f32;
                 }
-                alternate.to_rgb_depth(&alt[..m], params, depth + 1)
+                alternate.to_rgb_params(&alt[..m], params)
             }
             Kind::Pattern { base } => match base {
-                Some(base) if depth <= MAX_DEPTH => base.to_rgb_depth(v, params, depth + 1),
+                Some(base) if pdf_host::stack::check().is_ok() => base.to_rgb_params(v, params),
                 _ => [0.0; 3],
             },
         }
@@ -473,7 +474,7 @@ impl ColorSpace {
         resources: Option<&Dict>,
         cache: &ColorSpaceCache,
     ) -> Option<Arc<ColorSpace>> {
-        load(doc, object, resources, cache, 0)
+        load(doc, object, resources, cache, &mut Vec::new())
     }
 }
 
@@ -535,7 +536,7 @@ impl<'a> PixmapConversion<'a> {
     /// as page RGB. Fewer bytes than components read as zero.
     pub(crate) fn rgb(&mut self, space: &ColorSpace, bytes: &[u8], params: ColorParams) -> [u8; 3] {
         let mut out = [0u8; MAX_COLORANTS];
-        self.convert(space, bytes, params, Dest::page(), &mut out, 0);
+        self.convert(space, bytes, params, Dest::page(), &mut out);
         [out[0], out[1], out[2]]
     }
 
@@ -568,10 +569,9 @@ impl<'a> PixmapConversion<'a> {
         params: ColorParams,
         dest: Dest<'_>,
         out: &mut [u8; MAX_COLORANTS],
-        depth: usize,
     ) -> usize {
         let at = |i: usize| bytes.get(i).copied().unwrap_or(0);
-        if depth > MAX_DEPTH {
+        if pdf_host::stack::check().is_err() {
             return 0;
         }
         let defaults = self.defaults;
@@ -612,7 +612,7 @@ impl<'a> PixmapConversion<'a> {
                     *slot = lookup.get(index * n + c).copied().unwrap_or(0);
                 }
                 let base = defaults.substitute(base);
-                self.convert(base, &entry[..n], params, dest.inner(), out, depth + 1)
+                self.convert(base, &entry[..n], params, dest.inner(), out)
             }
             Kind::Separation { alternate, tint }
             | Kind::DeviceN {
@@ -638,23 +638,23 @@ impl<'a> PixmapConversion<'a> {
                     };
                 }
                 let alternate = defaults.substitute(alternate);
-                self.convert(alternate, &alt[..m], params, dest.inner(), out, depth + 1)
+                self.convert(alternate, &alt[..m], params, dest.inner(), out)
             }
             Kind::Pattern { .. } => 0,
         }
     }
 }
 
+/// `chain` holds the objects whose spaces are loading now, outermost first: a space that
+/// contains itself is invalid, and one nested deeper than the stack holds is not loaded.
 fn load(
     doc: &Document,
     object: &Object,
     resources: Option<&Dict>,
     cache: &ColorSpaceCache,
-    depth: usize,
+    chain: &mut Vec<ObjRef>,
 ) -> Option<Arc<ColorSpace>> {
-    if depth > MAX_DEPTH {
-        return None;
-    }
+    pdf_host::stack::check().ok()?;
     match object {
         Object::Name(name) => {
             if let Some(space) = family_name(name.as_bytes()) {
@@ -662,18 +662,24 @@ fn load(
             }
             let spaces = doc.resolve_dict(resources?.get(b"ColorSpace")?).ok()??;
             let value = spaces.get(name.as_bytes())?;
-            load(doc, value, None, cache, depth + 1)
+            load(doc, value, None, cache, chain)
         }
         Object::Reference(id) => {
             if let Some(hit) = cache.borrow().get(id) {
                 return Some(hit.clone());
             }
+            if chain.contains(id) {
+                return None;
+            }
             let resolved = doc.resolve(object).ok()?;
-            let space = load(doc, &resolved, resources, cache, depth + 1)?;
+            chain.push(*id);
+            let space = load(doc, &resolved, resources, cache, chain);
+            chain.pop();
+            let space = space?;
             cache.borrow_mut().insert(*id, space.clone());
             Some(space)
         }
-        Object::Array(items) => load_array(doc, items, resources, cache, depth),
+        Object::Array(items) => load_array(doc, items, resources, cache, chain),
         _ => None,
     }
 }
@@ -693,7 +699,7 @@ fn load_array(
     items: &[Object],
     resources: Option<&Dict>,
     cache: &ColorSpaceCache,
-    depth: usize,
+    chain: &mut Vec<ObjRef>,
 ) -> Option<Arc<ColorSpace>> {
     let family = doc.resolve_name(items.first()?).ok()??;
     let family = family.as_bytes();
@@ -778,6 +784,9 @@ fn load_array(
             {
                 return Some(hit.clone());
             }
+            if stream_ref.is_some_and(|id| chain.contains(&id)) {
+                return None;
+            }
             let stream = doc.resolve_stream(stream_object).ok()??;
             let n = stream
                 .dict
@@ -803,13 +812,16 @@ fn load_array(
                         1 => ColorSpace::gray(),
                         3 => ColorSpace::rgb(),
                         4 => ColorSpace::cmyk(),
-                        _ => load(
-                            doc,
-                            stream.dict.get(b"Alternate")?,
-                            resources,
-                            cache,
-                            depth + 1,
-                        )?,
+                        _ => {
+                            chain.extend(stream_ref);
+                            let alternate = stream.dict.get(b"Alternate").and_then(|alternate| {
+                                load(doc, alternate, resources, cache, chain)
+                            });
+                            if stream_ref.is_some() {
+                                chain.pop();
+                            }
+                            alternate?
+                        }
                     };
                     ColorSpace {
                         name: "ICCBased",
@@ -825,7 +837,7 @@ fn load_array(
             return Some(space);
         }
         b"Indexed" | b"I" => {
-            let base = load(doc, items.get(1)?, resources, cache, depth + 1)?;
+            let base = load(doc, items.get(1)?, resources, cache, chain)?;
             if base.is_pattern() || base.is_indexed() {
                 return None;
             }
@@ -854,7 +866,7 @@ fn load_array(
             }
         }
         b"Separation" => {
-            let alternate = load(doc, items.get(2)?, resources, cache, depth + 1)?;
+            let alternate = load(doc, items.get(2)?, resources, cache, chain)?;
             if alternate.is_pattern() {
                 return None;
             }
@@ -871,7 +883,7 @@ fn load_array(
             if n == 0 || n > MAX_COLORANTS {
                 return None;
             }
-            let alternate = load(doc, items.get(2)?, resources, cache, depth + 1)?;
+            let alternate = load(doc, items.get(2)?, resources, cache, chain)?;
             if alternate.is_pattern() {
                 return None;
             }
@@ -884,7 +896,7 @@ fn load_array(
         }
         b"Pattern" => {
             let base = match items.get(1) {
-                Some(object) => Some(load(doc, object, resources, cache, depth + 1)?),
+                Some(object) => Some(load(doc, object, resources, cache, chain)?),
                 None => None,
             };
             ColorSpace {

@@ -46,7 +46,7 @@ fn parse<'a>(data: &'a [u8], max_frames: usize) -> Result<Parsed<'a>> {
     }
     let width = u32::from(u16::from_le_bytes([data[6], data[7]]));
     let height = u32::from(u16::from_le_bytes([data[8], data[9]]));
-    check_dimensions(CODEC, width, height)?;
+    check_dimensions(CODEC, width, height, 32)?;
     let packed = data[10];
     let background = data[11];
     let mut pos = 13usize;

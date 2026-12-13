@@ -25,8 +25,6 @@ use crate::pkcs7::{Hash, Signature, Verdict};
 use crate::tsp;
 use crate::xref::{Chain, startxref_at_eof};
 
-const MAX_FIELD_DEPTH: usize = 32;
-const MAX_WALK: usize = 200_000;
 /// `FORMFIELD_ALWAYS_MODIFIABLE`.
 const ALWAYS_MODIFIABLE: &[&[u8]] = &[b"Ff"];
 /// `VALUE_UPDATE_KEYS`.
@@ -112,7 +110,7 @@ pub fn list_fields(doc: &Document) -> Result<Vec<Field>, String> {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
-    walk_fields(doc, &fields, "", None, &mut HashSet::new(), 0, &mut out)?;
+    walk_fields(doc, &fields, "", None, &mut HashSet::new(), &mut out)?;
     Ok(out)
 }
 
@@ -122,12 +120,11 @@ fn walk_fields(
     parent: &str,
     inherited: Option<&[u8]>,
     seen: &mut HashSet<u32>,
-    depth: usize,
     out: &mut Vec<Field>,
 ) -> Result<(), String> {
-    if depth > MAX_FIELD_DEPTH {
-        return Err("Form tree too deep".to_owned());
-    }
+    // The seen set ends a tree that loops; it nests as deep as the stack holds.
+    pdf_host::stack::check()
+        .map_err(|_| "Form tree nests deeper than the stack holds".to_owned())?;
     for item in list {
         let Some(id) = item.as_reference() else {
             continue;
@@ -163,15 +160,7 @@ fn walk_fields(
             .map_err(|e| e.to_string())?
             .flatten()
         {
-            walk_fields(
-                doc,
-                &kids,
-                &name,
-                field_type.as_deref(),
-                seen,
-                depth + 1,
-                out,
-            )?;
+            walk_fields(doc, &kids, &name, field_type.as_deref(), seen, out)?;
         }
         out.push(Field {
             name,
@@ -1180,12 +1169,7 @@ impl RevisionDiff<'_> {
     fn dependencies(&self, value: &Object) -> Vec<u32> {
         let mut seen = BTreeSet::new();
         let mut stack = vec![value.clone()];
-        let mut budget = MAX_WALK;
         while let Some(object) = stack.pop() {
-            budget = budget.saturating_sub(1);
-            if budget == 0 {
-                break;
-            }
             match object {
                 Object::Reference(id) => {
                     if self.fresh.contains(&id.num)
@@ -1208,12 +1192,7 @@ impl RevisionDiff<'_> {
     fn reachable(&self) -> BTreeSet<u32> {
         let mut seen = BTreeSet::new();
         let mut stack: Vec<Object> = self.new.trailer().iter().map(|(_, v)| v.clone()).collect();
-        let mut budget = MAX_WALK;
         while let Some(object) = stack.pop() {
-            budget = budget.saturating_sub(1);
-            if budget == 0 {
-                break;
-            }
             match object {
                 Object::Reference(id) => {
                     if seen.insert(id.num)

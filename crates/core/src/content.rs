@@ -36,8 +36,8 @@ impl Operation {
 
 /// Split a decoded content stream into operations. Malformed input is
 /// skipped where possible: stray delimiters are dropped, and operands left
-/// without an operator at the end are discarded. Fails only when nesting
-/// exceeds the parser's depth bound.
+/// without an operator at the end are discarded. Fails only when objects
+/// nest deeper than the thread's stack holds.
 pub fn parse_content(data: &[u8]) -> Result<Vec<Operation>> {
     let mut parser = Parser::content(data, 0);
     let mut operands = Vec::new();

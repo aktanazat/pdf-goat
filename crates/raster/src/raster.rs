@@ -26,7 +26,7 @@ pub(crate) const HSCALE: i32 = 17;
 pub(crate) const VSCALE: i32 = 15;
 /// Coordinates are clamped to this many pixels from the origin (`BBOX_MIN/MAX`).
 const BBOX_MIN: i32 = -(1 << 20);
-const BBOX_MAX: i32 = 1 << 20;
+pub(crate) const BBOX_MAX: i32 = 1 << 20;
 
 /// Flattening tolerance in device pixels (`fz_draw_fill_path`: `0.3 / expansion`).
 pub(crate) const DEVICE_FLATNESS: f32 = 0.3;

@@ -46,9 +46,6 @@ impl Cv {
     }
 }
 
-/// Values nest at most this deep; deeper blocks are dropped.
-const MAX_NESTING: usize = 64;
-
 struct Tokenizer {
     chars: Vec<char>,
     pos: usize,
@@ -334,7 +331,7 @@ pub fn parse_component_values(text: &str) -> Vec<Cv> {
         tokens.push(token);
     }
     let mut iter = tokens.into_iter();
-    nest(&mut iter, None, 0)
+    nest(&mut iter, None)
 }
 
 fn closing(open: char) -> char {
@@ -345,8 +342,9 @@ fn closing(open: char) -> char {
     }
 }
 
-fn nest(tokens: &mut impl Iterator<Item = Token>, close: Option<char>, depth: usize) -> Vec<Cv> {
-    if depth >= MAX_NESTING {
+/// Values nest as deep as the stack holds; a block nested deeper is dropped.
+fn nest(tokens: &mut impl Iterator<Item = Token>, close: Option<char>) -> Vec<Cv> {
+    if pdf_host::stack::check().is_err() {
         let mut open = 1usize;
         for token in tokens.by_ref() {
             match token {
@@ -367,16 +365,12 @@ fn nest(tokens: &mut impl Iterator<Item = Token>, close: Option<char>, depth: us
         match token {
             Token::Close(c) if Some(c) == close => return out,
             Token::Open(open) => {
-                let inner = nest(tokens, Some(closing(open)), depth + 1);
-                if depth < MAX_NESTING {
-                    out.push(Cv::Block(open, inner));
-                }
+                let inner = nest(tokens, Some(closing(open)));
+                out.push(Cv::Block(open, inner));
             }
             Token::Function(name) => {
-                let inner = nest(tokens, Some(')'), depth + 1);
-                if depth < MAX_NESTING {
-                    out.push(Cv::Func(name, inner));
-                }
+                let inner = nest(tokens, Some(')'));
+                out.push(Cv::Func(name, inner));
             }
             other => out.push(Cv::T(other)),
         }
@@ -408,11 +402,11 @@ pub enum Rule {
 pub fn parse_stylesheet(text: &str) -> Vec<Rule> {
     let values = parse_component_values(text);
     let mut rules = Vec::new();
-    rule_list(&values, &mut rules, true, 0);
+    rule_list(&values, &mut rules, true);
     rules
 }
 
-fn rule_list(values: &[Cv], out: &mut Vec<Rule>, top_level: bool, depth: usize) {
+fn rule_list(values: &[Cv], out: &mut Vec<Rule>, top_level: bool) {
     let mut index = 0;
     while index < values.len() {
         match &values[index] {
@@ -434,7 +428,7 @@ fn rule_list(values: &[Cv], out: &mut Vec<Rule>, top_level: bool, depth: usize) 
                 }
                 let prelude = &values[start..end.min(values.len())];
                 index = end + 1;
-                at_rule(&name, prelude, block, out, top_level, depth);
+                at_rule(&name, prelude, block, out, top_level);
             }
             _ => {
                 let start = index;
@@ -463,12 +457,12 @@ fn at_rule(
     block: Option<&Vec<Cv>>,
     out: &mut Vec<Rule>,
     top_level: bool,
-    depth: usize,
 ) {
     match (name, block) {
-        ("media", Some(block)) if depth < MAX_NESTING => {
+        // Rules nest as deep as the stack holds; deeper ones are dropped.
+        ("media", Some(block)) if pdf_host::stack::check().is_ok() => {
             if media_matches(prelude) {
-                rule_list(block, out, false, depth + 1);
+                rule_list(block, out, false);
             }
         }
         ("page", Some(block)) => {
@@ -694,9 +688,6 @@ fn parse_selector(values: &[Cv]) -> Option<Selector> {
     let mut pending: Option<Combinator> = None;
     while index < values.len() {
         if pseudo.is_some() {
-            return None;
-        }
-        if compounds.len() >= MAX_NESTING {
             return None;
         }
         let (compound, element, next) = parse_compound(&values, index)?;

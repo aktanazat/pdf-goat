@@ -36,8 +36,6 @@ use crate::tsp;
 const CLOCK_SKEW: Duration = Duration::from_secs(5 * 60);
 /// How long an answer that names no next update stays current, as pyhanko assumes.
 const NO_NEXT_UPDATE: Duration = Duration::from_secs(30 * 60);
-/// The most certificates a chain may hold.
-const MAX_CHAIN: usize = 10;
 /// `id-ce-noRevAvail` (RFC 9608 §2): the issuer publishes no revocation information for
 /// the certificate.
 const ID_CE_NO_REV_AVAIL: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.56");
@@ -501,7 +499,9 @@ struct Walk {
 }
 
 /// The chain from `leaf` up: each issuer an anchor, else from `pool`, else (online) from
-/// the address the certificate names, which `pool` then keeps.
+/// the address the certificate names, which `pool` then keeps. An issuer already on the
+/// chain ends it, so a chain that loops ends; one that never loops runs as long as issuers
+/// are found.
 fn walk(leaf: &Certificate, pool: &mut Vec<Certificate>, context: &Context<'_>) -> Walk {
     let mut path = vec![leaf.clone()];
     let mut fetched = false;
@@ -522,9 +522,6 @@ fn walk(leaf: &Certificate, pool: &mut Vec<Certificate>, context: &Context<'_>) 
         }
         if self_issued(current) {
             break End::Root;
-        }
-        if path.len() >= MAX_CHAIN {
-            break End::Missing;
         }
         let issuer = match issuer_in(pool, current).cloned() {
             Some(issuer) => issuer,

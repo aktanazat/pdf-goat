@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Arg, ArgGroup, ArgMatches, Command};
 use goat_common::args::{int_value, optional, required};
-use goat_common::paths::{exists, expanduser, mkdir_parents, resolve, resolve_lenient, suffix};
+use goat_common::paths::{Access, Output, exists, mkdir_parents, new_output, resolve, suffix};
 use goat_common::py::{json_compact, str_value, strip};
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use serde_json::{Map, Value};
@@ -82,7 +82,7 @@ pub fn register(registry: &mut Registry) {
     );
 }
 
-fn office_run(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn office_run(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let request = Request {
         verb: "office-run",
         file: optional::<String>(matches, "file")?,
@@ -91,10 +91,10 @@ fn office_run(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, Go
         output: optional::<String>(matches, "output")?,
         timeout: *required::<i64>(matches, "timeout")?,
     };
-    cmd_office(&request)
+    cmd_office(ctx, &request)
 }
 
-fn office_export(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn office_export(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let request = Request {
         verb: "office-export",
         file: optional::<String>(matches, "file")?,
@@ -103,7 +103,7 @@ fn office_export(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>,
         output: optional::<String>(matches, "output")?,
         timeout: *required::<i64>(matches, "timeout")?,
     };
-    cmd_office(&request)
+    cmd_office(ctx, &request)
 }
 
 struct Request<'a> {
@@ -116,12 +116,12 @@ struct Request<'a> {
 }
 
 /// `cmd_office`: resolves the paths, runs the job, and merges its receipt into the result.
-fn cmd_office(request: &Request<'_>) -> Result<Map<String, Value>, GoatError> {
+fn cmd_office(ctx: &Ctx, request: &Request<'_>) -> Result<Map<String, Value>, GoatError> {
     let source = request.file.map(|file| resolve(file)).transpose()?;
     let script = request.script.map(|script| resolve(script)).transpose()?;
     let output = request
         .output
-        .map(|output| resolve_lenient(&expanduser(output)))
+        .map(|output| new_output(output))
         .transpose()?;
     let job = Job {
         source: source.as_deref(),
@@ -130,7 +130,7 @@ fn cmd_office(request: &Request<'_>) -> Result<Map<String, Value>, GoatError> {
         output: output.as_deref(),
         timeout: request.timeout,
     };
-    let receipt = match run_office(&job) {
+    let receipt = match run_office(ctx, &job) {
         Ok(receipt) => receipt,
         Err(Stopped::Failed(error)) => return Err(error),
         // Python leaves through `SystemExit(143)`: no result, no ledger row.
@@ -181,7 +181,7 @@ fn failed(message: impl Into<String>) -> Stopped {
 }
 
 /// `run_office(...)`: the receipt the worker macro wrote.
-fn run_office(job: &Job<'_>) -> Result<Map<String, Value>, Stopped> {
+fn run_office(ctx: &Ctx, job: &Job<'_>) -> Result<Map<String, Value>, Stopped> {
     if job.timeout <= 0 {
         return Err(failed("timeout must be a positive number of seconds"));
     }
@@ -203,6 +203,11 @@ fn run_office(job: &Job<'_>) -> Result<Map<String, Value>, Stopped> {
             mkdir_parents(parent)?;
         }
     }
+    // Taken before LibreOffice starts, so an existing output is refused before the job runs.
+    let published = job
+        .output
+        .map(|output| Output::new(ctx, output, Access::Default))
+        .transpose()?;
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let _signal = SignalGuard::register(&cancelled)?;
@@ -323,11 +328,12 @@ fn run_office(job: &Job<'_>) -> Result<Map<String, Value>, Stopped> {
     if cancelled.load(Ordering::SeqCst) {
         return Err(Stopped::Terminated);
     }
-    if let (Some((_staging, staged)), Some(output)) = (&staging, job.output) {
+    if let (Some((_staging, staged)), Some(mut published)) = (&staging, published) {
         if !staged.is_file() {
             return Err(failed("LibreOffice did not produce the requested output"));
         }
-        fs::rename(staged, output).map_err(|error| GoatError::os_pair(&error, staged, output))?;
+        published.copy_from(staged)?;
+        published.publish(ctx)?;
     }
     Ok(receipt)
 }

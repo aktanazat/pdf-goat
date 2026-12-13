@@ -22,7 +22,7 @@ fn map(err: image_webp::DecodingError) -> CodecError {
 pub(crate) fn decode_webp(data: &[u8]) -> Result<DecodedImage> {
     let mut decoder = WebPDecoder::new(Cursor::new(data)).map_err(map)?;
     let (width, height) = decoder.dimensions();
-    check_dimensions(CODEC, width, height)?;
+    check_dimensions(CODEC, width, height, 32)?;
     let has_alpha = decoder.has_alpha();
     let size = decoder
         .output_buffer_size()

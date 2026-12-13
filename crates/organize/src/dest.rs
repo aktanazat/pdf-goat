@@ -7,9 +7,6 @@ use pdf_core::{Dict, Document, Object};
 
 use crate::open::pdf_error;
 
-/// Deepest name tree followed.
-const MAX_TREE_DEPTH: usize = 32;
-
 /// Where an outline item or link leads, as MuPDF classifies the URI it builds for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
@@ -198,7 +195,7 @@ pub(crate) fn lookup_dest(doc: &Document, needle: &str) -> Result<Option<Object>
     let Some(tree) = names.get(b"Dests") else {
         return Ok(None);
     };
-    find_name(doc, tree, needle, 0, &mut HashSet::new())
+    find_name(doc, tree, needle, &mut HashSet::new())
 }
 
 /// `pdf_new_text_string`: ASCII as is, anything else UTF-16BE behind a byte order mark.
@@ -218,12 +215,11 @@ fn find_name(
     doc: &Document,
     node: &Object,
     needle: &str,
-    depth: usize,
     seen: &mut HashSet<u32>,
 ) -> Result<Option<Object>, GoatError> {
-    if depth > MAX_TREE_DEPTH {
-        return Ok(None);
-    }
+    // The seen set ends a tree that loops; it nests as deep as the stack holds.
+    pdf_host::stack::check()
+        .map_err(|_| GoatError::message("a name tree nests deeper than the stack holds"))?;
     if let Object::Reference(id) = node
         && !seen.insert(id.num)
     {
@@ -246,7 +242,7 @@ fn find_name(
         && let Some(kids) = doc.resolve_array(kids).map_err(pdf_error)?
     {
         for kid in &kids {
-            if let Some(found) = find_name(doc, kid, needle, depth + 1, seen)? {
+            if let Some(found) = find_name(doc, kid, needle, seen)? {
                 return Ok(Some(found));
             }
         }

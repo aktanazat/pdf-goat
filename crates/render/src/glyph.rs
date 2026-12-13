@@ -217,12 +217,9 @@ impl Glyphs {
             bitmap.top(),
         );
         let pixels = u64::from(rect.width()) * u64::from(rect.height());
-        if pixels > pdf_raster::MAX_PIXELS {
-            return Err(pdf_interp::InterpError::Limit(
-                "stroked glyph exceeds the pixel limit".to_owned(),
-            )
-            .into());
-        }
+        pdf_host::memory::check(pixels).map_err(|shortfall| {
+            pdf_interp::InterpError::Limit(format!("a stroked glyph {shortfall}"))
+        })?;
         let mut coverage = Vec::with_capacity(pixels as usize);
         let pitch = data.pitch().unsigned_abs() as usize;
         for y in 0..height as usize {

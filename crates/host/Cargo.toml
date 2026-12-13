@@ -1,0 +1,13 @@
+[package]
+name = "pdf-host"
+description = "What the machine gives this process: the memory it can still use, the running thread's stack, and another process's CPU time."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc = "0.2.189"

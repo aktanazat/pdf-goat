@@ -22,8 +22,14 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-const MAX_NESTING: usize = 64;
 static FONT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Forms, patterns and Type 3 glyphs nest as deep as the stack holds; one that contains
+/// itself is caught by the content keys of those running.
+fn nesting(what: &str) -> Result<(), InterpError> {
+    pdf_host::stack::check()
+        .map_err(|_| InterpError::Limit(format!("{what} nested deeper than the stack holds")))
+}
 static PAINT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
@@ -420,7 +426,6 @@ struct ReplayContent {
     id: ObjRef,
     source: Provenance,
     active: Vec<ContentKey>,
-    depth: usize,
     bbox: Rect,
     form: bool,
     uncolored: bool,
@@ -437,9 +442,7 @@ impl Replay for ContentReplay<'_, '_> {
         if !c.form && c.active.contains(&key) {
             return Ok(());
         }
-        if c.depth >= MAX_NESTING {
-            return Err(InterpError::Limit("paint recursion exceeds 64".into()));
-        }
+        nesting("paints")?;
         let mut engine = Engine::new(self.run, c.state.ctm, Dict::new(), c.defaults.clone());
         engine.state = c.state.clone();
         engine.state.clips = 0;
@@ -449,7 +452,6 @@ impl Replay for ContentReplay<'_, '_> {
         if !c.form {
             engine.active.push(key);
         }
-        engine.depth = c.depth + 1;
         engine.type3_mask = c.uncolored;
         let result = if c.form {
             engine.force_isolated = true;
@@ -494,7 +496,6 @@ struct Engine<'r, 'd> {
     last_text_mode: u8,
     source: Provenance,
     active: Vec<ContentKey>,
-    depth: usize,
     marks: Vec<bool>,
     hidden: usize,
     type3_mask: bool,
@@ -528,7 +529,6 @@ impl<'r, 'd> Engine<'r, 'd> {
                 forms: Arc::from([]),
             },
             active: Vec::new(),
-            depth: 0,
             marks: Vec::new(),
             hidden: 0,
             type3_mask: false,
@@ -713,7 +713,6 @@ impl<'r, 'd> Engine<'r, 'd> {
             id,
             source,
             active: self.active.clone(),
-            depth: self.depth,
             bbox,
             form: false,
             uncolored: !colored,
@@ -806,10 +805,12 @@ impl<'r, 'd> Engine<'r, 'd> {
         }
         match code {
             b"q" => {
-                if self.stack.len() >= 2047 {
-                    return Err(InterpError::Limit(
-                        "graphics state nesting exceeds 2047".into(),
-                    ));
+                // Saved states double while the memory available holds them.
+                if self.stack.len() == self.stack.capacity() {
+                    let more = self.stack.capacity().max(8) * size_of::<State>();
+                    pdf_host::memory::check(more as u64).map_err(|shortfall| {
+                        InterpError::Limit(format!("saved graphics states {shortfall}"))
+                    })?;
                 }
                 self.stack.push(self.state.clone());
             }
@@ -1376,9 +1377,7 @@ impl<'r, 'd> Engine<'r, 'd> {
         proc: &font::CharProc,
         device: &mut dyn Device,
     ) -> Result<(), InterpError> {
-        if self.depth >= MAX_NESTING {
-            return Err(InterpError::Limit("glyph recursion exceeds 64".into()));
-        }
+        nesting("Type 3 glyphs")?;
         let Some(t3) = &font.type3 else {
             return Ok(());
         };
@@ -1412,13 +1411,11 @@ impl<'r, 'd> Engine<'r, 'd> {
         self.source.glyph = Some(glyph.pos);
         self.resources.push(t3.resources.clone());
         self.type3_fonts.push(font.id());
-        self.depth += 1;
         let result = self.stream(
             &proc.stream,
             (proc.object.num != 0).then_some(proc.object),
             device,
         );
-        self.depth -= 1;
         self.type3_fonts.pop();
         self.resources.pop();
         while self.marks.len() > marks {
@@ -1515,9 +1512,7 @@ impl<'r, 'd> Engine<'r, 'd> {
         if self.active.contains(&key) {
             return Ok(());
         }
-        if self.depth >= MAX_NESTING {
-            return Err(InterpError::Limit("form recursion exceeds 64".into()));
-        }
+        nesting("forms")?;
         let d = &stream.dict;
         let form_matrix = self
             .run
@@ -1620,9 +1615,7 @@ impl<'r, 'd> Engine<'r, 'd> {
             forms: forms.into(),
         };
         self.active.push(key);
-        self.depth += 1;
         let result = self.stream(stream, (id.num != 0).then_some(id), device);
-        self.depth -= 1;
         self.active.pop();
         self.resources.pop();
         self.defaults.pop();
@@ -1781,7 +1774,6 @@ impl<'r, 'd> Engine<'r, 'd> {
             id,
             source: self.source.clone(),
             active: self.active.clone(),
-            depth: self.depth,
             bbox,
             form: true,
             uncolored: false,

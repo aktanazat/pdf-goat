@@ -43,9 +43,6 @@ fn hex_value(b: u8) -> Option<u8> {
     }
 }
 
-/// Deepest `(` nesting accepted inside one string literal.
-const MAX_STRING_NESTING: u32 = 256;
-
 impl<'a> Lexer<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Self {
         Lexer { data, pos: 0 }
@@ -160,13 +157,14 @@ impl<'a> Lexer<'a> {
 
     fn string(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
-        let mut depth = 1u32;
+        // Balanced parentheses nest without bound: a count, not recursion.
+        let mut depth = 1usize;
         self.pos += 1;
         while let Some(&b) = self.data.get(self.pos) {
             self.pos += 1;
             match b {
                 b'(' => {
-                    depth = (depth + 1).min(MAX_STRING_NESTING);
+                    depth += 1;
                     out.push(b);
                 }
                 b')' => {
@@ -256,4 +254,21 @@ fn parse_number(text: &[u8]) -> Option<Token<'static>> {
     }
     let v: f64 = s.parse().ok()?;
     v.is_finite().then_some(Token::Real(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Lexer, Token};
+
+    #[test]
+    fn a_string_nesting_three_hundred_parentheses_ends_at_its_own_close() {
+        // Deeper than the 256 levels a string's parentheses were counted to.
+        let text = format!("{}x{} next", "(".repeat(301), ")".repeat(301));
+        let mut lexer = Lexer::new(text.as_bytes());
+        let Some(Token::Str(string)) = lexer.next_token() else {
+            panic!("a string");
+        };
+        assert_eq!(string.len(), 300 * 2 + 1);
+        assert!(matches!(lexer.next_token(), Some(Token::Word(b"next"))));
+    }
 }

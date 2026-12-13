@@ -548,3 +548,619 @@ fn a_volume_without_exclusive_rename_or_links_takes_the_output_whole() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+/// Two pages with text and an image whose samples do not compress, so every file written
+/// from it runs past one block.
+fn two_pages(dir: &Path) -> std::path::PathBuf {
+    let samples: Vec<u8> = (0..64 * 64 * 3_u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let mut builder = goat_fixtures::PdfBuilder::new();
+    builder
+        .page(612.0, 792.0)
+        .text(72.0, 700.0, "the first page of the fixture")
+        .image_rgb([300.0, 300.0, 400.0, 400.0], 64, 64, &samples);
+    builder
+        .page(612.0, 792.0)
+        .text(72.0, 700.0, "the second page of the fixture");
+    builder.save(dir.join("in.pdf"))
+}
+
+/// The names in `dir` of files a write makes while it works.
+fn temporaries(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with(".pdf-goat.") && name.contains(".part"))
+        .collect()
+}
+
+/// `args` with `IN` replaced by `input` and `OUT` by `out`; an extension after `OUT`, as in
+/// `OUT.aiff`, is added to `out` unless `out` is the input.
+fn fill(args: &[&str], input: &Path, out: &Path) -> Vec<String> {
+    args.iter()
+        .map(|arg| match arg.strip_prefix("OUT") {
+            Some(_) if out == input => input.to_string_lossy().into_owned(),
+            Some(extension) => format!("{}{extension}", out.display()),
+            None if *arg == "IN" => input.to_string_lossy().into_owned(),
+            None => (*arg).to_owned(),
+        })
+        .collect()
+}
+
+fn run_owned(home: &Path, args: &[String]) -> (i32, Value) {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run(home, &args)
+}
+
+/// A verb writing one file at `-o` (`OUT` in `args`, its input `IN`) writes only a new file:
+/// given its own input it refuses and leaves the input as it was; cut short by the file size
+/// limit, when `cut`, it leaves nothing at `-o` and no temporary file; run to the end, it
+/// leaves its output and no temporary file. `input` names a file in `home`.
+fn writes_only_a_new_file(home: &Path, input: &Path, args: &[&str], cut: bool) {
+    let verb = args[..2].join(" ");
+    let extension = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("OUT"))
+        .unwrap_or_default();
+    let before = std::fs::read(input).expect("input");
+    let (code, body) = run_owned(home, &fill(args, input, input));
+    assert_ne!(code, 0, "{verb}: -o its own input: {body}");
+    assert!(
+        std::fs::read(input).expect("input") == before,
+        "{verb}: -o its own input changed it"
+    );
+    if cut {
+        let out = home.join("cut.out");
+        let cut = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("ulimit -f 1; exec \"$0\" --agent \"$@\"")
+            .arg(env!("CARGO_BIN_EXE_pdf-goat"))
+            .args(fill(args, input, &out))
+            .env("PDF_GOAT_HOME", home)
+            .output()
+            .expect("run under a file size limit");
+        assert!(!cut.status.success(), "{verb}: the cut write finished");
+        let at = format!("{}{extension}", out.display());
+        assert!(
+            std::fs::symlink_metadata(&at).is_err(),
+            "{verb}: a write cut short left a file at -o"
+        );
+        assert_eq!(temporaries(home), Vec::<String>::new(), "{verb}: cut short");
+    }
+    let out = home.join(format!("out-{}", args[..2].join("-")));
+    let (code, body) = run_owned(home, &fill(args, input, &out));
+    assert_eq!(code, 0, "{verb}: {body}");
+    assert!(
+        Path::new(&format!("{}{extension}", out.display())).is_file(),
+        "{verb}: no output"
+    );
+    assert_eq!(temporaries(home), Vec::<String>::new(), "{verb}: finished");
+}
+
+/// A verb writing files into the directory `-o` names (`OUT` in `args`) leaves a file there
+/// that has a name it writes as it was and refuses; into an empty directory it writes its
+/// files and no temporary file.
+fn writes_only_new_files_in(home: &Path, input: &Path, args: &[&str]) {
+    let verb = args[..2].join(" ");
+    let fresh = home.join("fresh");
+    std::fs::create_dir(&fresh).expect("directory");
+    let (code, body) = run_owned(home, &fill(args, input, &fresh));
+    assert_eq!(code, 0, "{verb}: {body}");
+    let names: Vec<String> = std::fs::read_dir(&fresh)
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert!(!names.is_empty(), "{verb}: wrote nothing");
+    assert_eq!(
+        temporaries(&fresh),
+        Vec::<String>::new(),
+        "{verb}: finished"
+    );
+    let taken = home.join("taken");
+    std::fs::create_dir(&taken).expect("directory");
+    let own = taken.join(&names[0]);
+    std::fs::write(&own, b"the user's own file").expect("own file");
+    let (code, body) = run_owned(home, &fill(args, input, &taken));
+    assert_ne!(code, 0, "{verb}: a taken name: {body}");
+    assert_eq!(
+        std::fs::read(&own).expect("own file"),
+        b"the user's own file",
+        "{verb}: replaced a file it did not make"
+    );
+    assert_eq!(temporaries(&taken), Vec::<String>::new(), "{verb}: refused");
+}
+
+#[test]
+fn accessibility_writes_only_a_new_file() {
+    let home = home();
+    let input = two_pages(home.path());
+    let args = ["accessibility", "set", "IN", "--title", "T", "-o", "OUT"];
+    writes_only_a_new_file(home.path(), &input, &args, true);
+}
+
+#[test]
+fn annotate_writes_only_a_new_file() {
+    let home = home();
+    let input = two_pages(home.path());
+    let args = [
+        "annotate",
+        "rect",
+        "IN",
+        "--rect",
+        "10,10,50,50",
+        "-o",
+        "OUT",
+    ];
+    writes_only_a_new_file(home.path(), &input, &args, true);
+}
+
+#[test]
+fn bookmarks_writes_only_a_new_file() {
+    let home = home();
+    let input = two_pages(home.path());
+    writes_only_a_new_file(
+        home.path(),
+        &input,
+        &["bookmarks", "clear", "IN", "-o", "OUT"],
+        true,
+    );
+}
+
+#[test]
+fn compare_writes_only_new_files() {
+    let home = home();
+    let input = two_pages(home.path());
+    let args = ["compare", "visual", "IN", "IN", "-o", "OUT"];
+    writes_only_new_files_in(home.path(), &input, &args);
+}
+
+#[test]
+fn convert_writes_only_a_new_file() {
+    let home = home();
+    let input = two_pages(home.path());
+    writes_only_a_new_file(
+        home.path(),
+        &input,
+        &["convert", "html", "IN", "-o", "OUT"],
+        true,
+    );
+    // `say` writes the audio itself, to a temporary file named like the output.
+    if std::path::Path::new("/usr/bin/say").exists() {
+        let args = ["convert", "audio", "IN", "-o", "OUT.aiff"];
+        writes_only_a_new_file(home.path(), &input, &args, true);
+    }
+}
+
+#[test]
+fn edit_writes_only_a_new_file() {
+    let home = home();
+    let input = two_pages(home.path());
+    let args = [
+        "edit", "add-text", "IN", "--text", "hi", "--at", "72,72", "-o", "OUT",
+    ];
+    writes_only_a_new_file(home.path(), &input, &args, true);
+}
+
+#[test]
+fn form_writes_only_a_new_file() {
+    let home = home();
+    let input = two_pages(home.path());
+    let args = [
+        "form",
+        "create-text",
+        "IN",
+        "--name",
+        "field",
+        "--rect",
+        "10,10,50,50",
+        "-o",
+        "OUT",
+    ];
+    writes_only_a_new_file(home.path(), &input, &args, true);
+}
+
+#[test]
+fn get_writes_only_new_files() {
+    let home = home();
+    let input = two_pages(home.path());
+    writes_only_new_files_in(home.path(), &input, &["get", "images", "IN", "-o", "OUT"]);
+}
+
+#[test]
+fn links_writes_only_a_new_file() {
+    let home = home();
+    let input = two_pages(home.path());
+    let args = [
+        "links",
+        "add",
+        "IN",
+        "--rect",
+        "10,10,50,50",
+        "--uri",
+        "https://example.com",
+        "-o",
+        "OUT",
+    ];
+    writes_only_a_new_file(home.path(), &input, &args, true);
+}
+
+#[test]
+fn meta_writes_only_a_new_file() {
+    let home = home();
+    let input = two_pages(home.path());
+    writes_only_a_new_file(
+        home.path(),
+        &input,
+        &["meta", "strip", "IN", "-o", "OUT"],
+        true,
+    );
+}
+
+/// Office jobs need LibreOffice for macOS; where it is missing they cannot run at all.
+#[test]
+fn office_writes_only_a_new_file() {
+    if !Path::new("/Applications/LibreOffice.app/Contents/MacOS/soffice").is_file() {
+        return;
+    }
+    let home = home();
+    let script = home.path().join("nothing.py");
+    std::fs::write(&script, "").expect("script");
+    let script = script.to_str().expect("path");
+    let document = home.path().join("document.odt");
+    let made = ["office", "run", script, "--new", "writer", "-o"];
+    let (code, body) = run(
+        home.path(),
+        &[&made[..], &[document.to_str().expect("path")]].concat(),
+    );
+    assert_eq!(code, 0, "{body}");
+    for args in [
+        &["office", "run", script, "--input", "IN", "-o", "OUT.odt"][..],
+        &["office", "export", "IN", "-o", "OUT.pdf"],
+    ] {
+        // Its own input is refused before LibreOffice starts; so is a name already taken.
+        writes_only_a_new_file(home.path(), &document, args, false);
+        let extension = args
+            .last()
+            .and_then(|out| out.strip_prefix("OUT"))
+            .expect("OUT");
+        let taken = home.path().join(format!("taken{extension}"));
+        std::fs::write(&taken, b"the user's own file").expect("own file");
+        let (code, body) = run_owned(
+            home.path(),
+            &fill(args, &document, &home.path().join("taken")),
+        );
+        assert_ne!(code, 0, "{body}");
+        assert_eq!(
+            std::fs::read(&taken).expect("own file"),
+            b"the user's own file"
+        );
+        assert_eq!(temporaries(home.path()), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn optimize_writes_only_a_new_file() {
+    let home = home();
+    let input = two_pages(home.path());
+    writes_only_a_new_file(
+        home.path(),
+        &input,
+        &["optimize", "reduce", "IN", "-o", "OUT"],
+        true,
+    );
+}
+
+#[test]
+fn pages_writes_only_a_new_file() {
+    let home = home();
+    let input = two_pages(home.path());
+    writes_only_a_new_file(
+        home.path(),
+        &input,
+        &["pages", "blank", "IN", "-o", "OUT"],
+        true,
+    );
+}
+
+#[test]
+fn security_writes_only_a_new_file() {
+    let home = home();
+    let input = two_pages(home.path());
+    let args = ["security", "sanitize", "IN", "-o", "OUT"];
+    writes_only_a_new_file(home.path(), &input, &args, true);
+}
+
+#[test]
+fn transcript_writes_only_a_new_file() {
+    let home = home();
+    let input = two_pages(home.path());
+    let args = ["transcript", "read", "IN", "-o", "OUT"];
+    writes_only_a_new_file(home.path(), &input, &args, true);
+}
+
+/// The commands outside a family, one by one.
+#[test]
+fn every_top_level_writer_writes_only_new_files() {
+    let home = home();
+    let input = two_pages(home.path());
+    let markdown = home.path().join("in.md");
+    std::fs::write(
+        &markdown,
+        "# A heading\n\nA paragraph long enough to fill a page with some text.\n",
+    )
+    .expect("markdown");
+    let html = home.path().join("in.html");
+    std::fs::write(&html, "<h1>A heading</h1><p>A paragraph.</p>").expect("html");
+    for (args, cut) in [
+        (&["compress", "IN", "-o", "OUT"][..], true),
+        (&["merge", "IN", "IN", "-o", "OUT"], true),
+        (&["rotate", "IN", "--deg", "90", "-o", "OUT"], true),
+        (&["reorder", "IN", "--order", "2,1", "-o", "OUT"], true),
+        (&["delete", "IN", "--pages", "2", "-o", "OUT"], true),
+        (&["extract", "IN", "--pages", "1", "-o", "OUT"], true),
+        (&["repair", "IN", "-o", "OUT"], true),
+        (&["watermark", "IN", "--text", "W", "-o", "OUT"], true),
+        (&["overlay", "IN", "IN", "-o", "OUT"], true),
+        (&["attach", "IN", "IN", "-o", "OUT"], true),
+        (&["redact", "IN", "--find", "second", "-o", "OUT"], true),
+        // A few hundred bytes of text: shorter than the one block the limit allows.
+        (&["text", "IN", "-o", "OUT"], false),
+    ] {
+        writes_only_a_new_file(home.path(), &input, args, cut);
+    }
+    for (source, args) in [
+        (&markdown, &["from-md", "IN", "-o", "OUT"][..]),
+        (&html, &["from-html", "IN", "-o", "OUT"]),
+    ] {
+        writes_only_a_new_file(home.path(), source, args, true);
+    }
+    for args in [
+        &["render", "IN", "-o", "OUT"][..],
+        &["split", "IN", "-o", "OUT"],
+    ] {
+        let dir = tempfile::tempdir_in(home.path()).expect("directory");
+        writes_only_new_files_in(dir.path(), &input, args);
+    }
+}
+
+/// A file in `dir` of `objects`, numbered from 1 in order (object 1 is the catalog), with
+/// its cross-reference table.
+fn raw_pdf(dir: &Path, name: &str, objects: &[Vec<u8>]) -> String {
+    let mut data = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(data.len());
+        data.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        data.extend_from_slice(body);
+        data.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = data.len();
+    data.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        data.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    data.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    let path = dir.join(name);
+    std::fs::write(&path, data).expect("raw file");
+    path.to_string_lossy().into_owned()
+}
+
+fn raw_stream(dict: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\nendstream");
+    out
+}
+
+/// A one-page file whose page draws form `A`, made by `forms` from the next free number.
+fn page_drawing(dir: &Path, name: &str, forms: impl FnOnce(usize) -> Vec<Vec<u8>>) -> String {
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        Vec::new(),
+    ];
+    objects.extend(forms(4));
+    let top = objects.len();
+    objects.push(raw_stream("", b"/A Do"));
+    objects[2] = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents {} 0 R \
+         /Resources << /XObject << /A {top} 0 R >> >> >>",
+        top + 1
+    )
+    .into_bytes();
+    raw_pdf(dir, name, &objects)
+}
+
+#[test]
+fn bookmarks_seventy_levels_deep_are_all_listed() {
+    // Deeper than the 64 levels outlines were read to.
+    let home = home();
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".to_vec(),
+        b"<< /Type /Outlines /First 5 0 R /Last 5 0 R /Count 70 >>".to_vec(),
+    ];
+    for level in 1..=70 {
+        let number = 4 + level;
+        let child = if level < 70 {
+            format!("/First {0} 0 R /Last {0} 0 R /Count 1", number + 1)
+        } else {
+            String::new()
+        };
+        objects.push(
+            format!(
+                "<< /Title (level {level}) /Parent {} 0 R {child} /Dest [3 0 R /Fit] >>",
+                number - 1
+            )
+            .into_bytes(),
+        );
+    }
+    let file = raw_pdf(home.path(), "outline.pdf", &objects);
+    let (code, body) = run(home.path(), &["get", "bookmarks", &file]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["count"], 70, "{body}");
+    assert_eq!(body["bookmarks"][69]["level"], 70, "{body}");
+}
+
+#[test]
+fn a_field_a_hundred_and_fifty_parents_deep_is_listed() {
+    // More parents than the 128 a field's chain was followed to.
+    let home = home();
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [154 0 R] >>".to_vec(),
+    ];
+    for depth in 0..150 {
+        let number = 4 + depth;
+        let parent = if depth > 0 {
+            format!("/Parent {} 0 R", number - 1)
+        } else {
+            String::new()
+        };
+        objects
+            .push(format!("<< /T (f{depth}) {parent} /Kids [{} 0 R] >>", number + 1).into_bytes());
+    }
+    objects.push(
+        b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (leaf) /Parent 153 0 R \
+          /Rect [10 10 100 30] /P 3 0 R /V (value) >>"
+            .to_vec(),
+    );
+    let file = raw_pdf(home.path(), "fields.pdf", &objects);
+    let (code, body) = run(home.path(), &["form", "list", &file]);
+    assert_eq!(code, 0, "{body}");
+    let name = body["fields"][0]["name"].as_str().expect("a field");
+    assert!(
+        name.starts_with("f0.f1.") && name.ends_with(".f149.leaf"),
+        "{name}"
+    );
+}
+
+#[test]
+fn a_font_seventy_forms_deep_is_listed() {
+    // Deeper than the 64 forms resources were walked to.
+    let home = home();
+    let file = page_drawing(home.path(), "forms.pdf", |first| {
+        let mut forms = vec![
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".to_vec(),
+            raw_stream(
+                &format!(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << /Font << /F1 {first} 0 R >> >>"
+                ),
+                b"BT /F1 12 Tf 10 10 Td (deep) Tj ET",
+            ),
+        ];
+        for _ in 0..70 {
+            let below = first + forms.len() - 1;
+            forms.push(raw_stream(
+                &format!(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << /XObject << /A {below} 0 R >> >>"
+                ),
+                b"/A Do",
+            ));
+        }
+        forms
+    });
+    let (code, body) = run(home.path(), &["get", "fonts", &file]);
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["fonts"][0]["name"], "Courier", "{body}");
+}
+
+#[test]
+fn forty_nested_transparency_groups_render() {
+    // More than the 32 layers a render held.
+    let home = home();
+    let file = page_drawing(home.path(), "groups.pdf", |first| {
+        let group =
+            "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency >>";
+        let mut forms = vec![raw_stream(group, b"1 0 0 rg 0 0 200 200 re f")];
+        for _ in 0..40 {
+            let below = first + forms.len() - 1;
+            forms.push(raw_stream(
+                &format!("{group} /Resources << /XObject << /A {below} 0 R >> >>"),
+                b"/A Do",
+            ));
+        }
+        forms
+    });
+    let out = home.path().join("pages");
+    std::fs::create_dir(&out).expect("directory");
+    let (code, body) = run(
+        home.path(),
+        &[
+            "render",
+            &file,
+            "--dpi",
+            "18",
+            "-o",
+            out.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(code, 0, "{body}");
+}
+
+#[test]
+fn a_converter_that_writes_much_to_both_streams_finishes() {
+    // A converter writing 256 KiB of messages before its first line of output filled the
+    // pipe of one stream while the other was being read, and waited until it was stopped.
+    let home = home();
+    let tools = home.path().join("tools");
+    std::fs::create_dir(&tools).expect("directory");
+    let converted = two_pages(home.path());
+    let script = tools.join("office2pdf");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nhead -c 262144 /dev/zero | tr '\\0' w >&2\ncp '{}' \"$3\"\necho converted\n",
+            converted.display()
+        ),
+    )
+    .expect("script");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    }
+    let document = home.path().join("document.docx");
+    std::fs::write(&document, b"a document").expect("document");
+    let out = home.path().join("converted.pdf");
+    let path = format!(
+        "{}:{}",
+        tools.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_pdf-goat"))
+        .args(["--agent", "convert", "from-office"])
+        .arg(&document)
+        .arg("-o")
+        .arg(&out)
+        .env("PDF_GOAT_HOME", home.path())
+        .env("PATH", path)
+        .output()
+        .expect("run pdf-goat");
+    let body: Value = serde_json::from_slice(&output.stdout).expect("JSON on stdout");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["pages"], 2, "{body}");
+    assert_eq!(temporaries(home.path()), Vec::<String>::new());
+}

@@ -3,7 +3,7 @@
 //! base and accent glyphs their `seac` composites name, encrypted again. [`renumber_type1`]
 //! writes those CharStrings alone, in the order asked, with the subroutines they call.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 use crate::BaseEncoding;
@@ -385,8 +385,14 @@ fn subrs(private: &[u8]) -> Vec<Subr> {
 
 /// The subroutines a decrypted Type 1 charstring reaches, added to `used` along with those
 /// they reach. `None` when a subroutine number cannot be known.
-fn walk_subrs(code: &[u8], subrs: &[Option<Vec<u8>>], used: &mut BTreeSet<usize>) -> Option<()> {
+fn walk_subrs(
+    code: &[u8],
+    subrs: &HashMap<usize, Vec<u8>>,
+    used: &mut BTreeSet<usize>,
+) -> Option<()> {
     // Subroutines may call subroutines; a chain that leads back to itself is followed once.
+    // A chain deeper than the stack holds leaves the subroutines unknown, so all are kept.
+    pdf_host::stack::check().ok()?;
     let mut stack: Vec<f64> = Vec::new();
     let mut ps: Vec<f64> = Vec::new();
     let mut i = 0;
@@ -416,7 +422,7 @@ fn walk_subrs(code: &[u8], subrs: &[Option<Vec<u8>>], used: &mut BTreeSet<usize>
                     return None;
                 }
                 let n = n as usize;
-                let body = subrs.get(n)?.as_ref()?;
+                let body = subrs.get(&n)?;
                 if used.insert(n) {
                     walk_subrs(body, subrs, used)?;
                 }
@@ -525,13 +531,10 @@ pub(crate) fn renumber_type1(
 
     // The subroutines the kept glyphs reach.
     let entries_of_subrs = subrs(&private);
-    let mut bodies: Vec<Option<Vec<u8>>> = Vec::new();
-    for subr in &entries_of_subrs {
-        if bodies.len() <= subr.index {
-            bodies.resize(subr.index + 1, None);
-        }
-        bodies[subr.index] = Some(decrypted(&private[subr.body.clone()]));
-    }
+    let bodies: HashMap<usize, Vec<u8>> = entries_of_subrs
+        .iter()
+        .map(|subr| (subr.index, decrypted(&private[subr.body.clone()])))
+        .collect();
     let mut used: BTreeSet<usize> = (0..4).collect();
     let known = kept
         .iter()

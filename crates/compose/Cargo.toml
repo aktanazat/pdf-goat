@@ -17,6 +17,7 @@ fontdb = "0.24.0"
 pdf-codec = { workspace = true }
 pdf-core = { workspace = true }
 pdf-font = { workspace = true }
+pdf-host = { workspace = true }
 pulldown-cmark = { version = "0.13.4", default-features = false }
 resvg = "0.48.1"
 rustybuzz = "0.20.1"
@@ -26,9 +27,9 @@ unicode-bidi = "0.3.18"
 unicode-linebreak = "0.1.5"
 unicode-normalization = "0.1.25"
 unicode-script = "0.5.8"
-ureq = "3.4.2"
+tempfile = "3.27.0"
+ureq = "3.5.2"
 url = "2.5.8"
 
 [dev-dependencies]
 pdf-text = { workspace = true }
-tempfile = "3.27.0"

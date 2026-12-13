@@ -18,7 +18,7 @@ use std::sync::Arc;
 use crate::geom::{IntRect, Point, Transform};
 use crate::mask::Mask;
 use crate::path::{Path, PathEl};
-use crate::pixmap::check_size;
+use crate::pixmap::{check_memory, check_size};
 use crate::raster::FillRule;
 
 /// Subpixel precision: coordinates are in 1/256 pixel (`PIXEL_BITS` 8).
@@ -527,7 +527,11 @@ impl Worker {
             out.reset(IntRect::EMPTY);
             return true;
         }
-        if check_size(rect.width(), rect.height()).is_err() {
+        // A bitmap the memory available cannot hold is drawn as a path instead.
+        if check_size(rect.width(), rect.height())
+            .and_then(check_memory)
+            .is_err()
+        {
             return false;
         }
         let (ox, oy) = (px0 << 6, py0 << 6);

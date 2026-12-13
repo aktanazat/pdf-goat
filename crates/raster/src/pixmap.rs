@@ -3,26 +3,19 @@
 use std::fmt;
 
 use crate::geom::IntRect;
-
-/// Largest accepted width or height, in pixels.
-pub const MAX_DIMENSION: u32 = 1 << 16;
-/// Largest accepted pixel count for one buffer (1 GiB of RGBA8).
-pub const MAX_PIXELS: u64 = 1 << 28;
+use crate::raster::BBOX_MAX;
 
 /// Errors from buffer construction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RasterError {
-    /// Width or height is zero, above [`MAX_DIMENSION`], or the area is above
-    /// [`MAX_PIXELS`].
+    /// Width or height is zero, or wider than the rasterizer's coordinate range.
     InvalidSize { width: u32, height: u32 },
     /// A data slice does not match the size its dimensions and format imply.
     DataLength { expected: usize, actual: usize },
     /// The allocator could not reserve the requested buffer.
     AllocationFailed { bytes: usize },
-    /// Opening a group would exceed the canvas's total group buffer budget.
-    GroupMemoryLimit { requested: usize, limit: usize },
-    /// Too many transparency groups are already open.
-    GroupDepthLimit { limit: usize },
+    /// A buffer needs more memory than is available.
+    Memory(pdf_host::memory::Shortfall),
 }
 
 impl fmt::Display for RasterError {
@@ -37,34 +30,35 @@ impl fmt::Display for RasterError {
             RasterError::AllocationFailed { bytes } => {
                 write!(f, "could not allocate {bytes} bytes for raster data")
             }
-            RasterError::GroupMemoryLimit { requested, limit } => {
-                write!(
-                    f,
-                    "transparency groups need {requested} bytes, exceeding the {limit}-byte limit"
-                )
-            }
-            RasterError::GroupDepthLimit { limit } => {
-                write!(f, "transparency group nesting exceeds the limit of {limit}")
-            }
+            RasterError::Memory(shortfall) => write!(f, "raster data {shortfall}"),
         }
     }
 }
 
 impl std::error::Error for RasterError {}
 
+/// The pixel count of a `width` x `height` buffer the rasterizer can address: coordinates
+/// past [`BBOX_MAX`] are clamped, so no pixel beyond it could be drawn.
 pub(crate) fn check_size(width: u32, height: u32) -> Result<usize, RasterError> {
-    let area = u64::from(width) * u64::from(height);
-    if width == 0
-        || height == 0
-        || width > MAX_DIMENSION
-        || height > MAX_DIMENSION
-        || area > MAX_PIXELS
-    {
+    let reach = BBOX_MAX.unsigned_abs();
+    if width == 0 || height == 0 || width > reach || height > reach {
         return Err(RasterError::InvalidSize { width, height });
     }
-    usize::try_from(area).map_err(|_| RasterError::InvalidSize { width, height })
+    usize::try_from(u64::from(width) * u64::from(height))
+        .map_err(|_| RasterError::InvalidSize { width, height })
 }
 
+/// Fails unless `bytes` more fit the memory available now.
+pub(crate) fn check_memory(bytes: usize) -> Result<(), RasterError> {
+    pdf_host::memory::check(bytes as u64).map_err(RasterError::Memory)
+}
+
+/// Holds `bytes` for buffers that live as long as the claim.
+pub(crate) fn claim_memory(bytes: usize) -> Result<pdf_host::memory::Claim, RasterError> {
+    pdf_host::memory::claim(bytes as u64).map_err(RasterError::Memory)
+}
+
+/// `bytes` zeroed bytes; the caller has checked or claimed the memory they take.
 pub(crate) fn zeroed_bytes(bytes: usize) -> Result<Vec<u8>, RasterError> {
     let mut data = Vec::new();
     data.try_reserve_exact(bytes)
@@ -154,8 +148,15 @@ impl fmt::Debug for Pixmap {
 }
 
 impl Pixmap {
-    /// A transparent pixmap.
+    /// A transparent pixmap, if the memory available holds it.
     pub fn new(width: u32, height: u32) -> Result<Pixmap, RasterError> {
+        let n = check_size(width, height)?;
+        check_memory(n.saturating_mul(4))?;
+        Self::claimed(width, height)
+    }
+
+    /// A transparent pixmap whose memory the caller has claimed.
+    pub(crate) fn claimed(width: u32, height: u32) -> Result<Pixmap, RasterError> {
         let n = check_size(width, height)?;
         Ok(Pixmap {
             width,

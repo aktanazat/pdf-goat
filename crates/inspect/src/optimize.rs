@@ -5,6 +5,7 @@ use std::path::Path;
 
 use clap::{Arg, ArgMatches, Command};
 use goat_common::args::required;
+use goat_common::paths;
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use pdf_codec::{JpegColor, encode_jpeg, pixels};
 use pdf_core::{Dict, Document, Encryption, Error as PdfError, Object, SaveOptions, Stream};
@@ -91,10 +92,6 @@ fn preset(name: &str) -> Preset {
             quality: 60,
         },
     }
-}
-
-fn copy_file(from: &Path, to: &str) -> Result<u64, GoatError> {
-    std::fs::copy(from, to).map_err(|error| GoatError::os_pair(&error, from, Path::new(to)))
 }
 
 fn file_size(path: &Path) -> Result<u64, GoatError> {
@@ -217,10 +214,9 @@ fn recompress_images(document: &mut Document, preset: Preset) -> Result<(), Goat
     Ok(())
 }
 
-/// Rewrites `source` at `out`, recompressing images at `preset`, linearized with object
-/// streams. Returns the written size, or `None` when the document is locked (the
-/// reference tools then leave the input as it is).
-fn shrink(opened: &mut doc::Opened, preset: Preset, out: &str) -> Result<Option<u64>, GoatError> {
+/// The document rewritten with its images recompressed at `preset`, linearized with object
+/// streams, or `None` when it is locked (the reference tools then leave the input as it is).
+fn shrink(opened: &mut doc::Opened, preset: Preset) -> Result<Option<Vec<u8>>, GoatError> {
     if opened.doc.needs_password() {
         return Ok(None);
     }
@@ -233,23 +229,43 @@ fn shrink(opened: &mut doc::Opened, preset: Preset, out: &str) -> Result<Option<
         encryption: Encryption::Remove,
         ..SaveOptions::default()
     };
-    doc::save(&opened.doc, out, &options)?;
-    Ok(Some(file_size(Path::new(out))?))
+    opened
+        .doc
+        .save_to_bytes(&options)
+        .map(Some)
+        .map_err(doc::pdf_error)
 }
 
-fn compress(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+/// Publishes `smaller` at `out` when it is smaller than the source's `original` bytes, and a
+/// copy of the source otherwise. Returns the size published and whether it is the copy.
+fn publish_smaller(
+    ctx: &Ctx,
+    opened: &doc::Opened,
+    out: &str,
+    smaller: Option<Vec<u8>>,
+    original: u64,
+) -> Result<(u64, bool), GoatError> {
+    match smaller {
+        Some(bytes) if (bytes.len() as u64) < original => {
+            paths::write_new(ctx, Path::new(out), paths::Access::Default, &bytes)?;
+            Ok((bytes.len() as u64, false))
+        }
+        _ => {
+            let mut output = paths::Output::new(ctx, out, paths::Access::Default)?;
+            output.copy_from(&opened.path)?;
+            output.publish(ctx)?;
+            Ok((original, true))
+        }
+    }
+}
+
+fn compress(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let mut opened = doc::open(required::<String>(matches, "file")?, Lib::PikePdf)?;
     let out = doc::output_path(matches, &opened.display(), "compressed")?;
     let level = required::<String>(matches, "level")?;
     let orig = file_size(&opened.path)?;
-    let written = shrink(&mut opened, preset(level), &out)?;
-    let kept_original = written.is_none_or(|new| new >= orig);
-    let new = if kept_original {
-        copy_file(&opened.path, &out)?;
-        orig
-    } else {
-        written.unwrap_or(orig)
-    };
+    let smaller = shrink(&mut opened, preset(level))?;
+    let (new, kept_original) = publish_smaller(ctx, &opened, &out, smaller, orig)?;
     let mut result = doc::result("compress", opened.inputs(), vec![out]);
     result.insert("original_bytes".to_owned(), json!(orig));
     result.insert("compressed_bytes".to_owned(), json!(new));
@@ -267,7 +283,7 @@ fn ghostscript_failure(step: &str) -> GoatError {
     ))
 }
 
-fn reduce(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn reduce(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let source = required::<String>(matches, "file")?;
     let mut opened = doc::open(source, Lib::PikePdf).map_err(|error| match error {
         GoatError::Exception { .. } => ghostscript_failure("reduce"),
@@ -276,14 +292,8 @@ fn reduce(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatEr
     let out = doc::output_path(matches, &opened.display(), "reduced")?;
     let name = required::<String>(matches, "preset")?.clone();
     let orig = file_size(&opened.path)?;
-    let written = shrink(&mut opened, preset(&name), &out)?;
-    let new = match written {
-        Some(new) if new < orig => new,
-        _ => {
-            copy_file(&opened.path, &out)?;
-            orig
-        }
-    };
+    let smaller = shrink(&mut opened, preset(&name))?;
+    let (new, _) = publish_smaller(ctx, &opened, &out, smaller, orig)?;
     let mut result = doc::result("optimize-reduce", opened.inputs(), vec![out]);
     result.insert("preset".to_owned(), Value::String(name));
     result.insert("original_bytes".to_owned(), json!(orig));
@@ -303,7 +313,7 @@ fn qpdf_failure(text: &str) -> GoatError {
     )
 }
 
-fn repair(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn repair(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let source = required::<String>(matches, "file")?;
     let resolved = goat_common::paths::resolve(source)?;
     let out = doc::output_path(matches, &resolved.to_string_lossy(), "repaired")?;
@@ -327,7 +337,7 @@ fn repair(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatEr
         garbage_collect: true,
         ..SaveOptions::default()
     };
-    doc::save(&document, &out, &options)?;
+    doc::save(ctx, &document, &out, &options)?;
     let mut result = doc::result("repair", vec![display], vec![out]);
     result.insert("warnings".to_owned(), Value::Bool(document.was_repaired()));
     Ok(result)
@@ -519,7 +529,7 @@ pub fn make_pdfa(document: &mut Document, level: PdfaLevel) -> Result<(), GoatEr
     Ok(())
 }
 
-fn pdfa(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn pdfa(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let source = required::<String>(matches, "file")?;
     let mut opened = doc::open(source, Lib::PikePdf).map_err(|error| match error {
         GoatError::Exception { .. } => ghostscript_failure("pdf/a"),
@@ -540,7 +550,7 @@ fn pdfa(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatErro
         version: Some((1, 7)),
         ..SaveOptions::default()
     };
-    doc::save(&opened.doc, &out, &options)?;
+    doc::save(ctx, &opened.doc, &out, &options)?;
     let mut result = doc::result("convert-pdfa", opened.inputs(), vec![out]);
     result.insert("standard".to_owned(), Value::String("PDF/A-2b".to_owned()));
     result.insert("conformance_validated".to_owned(), Value::Bool(false));

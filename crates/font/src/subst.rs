@@ -3,8 +3,10 @@
 //! Font directories are walked directly (no fontconfig): `/System/Library/Fonts` and
 //! `/Library/Fonts` on macOS, `/usr/share/fonts` and `/usr/local/share/fonts` on Linux.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -22,13 +24,6 @@ const SYSTEM_DIRS: [&str; 4] = [
     "/usr/share/fonts",
     "/usr/local/share/fonts",
 ];
-const MAX_DEPTH: usize = 8;
-const MAX_ENTRIES: usize = 100_000;
-const MAX_FACES_PER_FILE: u32 = 256;
-/// Largest `name` table read while indexing.
-const MAX_NAME_TABLE: usize = 1 << 20;
-/// Bytes of a Type 1 file read for its cleartext header.
-const TYPE1_PREFIX: usize = 64 * 1024;
 
 const FLAG_FIXED_PITCH: u32 = 1;
 const FLAG_SERIF: u32 = 1 << 1;
@@ -155,29 +150,29 @@ impl FontLocator {
         &SYSTEM
     }
 
-    /// Indexes the font files under `dirs` (recursively, symlinks followed, depth-limited).
-    /// Missing directories and unreadable files are skipped.
+    /// Indexes the font files under `dirs` (recursively, symlinks followed; a directory a
+    /// link leads back to is read once). Missing directories and unreadable files are skipped.
     pub fn scan(dirs: &[&Path]) -> FontLocator {
         let mut files = Vec::new();
-        let mut stack: Vec<(PathBuf, usize)> = dirs.iter().map(|d| (d.to_path_buf(), 0)).collect();
-        let mut entries = 0usize;
-        while let Some((dir, depth)) = stack.pop() {
+        let mut stack: Vec<PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
+        let mut seen = HashSet::new();
+        while let Some(dir) = stack.pop() {
+            let Ok(meta) = std::fs::metadata(&dir) else {
+                continue;
+            };
+            if !seen.insert((meta.dev(), meta.ino())) {
+                continue;
+            }
             let Ok(read) = std::fs::read_dir(&dir) else {
                 continue;
             };
             for entry in read.flatten() {
-                entries += 1;
-                if entries > MAX_ENTRIES {
-                    break;
-                }
                 let path = entry.path();
                 let Ok(meta) = std::fs::metadata(&path) else {
                     continue;
                 };
                 if meta.is_dir() {
-                    if depth + 1 < MAX_DEPTH {
-                        stack.push((path, depth + 1));
-                    }
+                    stack.push(path);
                 } else if meta.is_file() && is_font_file(&path) {
                     files.push(path);
                 }
@@ -293,11 +288,12 @@ fn read_faces(file: &mut File, file_index: usize, out: &mut Vec<FaceEntry>) {
         return;
     };
     if head.get(0..4) == Some(&TAG_TTCF[..]) {
-        let count = read_u32(&head, 8).unwrap_or(0).min(MAX_FACES_PER_FILE);
-        let Some(offsets) = read_at(file, 12, count as usize * 4) else {
+        let count = read_u32(&head, 8).unwrap_or(0) as usize;
+        let Some(offsets) = read_at(file, 12, count.saturating_mul(4)) else {
             return;
         };
-        for i in 0..count {
+        // The offsets the file holds, however many faces its header claims.
+        for i in 0..(offsets.len() / 4) as u32 {
             if let Some(off) = read_u32(&offsets, i as usize * 4)
                 && let Some(face) = read_sfnt_face(file, u64::from(off), file_index, i)
             {
@@ -309,7 +305,14 @@ fn read_faces(file: &mut File, file_index: usize, out: &mut Vec<FaceEntry>) {
             out.push(face);
         }
     } else if head.first() == Some(&0x80) || head.starts_with(b"%!") {
-        let Some(prefix) = read_at(file, 0, TYPE1_PREFIX) else {
+        // The cleartext part: a PFB's first segment, or a PFA's whole text.
+        let cleartext = match head.get(..6) {
+            Some([0x80, 1, len @ ..]) => {
+                6 + u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize
+            }
+            _ => usize::MAX,
+        };
+        let Some(prefix) = read_at(file, 0, cleartext) else {
             return;
         };
         let header = Type1Header::parse(&prefix);
@@ -343,7 +346,7 @@ fn read_sfnt_face(
     index: u32,
 ) -> Option<FaceEntry> {
     let header = read_at(file, offset, 12)?;
-    let num_tables = read_u16(&header, 4)?.min(512);
+    let num_tables = read_u16(&header, 4)?;
     let dir = read_at(file, offset + 12, usize::from(num_tables) * 16)?;
     let table = |tag: &[u8; 4]| -> Option<(u64, usize)> {
         (0..usize::from(num_tables)).find_map(|i| {
@@ -357,7 +360,7 @@ fn read_sfnt_face(
         })
     };
     let (name_off, name_len) = table(b"name")?;
-    let name = read_at(file, name_off, name_len.min(MAX_NAME_TABLE))?;
+    let name = read_at(file, name_off, name_len)?;
     let os2 = table(b"OS/2").and_then(|(o, l)| read_at(file, o, l.min(96)));
     let mac_style = table(b"head")
         .and_then(|(o, _)| read_at(file, o + 44, 2))

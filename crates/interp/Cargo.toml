@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "PDF content-stream interpreter: graphics state, fonts, colour, shadings, images, optional content, annotation appearances, reported to a Device"
 
 [dependencies]
+pdf-host = { workspace = true }
 pdf-core = { workspace = true }
 pdf-font = { workspace = true }
 pdf-codec = { workspace = true }

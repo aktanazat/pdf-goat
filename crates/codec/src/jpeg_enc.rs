@@ -33,7 +33,7 @@ pub fn encode_jpeg(
     quality: u8,
     dpi: Option<(f64, f64)>,
 ) -> Result<Vec<u8>> {
-    check_dimensions(CODEC, width, height)?;
+    check_dimensions(CODEC, width, height, 32)?;
     let (w, h) = match (u16::try_from(width), u16::try_from(height)) {
         (Ok(w), Ok(h)) => (w, h),
         _ => {

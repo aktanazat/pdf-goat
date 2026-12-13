@@ -76,8 +76,22 @@ pub(crate) fn decode(
         }
     };
 
+    let mut stalls = crate::limits::Stalls::default();
+    let mut decoded_before = None;
     while ctx.symbols_decoded_count < num_new_symbols {
-        crate::limits::step()?;
+        // A height class that decoded no symbol made no progress.
+        let progressed = decoded_before != Some(ctx.symbols_decoded_count);
+        decoded_before = Some(ctx.symbols_decoded_count);
+        if !ctx.header.flags.use_huffman {
+            let (a_ctx, height) = (&ctx.a_ctx, ctx.height_class_height);
+            stalls.note(progressed, a_ctx.decoder.exhausted(), |state| {
+                use core::hash::Hash;
+                a_ctx.decoder.hash_state(state);
+                a_ctx.height_class_delta_decoder.hash_state(state);
+                a_ctx.symbol_width_delta_decoder.hash_state(state);
+                height.hash(state);
+            })?;
+        }
         let height_class_delta =
             read_height_class_delta(&mut ctx)?.ok_or(SymbolError::UnexpectedOob)?;
 
@@ -94,7 +108,6 @@ pub(crate) fn decode(
         // "If the result of this decoding is OOB then all the symbols
         // in this height class have been decoded."
         while let Some(width_delta) = read_symbol_width_delta(&mut ctx)? {
-            crate::limits::step()?;
             // Prevent infinite loop for invalid files.
             if ctx.symbols_decoded_count >= num_new_symbols {
                 bail!(SymbolError::TooManySymbols);
@@ -671,7 +684,7 @@ fn decode_height_class_collective_bitmap(ctx: &mut SymbolDecodeContext<'_>) -> R
 fn export_symbols(ctx: &mut SymbolDecodeContext<'_>) -> Result<Vec<Bitmap>> {
     let total_symbols = ctx.total_symbols();
 
-    let mut read_run_length = || -> Result<u32> {
+    fn read_run_length(ctx: &mut SymbolDecodeContext<'_>) -> Result<u32> {
         let value = if ctx.header.flags.use_huffman {
             ctx.h_ctx
                 .export_run_length_table
@@ -684,14 +697,27 @@ fn export_symbols(ctx: &mut SymbolDecodeContext<'_>) -> Result<Vec<Bitmap>> {
         .ok_or(HuffmanError::UnexpectedOob)?;
 
         u32::try_from(value).map_err(|_| HuffmanError::InvalidCode.into())
-    };
+    }
     let mut exported = Vec::with_capacity(ctx.header.num_exported_symbols as usize);
     let mut index: u32 = 0;
     let mut should_export = false;
+    let mut stalls = crate::limits::Stalls::default();
+    let mut index_before = None;
 
     while index < total_symbols {
-        crate::limits::step()?;
-        let run_length = read_run_length()?;
+        // A run of no symbols made no progress.
+        let progressed = index_before != Some(index);
+        index_before = Some(index);
+        if !ctx.header.flags.use_huffman {
+            let a_ctx = &ctx.a_ctx;
+            stalls.note(progressed, a_ctx.decoder.exhausted(), |state| {
+                use core::hash::Hash;
+                a_ctx.decoder.hash_state(state);
+                a_ctx.export_run_length_decoder.hash_state(state);
+                should_export.hash(state);
+            })?;
+        }
+        let run_length = read_run_length(ctx)?;
 
         let end_index = index.checked_add(run_length).ok_or(OverflowError::Index)?;
         if end_index > total_symbols {

@@ -12,13 +12,10 @@ pub(crate) const CHARSTRING_KEY: u16 = 4330;
 pub(crate) const C1: u16 = 52845;
 pub(crate) const C2: u16 = 22719;
 
-/// Most subroutines accepted in `/Subrs`.
-const MAX_SUBRS: usize = 65_536;
-/// Most glyphs accepted in `/CharStrings`.
+/// Most glyphs in `/CharStrings`: glyph ids are 16-bit.
 const MAX_GLYPHS: usize = 65_535;
+/// Operand stack depth: the format allows 24; a few fonts overrun it.
 const MAX_STACK: usize = 64;
-const MAX_SUBR_DEPTH: u32 = 16;
-const MAX_WORK: u32 = 1_000_000;
 
 /// Decrypts eexec or charstring data with key `r`, dropping the first `skip` plain bytes.
 pub(crate) fn decrypt(data: &[u8], mut r: u16, skip: usize) -> Vec<u8> {
@@ -158,7 +155,8 @@ pub(crate) struct Type1 {
     pub(crate) header: Type1Header,
     glyphs: Vec<(String, Vec<u8>)>,
     by_name: HashMap<String, u16>,
-    subrs: Vec<Option<Vec<u8>>>,
+    /// Subroutines by number; numbers can be sparse.
+    subrs: HashMap<usize, Vec<u8>>,
 }
 
 impl Type1Header {
@@ -270,7 +268,7 @@ impl Type1 {
             header: Type1Header::parse(&clear),
             glyphs: Vec::new(),
             by_name: HashMap::new(),
-            subrs: Vec::new(),
+            subrs: HashMap::new(),
         };
         font.parse_private(&private)?;
         if font.glyphs.is_empty() {
@@ -297,9 +295,7 @@ impl Type1 {
                         let Some(bytes) = lx.raw(len) else { break };
                         match prev2 {
                             Token::Int(index) => {
-                                if let Ok(i) = usize::try_from(*index)
-                                    && i < MAX_SUBRS
-                                {
+                                if let Ok(i) = usize::try_from(*index) {
                                     raw_subrs.push((i, bytes));
                                 }
                             }
@@ -341,10 +337,8 @@ impl Type1 {
                 decrypt(b, CHARSTRING_KEY, len_iv as usize)
             }
         };
-        let max_subr = raw_subrs.iter().map(|(i, _)| *i + 1).max().unwrap_or(0);
-        self.subrs = vec![None; max_subr];
         for (i, bytes) in raw_subrs {
-            self.subrs[i] = Some(skip(bytes));
+            self.subrs.insert(i, skip(bytes));
         }
         // .notdef goes first so that glyph 0 is the notdef glyph.
         if let Some(p) = raw_glyphs.iter().position(|(n, _)| n == ".notdef") {
@@ -394,9 +388,9 @@ impl Type1 {
             width: 0.0,
             flex: None,
             seac: None,
-            work: 0,
+            calls: Vec::new(),
         };
-        m.exec(code, 0)?;
+        m.exec(code)?;
         let width = m.width;
         let mut outline = m.b.finish()?;
         if let Some(s) = m.seac
@@ -459,7 +453,8 @@ struct Machine<'a> {
     width: f64,
     flex: Option<Vec<(f64, f64)>>,
     seac: Option<SeacArgs>,
-    work: u32,
+    /// The subroutines running, outermost first: calling one of them again would never end.
+    calls: Vec<usize>,
 }
 
 enum Flow {
@@ -522,13 +517,9 @@ impl Machine<'_> {
         )
     }
 
-    fn exec(&mut self, code: &[u8], depth: u32) -> Result<Flow> {
+    fn exec(&mut self, code: &[u8]) -> Result<Flow> {
         let mut i = 0usize;
         while i < code.len() {
-            self.work += 1;
-            if self.work > MAX_WORK {
-                return Err(FontError::LimitExceeded("Type 1 charstring work"));
-            }
             let v = code[i];
             i += 1;
             let next = |i: &mut usize| -> Result<u8> {
@@ -578,17 +569,25 @@ impl Machine<'_> {
                     self.b.close()?;
                 }
                 10 => {
-                    if depth >= MAX_SUBR_DEPTH {
-                        return Err(FontError::LimitExceeded("Type 1 subroutine depth"));
-                    }
-                    let n = self.pop()?;
+                    let n = usize::try_from(self.pop()? as i64)
+                        .map_err(|_| FontError::Malformed("Type 1 subroutine index"))?;
                     let font = self.font;
-                    let subr = usize::try_from(n as i64)
-                        .ok()
-                        .and_then(|n| font.subrs.get(n))
-                        .and_then(|s| s.as_deref())
+                    let subr = font
+                        .subrs
+                        .get(&n)
                         .ok_or(FontError::Malformed("Type 1 subroutine index"))?;
-                    if let Flow::End = self.exec(subr, depth + 1)? {
+                    if self.calls.contains(&n) {
+                        return Err(FontError::Malformed("Type 1 subroutine calls itself"));
+                    }
+                    pdf_host::stack::check().map_err(|_| {
+                        FontError::LimitExceeded(
+                            "Type 1 subroutines nested deeper than the stack holds",
+                        )
+                    })?;
+                    self.calls.push(n);
+                    let flow = self.exec(subr);
+                    self.calls.pop();
+                    if let Flow::End = flow? {
                         return Ok(Flow::End);
                     }
                 }

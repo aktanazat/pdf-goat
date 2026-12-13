@@ -216,12 +216,76 @@ fn missing_glyf_table_is_not_an_empty_outline() {
 }
 
 #[test]
-fn composite_cycles_report_a_limit_error() {
+fn composite_cycles_are_malformed() {
     let font = font(&[composite(0, 0x0200, [0, 0, 100, 100])], &[0]);
-    assert!(matches!(
+    assert_eq!(
         font.glyph_bounds(0),
-        Err(FontError::LimitExceeded("composite glyph depth"))
-    ));
+        Err(FontError::Malformed("composite glyph contains itself"))
+    );
+}
+
+#[test]
+fn composites_nest_deeper_than_sixteen_levels() {
+    // Forty levels, each placing the one below 20 units right and 30 up: deeper than the
+    // sixteen levels composites used to be cut at.
+    let mut glyphs = vec![rectangle()];
+    glyphs.extend((0..40).map(|child| composite(child, 0, [0, 0, 0, 0])));
+    let font = font(&glyphs, &vec![0; glyphs.len()]);
+    let bounds = font.glyph_bounds(40).expect("loads").expect("has points");
+    assert_eq!(
+        (bounds.x_max - bounds.x_min, bounds.y_max - bounds.y_min),
+        (400.0, 600.0)
+    );
+}
+
+#[test]
+fn a_composite_of_twenty_thousand_components_loads() {
+    // More components than the 16,384 one glyph used to be cut at, all the same glyph.
+    const COUNT: usize = 20_000;
+    let mut glyph = header(-1, [0, 0, 0, 0]);
+    for i in 0..COUNT {
+        let more = if i + 1 < COUNT { 0x0020 } else { 0 };
+        glyph.extend_from_slice(&(more | 3u16).to_be_bytes());
+        glyph.extend_from_slice(&0u16.to_be_bytes());
+        glyph.extend_from_slice(&(i as i16 % 100).to_be_bytes());
+        glyph.extend_from_slice(&0i16.to_be_bytes());
+    }
+    let font = font(&[rectangle(), glyph], &[0, 0]);
+    let bounds = font.glyph_bounds(1).expect("loads").expect("has points");
+    assert_eq!(bounds.x_max - bounds.x_min, 400.0 + 99.0);
+}
+
+#[test]
+fn a_font_of_six_hundred_tables_parses() {
+    // More tables than the 512 a directory was cut at, the extra ones empty.
+    let mut tables = font_tables(&[rectangle()], &[100]);
+    for index in 0..600_u16 {
+        let [a, b] = index.to_be_bytes();
+        tables.push(([b'x', b'x', a, b], Vec::new()));
+    }
+    let font = Font::parse(sfnt(tables)).expect("parses");
+    assert!(font.glyph_bounds(0).expect("loads").is_some());
+}
+
+#[test]
+fn a_glyph_of_more_than_a_million_points_loads() {
+    // 10,000 copies of a glyph of 128 points: more points, and segments, than the 2^20 one
+    // glyph was cut at.
+    let points: Vec<(i16, i16, bool)> =
+        (0..128).map(|i| (i % 64 * 10, i / 64 * 10, true)).collect();
+    let many = simple(&points, [0, 0, 630, 10]);
+    const COUNT: usize = 10_000;
+    let mut glyph = header(-1, [0, 0, 0, 0]);
+    for i in 0..COUNT {
+        let more = if i + 1 < COUNT { 0x0020 } else { 0 };
+        glyph.extend_from_slice(&(more | 3u16).to_be_bytes());
+        glyph.extend_from_slice(&0u16.to_be_bytes());
+        glyph.extend_from_slice(&0i16.to_be_bytes());
+        glyph.extend_from_slice(&(i as i16 % 7).to_be_bytes());
+    }
+    let font = font(&[many, glyph], &[0, 0]);
+    let bounds = font.glyph_bounds(1).expect("loads").expect("has points");
+    assert_eq!(bounds.y_max - bounds.y_min, 10.0 + 6.0);
 }
 
 fn cff() -> Font {

@@ -4,8 +4,8 @@
 //! Opaque page destinations retain alpha 255 rather than MuPDF RGBA's 254.
 
 use pdf_raster::{
-    BlendMode, Canvas, Color, Composite, Filter, Image, ImageFormat, ImageOptions, IntRect,
-    MAX_GROUP_DEPTH, Mask, MaskImage, Paint, Pixmap, RasterError, Rect, Transform,
+    BlendMode, Canvas, Color, Composite, Filter, Image, ImageFormat, ImageOptions, IntRect, Mask,
+    MaskImage, Paint, Pixmap, RasterError, Rect, Transform,
 };
 
 const ID: Transform = Transform::IDENTITY;
@@ -324,44 +324,55 @@ fn stencil_holes_are_shape_but_image_alpha_is_opacity_unless_ais() {
 }
 
 #[test]
-fn failed_begin_preserves_pixels_clips_depth_and_next_drawing_target() {
+fn groups_nest_as_deep_as_memory_holds_them_and_keep_their_entry_clip() {
+    // A hundred levels: deeper than the 64 groups a canvas used to be cut at.
+    const DEPTH: usize = 100;
     let mut canvas = Canvas::new(2, 1).unwrap();
     canvas.clear(Color::WHITE);
     canvas.push_clip_rect(Rect::new(0.5, 0.0, 2.0, 1.0), &ID);
-    for _ in 0..MAX_GROUP_DEPTH {
+    let depth = canvas.clip_depth();
+    let clip = canvas.clip_bounds();
+    for _ in 0..DEPTH {
         canvas.push_group().unwrap();
     }
+    assert_eq!(canvas.group_depth(), DEPTH);
     fill(&mut canvas, 1.0, 2.0, &Paint::solid(Color::BLACK));
-    let before = canvas.pixmap().clone();
-    let clip = canvas.clip_bounds();
-    let depth = canvas.clip_depth();
-    let error = RasterError::GroupDepthLimit {
-        limit: MAX_GROUP_DEPTH,
-    };
-    assert_eq!(canvas.begin_group(false, true), Err(error.clone()));
-    assert_eq!(canvas.push_group(), Err(error));
-    assert_eq!(canvas.group_depth(), MAX_GROUP_DEPTH);
-    assert_eq!(canvas.clip_depth(), depth);
-    assert_eq!(canvas.clip_bounds(), clip);
-    assert_eq!(canvas.pixmap(), &before);
     // Group contents cannot accidentally pop or restore past the entry clip.
     assert!(!canvas.pop_clip());
     canvas.restore_clip_depth(0);
     assert_eq!(canvas.clip_depth(), depth);
+    assert_eq!(canvas.clip_bounds(), clip);
     fill(&mut canvas, 0.0, 1.0, &Paint::solid(RED));
-    for _ in 0..MAX_GROUP_DEPTH {
+    for _ in 0..DEPTH {
         assert!(canvas.pop_group(&Composite::default()));
     }
     assert!(!canvas.pop_group(&Composite::default()));
-    // Freed layer storage permits another real group, rather than leaving the
-    // canvas in a sticky failed or flattened state.
-    canvas.begin_group(false, true).unwrap();
-    canvas.pop_group(&Composite::default());
     // Analytic half clip is byte 128: source C(255,E(128))=128;
     // the destination retains C(255,E(127))=126, giving red 254.
     assert_eq!(
         pixels(&canvas.finish()),
         [[254, 126, 126, 255], [0, 0, 0, 255]]
+    );
+}
+
+#[test]
+fn a_buffer_wider_than_65536_pixels_is_drawn_on() {
+    // Wider than the 65,536 pixels a buffer used to be cut at, within the rasterizer's reach.
+    let mut canvas = Canvas::new(70_000, 1).unwrap();
+    fill(&mut canvas, 69_998.0, 70_000.0, &Paint::solid(RED));
+    let row = canvas.finish();
+    assert_eq!(&row.data()[69_998 * 4..], [255, 0, 0, 255, 255, 0, 0, 255]);
+}
+
+#[test]
+fn a_buffer_bigger_than_the_memory_available_fails_saying_how_much_it_needs() {
+    // 4 TiB of pixels: no machine this runs on has them.
+    let error = Pixmap::new(1 << 20, 1 << 20).expect_err("a bomb");
+    assert!(matches!(error, RasterError::Memory(_)), "{error}");
+    let text = error.to_string();
+    assert!(
+        text.contains("needs 4.0 TiB of memory") && text.contains("available"),
+        "{text}"
     );
 }
 

@@ -15,8 +15,7 @@
 //! again when its folder is gone.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,12 +33,6 @@ const MODEL_CACHE: &str = "com.apple.e5rt.e5bundlecache";
 const WIDTH: &[u8] = b"main_";
 /// Start of the name of a width's compiled function; the width follows.
 const FUNCTION: &[u8] = b"main_ane_";
-/// Folders deep below a model's folder that a descriptor is looked for.
-const MAX_DEPTH: usize = 4;
-/// Entries one check looks at, over the whole cache.
-const MAX_ENTRIES: usize = 4096;
-/// Bytes read of one descriptor; one runs to tens of kilobytes.
-const MAX_DESCRIPTOR: u64 = 1 << 20;
 
 /// [`repair`] on this program's own cache, into the temporary folder.
 pub(crate) fn repair_own() -> ModelRepair {
@@ -99,11 +92,10 @@ fn repair(cache: &Path, aside: &Path, tag: &str) -> ModelRepair {
 /// The model folders of `cache`, `<build>/<model>`, holding a descriptor
 /// that lost a function.
 fn damaged(cache: &Path) -> Vec<PathBuf> {
-    let mut budget = MAX_ENTRIES;
     let mut found = Vec::new();
-    for build in folders(cache, &mut budget) {
-        for model in folders(&build, &mut budget) {
-            if holds_damaged_descriptor(&model, &mut budget) {
+    for build in folders(cache) {
+        for model in folders(&build) {
+            if holds_damaged_descriptor(&model) {
                 found.push(model);
             }
         }
@@ -117,44 +109,33 @@ fn name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// The folders directly in `dir`, symbolic links left out, each entry
-/// looked at spending one of `budget`.
-fn folders(dir: &Path, budget: &mut usize) -> Vec<PathBuf> {
+/// The folders directly in `dir`, symbolic links left out.
+fn folders(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        if *budget == 0 {
-            break;
-        }
-        *budget -= 1;
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            found.push(entry.path());
-        }
-    }
-    found
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
 }
 
-/// Whether a descriptor at most [`MAX_DEPTH`] folders below `model` lost a
-/// function. Symbolic links are not followed.
-fn holds_damaged_descriptor(model: &Path, budget: &mut usize) -> bool {
-    let mut pending = vec![(model.to_path_buf(), 0)];
-    while let Some((dir, depth)) = pending.pop() {
+/// Whether a descriptor anywhere below `model` lost a function. Symbolic links are not
+/// followed, so the walk ends.
+fn holds_damaged_descriptor(model: &Path) -> bool {
+    let mut pending = vec![model.to_path_buf()];
+    while let Some(dir) = pending.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            if *budget == 0 {
-                return false;
-            }
-            *budget -= 1;
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
             let path = entry.path();
-            if kind.is_dir() && depth < MAX_DEPTH {
-                pending.push((path, depth + 1));
+            if kind.is_dir() {
+                pending.push(path);
             } else if kind.is_file()
                 && path.extension().is_some_and(|extension| extension == "e5")
                 && descriptor_damaged(&path)
@@ -167,11 +148,7 @@ fn holds_damaged_descriptor(model: &Path, budget: &mut usize) -> bool {
 }
 
 fn descriptor_damaged(path: &Path) -> bool {
-    let mut descriptor = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(MAX_DESCRIPTOR).read_to_end(&mut descriptor))
-        .is_ok()
-        && lost_a_function(&descriptor)
+    fs::read(path).is_ok_and(|descriptor| lost_a_function(&descriptor))
 }
 
 /// Whether `descriptor`, read as runs of printable bytes, names one

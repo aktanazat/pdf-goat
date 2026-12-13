@@ -70,7 +70,10 @@ const MODEL_FILE: &PinnedFile = &MODEL_FILES[0];
 const TOKENIZER_FILE: &PinnedFile = &MODEL_FILES[1];
 
 const UNKNOWN_TOKEN: &str = "[UNK]";
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a download may go without progress before it fails: resolving the host,
+/// connecting, and each read or write of the connection must finish within it. A download
+/// that keeps receiving bytes runs as long as it takes.
+const STALL: Duration = Duration::from_secs(120);
 const CHUNK: usize = 1 << 20;
 
 /// A meaning search or model setup could not run. The message is written for
@@ -412,10 +415,10 @@ pub fn install(
         MeaningError::new(format!("could not create {}: {error}", directory.display()))
     })?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_resolve(Some(DOWNLOAD_TIMEOUT))
-        .timeout_connect(Some(DOWNLOAD_TIMEOUT))
-        .timeout_send_request(Some(DOWNLOAD_TIMEOUT))
-        .timeout_recv_response(Some(DOWNLOAD_TIMEOUT))
+        .timeout_resolve(Some(STALL))
+        .timeout_connect(Some(STALL))
+        .timeout_per_read(Some(STALL))
+        .timeout_per_write(Some(STALL))
         .build()
         .into();
     let agent_name = user_agent();

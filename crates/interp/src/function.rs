@@ -2,18 +2,12 @@
 //! inputs clipped to /Domain, outputs clipped to /Range, sampled functions
 //! interpolated linearly whatever their /Order.
 
-use pdf_core::{Document, Object};
+use pdf_core::{Document, ObjRef, Object};
 
 /// Most inputs or outputs a function may declare.
 const MAX_COMPONENTS: usize = 32;
-/// Bound on the samples of one type 0 function.
-const MAX_SAMPLES: usize = 1 << 24;
-/// Nesting bound for stitching functions.
-const MAX_DEPTH: usize = 8;
 /// Operand stack depth of the PostScript calculator (ISO 32000 says 100).
 const PS_STACK: usize = 100;
-/// Bound on the parsed program of one type 4 function.
-const MAX_PS_OPS: usize = 1 << 16;
 
 #[derive(Debug)]
 pub(crate) struct Function {
@@ -44,7 +38,7 @@ impl Function {
     /// Loads a function object (dictionary or stream); `None` when it is
     /// malformed.
     pub(crate) fn load(doc: &Document, object: &Object) -> Option<Function> {
-        load(doc, object, 0)
+        load(doc, object, &mut Vec::new())
     }
 
     /// Evaluates at `input`, writing up to `out.len()` outputs (missing
@@ -80,7 +74,10 @@ impl Function {
                 let high = if k == bounds.len() { d1 } else { bounds[k] };
                 let [e0, e1] = encode[k];
                 let u = interpolate(t, low, high, e0, e1);
-                functions[k].eval(&[u], out);
+                // Loading nested the functions within the stack; past it, outputs stay 0.
+                if pdf_host::stack::check().is_ok() {
+                    functions[k].eval(&[u], out);
+                }
             }
             Kind::PostScript { code } => {
                 let mut stack = PsStack::default();
@@ -121,10 +118,26 @@ fn interpolate(x: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
     y0 + (x - x0) * (y1 - y0) / (x1 - x0)
 }
 
-fn load(doc: &Document, object: &Object, depth: usize) -> Option<Function> {
-    if depth > MAX_DEPTH {
+/// `chain` holds the functions loading now, outermost first: a stitching function that
+/// contains itself is invalid, and one nested deeper than the stack holds is not loaded.
+fn load(doc: &Document, object: &Object, chain: &mut Vec<ObjRef>) -> Option<Function> {
+    pdf_host::stack::check().ok()?;
+    let id = match object {
+        Object::Reference(id) => Some(*id),
+        _ => None,
+    };
+    if id.is_some_and(|id| chain.contains(&id)) {
         return None;
     }
+    chain.extend(id);
+    let function = load_new(doc, object, chain);
+    if id.is_some() {
+        chain.pop();
+    }
+    function
+}
+
+fn load_new(doc: &Document, object: &Object, chain: &mut Vec<ObjRef>) -> Option<Function> {
     let resolved = doc.resolve(object).ok()?;
     let (dict, stream) = match &resolved {
         Object::Dict(dict) => (dict, None),
@@ -180,7 +193,7 @@ fn load(doc: &Document, object: &Object, depth: usize) -> Option<Function> {
             let outputs = range.len();
             let mut total = outputs;
             for &s in &size {
-                total = total.checked_mul(s).filter(|&t| t <= MAX_SAMPLES)?;
+                total = total.checked_mul(s)?;
             }
             let encode = number_pairs(b"Encode")
                 .filter(|e| e.len() == size.len())
@@ -209,12 +222,12 @@ fn load(doc: &Document, object: &Object, depth: usize) -> Option<Function> {
         }
         3 => {
             let items = doc.resolve_array(dict.get(b"Functions")?).ok()??;
-            if items.is_empty() || items.len() > 1024 {
+            if items.is_empty() {
                 return None;
             }
             let mut functions = Vec::with_capacity(items.len());
             for item in &items {
-                functions.push(load(doc, item, depth + 1)?);
+                functions.push(load(doc, item, chain)?);
             }
             let mut bounds = numbers(b"Bounds").unwrap_or_default();
             bounds.truncate(functions.len() - 1);
@@ -245,9 +258,11 @@ fn load(doc: &Document, object: &Object, depth: usize) -> Option<Function> {
     })
 }
 
-/// Samples normalised to 0..=1 (divided by 2^bps - 1); short data reads 0.
+/// Samples normalised to 0..=1 (divided by 2^bps - 1). Only the samples the data holds are
+/// stored: evaluation reads the ones past them as 0, however many the function declares.
 fn read_samples(data: &[u8], bps: u32, count: usize) -> Vec<f64> {
     let max = ((1u64 << bps) - 1) as f64;
+    let count = count.min(data.len().saturating_mul(8) / bps as usize);
     let mut out = Vec::with_capacity(count);
     let mut bit = 0usize;
     for _ in 0..count {
@@ -447,7 +462,7 @@ fn parse_ps(data: &[u8]) -> Option<Vec<PsOp>> {
     }
     pos += 1;
     let mut code = Vec::new();
-    parse_block(data, &mut pos, &mut code, 0)?;
+    parse_block(data, &mut pos, &mut code)?;
     Some(code)
 }
 
@@ -468,17 +483,13 @@ fn skip_ws(data: &[u8], pos: &mut usize) {
     }
 }
 
-/// Parses until the matching `}`; nested blocks become If/IfElse ops.
-fn parse_block(data: &[u8], pos: &mut usize, code: &mut Vec<PsOp>, depth: usize) -> Option<()> {
-    if depth > 64 {
-        return None;
-    }
+/// Parses until the matching `}`; nested blocks become If/IfElse ops. A program nested
+/// deeper than the stack holds is invalid.
+fn parse_block(data: &[u8], pos: &mut usize, code: &mut Vec<PsOp>) -> Option<()> {
+    pdf_host::stack::check().ok()?;
     // Blocks parsed but not yet claimed by if/ifelse: (start, end) in `code`.
     let mut pending: Vec<Vec<PsOp>> = Vec::new();
     loop {
-        if code.len() > MAX_PS_OPS {
-            return None;
-        }
         skip_ws(data, pos);
         let &b = data.get(*pos)?;
         match b {
@@ -489,7 +500,7 @@ fn parse_block(data: &[u8], pos: &mut usize, code: &mut Vec<PsOp>, depth: usize)
             b'{' => {
                 *pos += 1;
                 let mut inner = Vec::new();
-                parse_block(data, pos, &mut inner, depth + 1)?;
+                parse_block(data, pos, &mut inner)?;
                 pending.push(inner);
             }
             _ => {
@@ -607,6 +618,10 @@ fn run_ps(code: &[PsOp], stack: &mut PsStack, start: usize) {
 }
 
 fn run_range(code: &[PsOp], stack: &mut PsStack, start: usize, end: usize) {
+    // Parsing nested the blocks within the stack; running stops where it would not.
+    if pdf_host::stack::check().is_err() {
+        return;
+    }
     let mut pc = start;
     while pc < end.min(code.len()) {
         match code[pc] {

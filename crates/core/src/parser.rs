@@ -1,6 +1,6 @@
-//! Objects from tokens (ISO 32000-2 7.3): direct objects with a nesting
-//! bound, indirect objects `N G obj ... endobj`, stream data with `/Length`
-//! recovery, and object streams.
+//! Objects from tokens (ISO 32000-2 7.3): direct objects nested as deep as the thread's stack
+//! holds, indirect objects `N G obj ... endobj`, stream data with `/Length` recovery, and object
+//! streams.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -8,9 +8,6 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::lexer::{Lexer, Token, find, is_whitespace};
 use crate::object::{Dict, ObjRef, Object, Stream};
-
-/// Deepest nesting of arrays and dictionaries the parser accepts.
-pub(crate) const MAX_DEPTH: usize = 256;
 
 /// Keywords that end any open array or dictionary: the object around them
 /// is malformed and the rest of the file must stay readable.
@@ -62,32 +59,32 @@ impl<'a> Parser<'a> {
 
     /// One direct object.
     pub(crate) fn parse_object(&mut self) -> Result<Object> {
-        self.object(0)
+        self.object()
     }
 
     /// The object that starts with `token`, already read from `start`.
     pub(crate) fn object_from_token(&mut self, token: Token<'a>, start: usize) -> Result<Object> {
-        self.token_object(token, start, 0)
+        self.token_object(token, start)
     }
 
-    fn object(&mut self, depth: usize) -> Result<Object> {
+    fn object(&mut self) -> Result<Object> {
         self.lex.skip_whitespace();
         let start = self.lex.pos();
         let Some(token) = self.lex.next_token() else {
             return Err(Error::syntax(start, "unexpected end of data"));
         };
-        self.token_object(token, start, depth)
+        self.token_object(token, start)
     }
 
-    fn token_object(&mut self, token: Token<'a>, start: usize, depth: usize) -> Result<Object> {
+    fn token_object(&mut self, token: Token<'a>, start: usize) -> Result<Object> {
         match token {
             Token::Integer(value) if self.refs => Ok(self.integer_or_reference(value)),
             Token::Integer(value) => Ok(Object::Integer(value)),
             Token::Real(value) => Ok(Object::Real(value)),
             Token::String(string) => Ok(Object::String(string)),
             Token::Name(name) => Ok(Object::Name(name)),
-            Token::ArrayOpen => self.array(start, depth + 1).map(Object::Array),
-            Token::DictOpen => self.dict(start, depth + 1).map(Object::Dict),
+            Token::ArrayOpen => self.array(start).map(Object::Array),
+            Token::DictOpen => self.dict(start).map(Object::Dict),
             Token::Keyword(b"true") => Ok(Object::Bool(true)),
             Token::Keyword(b"false") => Ok(Object::Bool(false)),
             Token::Keyword(b"null") => Ok(Object::Null),
@@ -117,17 +114,13 @@ impl<'a> Parser<'a> {
         Object::Integer(value)
     }
 
-    fn check_depth(&self, start: usize, depth: usize) -> Result<()> {
-        if depth > MAX_DEPTH {
-            return Err(Error::LimitExceeded(format!(
-                "objects nested deeper than {MAX_DEPTH} levels at byte {start}"
-            )));
-        }
-        Ok(())
+    /// Fails when one more array or dictionary would nest deeper than the stack holds.
+    fn nest(start: usize) -> Result<()> {
+        pdf_host::stack::check().map_err(|_| Error::nesting(&format!("objects at byte {start}")))
     }
 
-    fn array(&mut self, start: usize, depth: usize) -> Result<Vec<Object>> {
-        self.check_depth(start, depth)?;
+    fn array(&mut self, start: usize) -> Result<Vec<Object>> {
+        Self::nest(start)?;
         let mut items = Vec::new();
         loop {
             self.lex.skip_whitespace();
@@ -142,17 +135,17 @@ impl<'a> Parser<'a> {
                     return Ok(items);
                 }
                 Token::Keyword(b"true" | b"false" | b"null") => {
-                    items.push(self.token_object(token, item_start, depth)?)
+                    items.push(self.token_object(token, item_start)?)
                 }
                 // Stray `>>`, braces, and unknown keywords are skipped.
                 Token::Keyword(_) | Token::DictClose | Token::BraceOpen | Token::BraceClose => {}
-                token => items.push(self.token_object(token, item_start, depth)?),
+                token => items.push(self.token_object(token, item_start)?),
             }
         }
     }
 
-    fn dict(&mut self, start: usize, depth: usize) -> Result<Dict> {
-        self.check_depth(start, depth)?;
+    fn dict(&mut self, start: usize) -> Result<Dict> {
+        Self::nest(start)?;
         let mut dict = Dict::new();
         loop {
             self.lex.skip_whitespace();
@@ -169,7 +162,7 @@ impl<'a> Parser<'a> {
                 Token::Name(name) => name,
                 // A value where a key belongs: skip it.
                 Token::ArrayOpen | Token::DictOpen => {
-                    self.token_object(token, key_start, depth)?;
+                    self.token_object(token, key_start)?;
                     continue;
                 }
                 _ => continue,
@@ -193,7 +186,7 @@ impl<'a> Parser<'a> {
                     dict.insert(key, Object::Null);
                 }
                 token => {
-                    let value = self.token_object(token, value_start, depth)?;
+                    let value = self.token_object(token, value_start)?;
                     dict.insert(key, value);
                 }
             }

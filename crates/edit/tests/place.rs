@@ -137,7 +137,7 @@ fn installed_and_file_fonts_are_embedded_and_read_back() {
                 "--font",
                 font,
                 "-o",
-                &dir.join("out.pdf").to_string_lossy(),
+                &fresh_out(dir),
             ],
         )
         .expect("add text");
@@ -497,8 +497,13 @@ fn blank_pdf(dir: &Path, pages: usize) -> String {
     save(dir, "form.pdf", &builder)
 }
 
-fn out_arg(dir: &Path, name: &str) -> String {
-    dir.join(name).to_string_lossy().into_owned()
+/// A path in `dir` nothing has yet: outputs are always new files.
+fn fresh_out(dir: &Path) -> String {
+    (0..)
+        .map(|n| dir.join(format!("out-{n}.pdf")))
+        .find(|path| !path.exists())
+        .map(|path| path.to_string_lossy().into_owned())
+        .expect("a free name")
 }
 
 #[test]
@@ -559,13 +564,13 @@ fn script_fonts_resolve_by_name_and_collection_faces_by_face() {
     let work = tempfile::tempdir().expect("temp dir");
     let dir = work.path();
     let source = blank_pdf(dir, 1);
-    let out = out_arg(dir, "out.pdf");
     for (font, face, name) in [
         ("Snell Roundhand", None, "SnellRoundhand"),
         ("Zapfino", None, "Zapfino"),
         (SNELL, Some("1"), "SnellRoundhand-Bold"),
         (SNELL, Some("snellroundhand-black"), "SnellRoundhand-Black"),
     ] {
+        let out = fresh_out(dir);
         let mut args = vec![
             "edit", "add-text", &source, "--text", "Jane", "--at", "40,150", "--font", font, "-o",
             &out,
@@ -596,7 +601,7 @@ fn script_fonts_resolve_by_name_and_collection_faces_by_face() {
             "--face",
             "Snell Roundhand Oblique",
             "-o",
-            &out,
+            &fresh_out(dir),
         ],
     )
     .expect_err("no such face");
@@ -746,8 +751,8 @@ fn fit_draws_at_the_largest_size_the_box_holds() {
     let work = tempfile::tempdir().expect("temp dir");
     let dir = work.path();
     let source = blank_pdf(dir, 1);
-    let out = out_arg(dir, "out.pdf");
     let fit = |text: &str, rect: &str, extra: &[&str]| {
+        let out = fresh_out(dir);
         let mut args = vec![
             "edit", "add-text", &source, "--text", text, "--fit", "--rect", rect, "-o", &out,
         ];
@@ -807,13 +812,13 @@ fn image_turns_counter_clockwise_fades_and_stretches_in_the_rect() {
     let work = tempfile::tempdir().expect("temp dir");
     let dir = work.path();
     let source = blank_pdf(dir, 1);
-    let out = out_arg(dir, "out.pdf");
     let jpeg = dir.join("photo.jpg");
     std::fs::write(&jpeg, two_tone_jpeg(None)).expect("write jpeg");
     let png = dir.join("signature.png");
     std::fs::write(&png, two_tone_png(false)).expect("write png");
     let place = |image: &Path, extra: &[&str]| {
         let image = image.to_string_lossy();
+        let out = fresh_out(dir);
         let mut args = vec!["edit", "add-image", &source, "--image", &image, "-o", &out];
         args.extend(extra);
         run(dir, &args).expect("add image")
@@ -874,7 +879,7 @@ fn adobe_cmyk_jpeg_gets_an_inverting_decode_and_plain_cmyk_none() {
                 "--rect",
                 "50,50,150,150",
                 "-o",
-                &out_arg(dir, "out.pdf"),
+                &fresh_out(dir),
             ],
         )
         .expect("add image");

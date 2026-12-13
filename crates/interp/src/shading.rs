@@ -13,8 +13,6 @@ use crate::image::ColorFamily;
 use pdf_core::{Dict, Document, Matrix, Object, Point, Rect};
 use std::sync::Arc;
 
-const MAX_TRIANGLES: usize = 1_000_000;
-const MAX_PATCHES: usize = 65_536;
 /// Grid divisions of a function-based shading (MuPDF's `FUNSEGS`).
 const FUNSEGS: usize = 256;
 /// How far axial and radial shadings extend (MuPDF's `HUGENUM`).
@@ -346,7 +344,8 @@ impl Shading {
                     4 => reader.triangles(&mut triangles),
                     5 => reader.lattice(
                         &mut triangles,
-                        d.get_i64(b"VerticesPerRow").unwrap_or(2).clamp(2, 65536) as usize,
+                        usize::try_from(d.get_i64(b"VerticesPerRow").unwrap_or(2).max(2))
+                            .unwrap_or(usize::MAX),
                     ),
                     6 => reader.patches(&mut patches, 12),
                     _ => reader.patches(&mut patches, 16),
@@ -1039,9 +1038,7 @@ impl<'a> MeshReader<'a> {
                 colors[0] = p.colors[flag as usize];
                 colors[1] = p.colors[(flag as usize + 1) % 4];
             }
-            if out.len() >= MAX_PATCHES {
-                return None;
-            }
+            grow(out)?;
             let patch = Patch { points, colors };
             out.push(patch.clone());
             previous = Some(patch);
@@ -1050,9 +1047,18 @@ impl<'a> MeshReader<'a> {
     }
 }
 fn add_triangle(out: &mut Vec<[MeshVertex; 3]>, tri: [MeshVertex; 3]) -> Option<()> {
-    if out.len() >= MAX_TRIANGLES {
-        return None;
-    }
+    grow(out)?;
     out.push(tri);
+    Some(())
+}
+
+/// Room for one more item: a mesh holds as many triangles or patches as its data gives,
+/// doubling while the memory available holds them. One it cannot hold is not drawn.
+fn grow<T>(out: &mut Vec<T>) -> Option<()> {
+    if out.len() == out.capacity() {
+        let more = out.capacity().max(16) * size_of::<T>();
+        pdf_host::memory::check(more as u64).ok()?;
+        out.reserve(out.capacity().max(16));
+    }
     Some(())
 }

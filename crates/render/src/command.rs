@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use goat_common::args::{int_value, many, optional, required};
 use goat_common::parse::{page_indices, parse_rect};
-use goat_common::paths::{self, AtomicOutput};
+use goat_common::paths;
 use goat_common::pool::{PageTask, map_pages};
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use pdf_core::{Document, Rect};
@@ -11,7 +11,7 @@ use pdf_interp::{Interpreter, page_transform, unrotated_transform};
 use pdf_raster::Pixmap;
 use serde_json::{Map, Value, json};
 
-use crate::budget::{BYTES_PER_PIXEL, Budget, DEFAULT_BYTES};
+use crate::budget::{BYTES_PER_PIXEL, Budget};
 use crate::{RenderOptions, area_size, render_area};
 
 pub(crate) fn register(registry: &mut Registry) {
@@ -202,9 +202,7 @@ fn save_image(
 }
 
 fn save_bytes(ctx: &Ctx, path: &Path, data: &[u8]) -> Result<(), GoatError> {
-    let output = AtomicOutput::new(ctx, path)?;
-    std::fs::write(output.partial(), data).map_err(|e| GoatError::os(&e, output.partial()))?;
-    output.commit()
+    paths::write_new(ctx, path, paths::Access::Default, data)
 }
 
 /// Opaque magenta, premultiplied.
@@ -305,7 +303,7 @@ fn render(args: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError>
         dpi: dpi as f64,
         clip,
         marks,
-        budget: Budget::new(DEFAULT_BYTES),
+        budget: Budget::of_available_memory(),
         ctx: ctx.clone(),
     };
     let outputs = map_pages(&task, &mut doc, &indices, &ctx.pool()?)?;
@@ -442,7 +440,7 @@ fn visual(args: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError>
         right,
         directory,
         dpi: *required::<i64>(args, "dpi")? as f64,
-        budget: Budget::new(DEFAULT_BYTES),
+        budget: Budget::of_available_memory(),
         ctx: ctx.clone(),
     };
     let mut docs = task.open()?;

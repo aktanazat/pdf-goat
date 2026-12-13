@@ -30,6 +30,7 @@ pbkdf2 = { version = "0.12.2", default-features = false, features = ["hmac"] }
 pdf-codec = { workspace = true }
 pdf-core = { workspace = true }
 pdf-font = { workspace = true }
+pdf-host = { workspace = true }
 pdf-edit = { workspace = true }
 pdf-interp = { workspace = true }
 pdf-inspect = { workspace = true }
@@ -46,7 +47,8 @@ sha2 = { version = "0.10.9", features = ["oid"] }
 sha3 = "0.10.8"
 signature = "2.2.0"
 spki = { version = "0.7.3", features = ["alloc"] }
-ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
+tempfile = "3.27.0"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 x509-cert = { version = "0.2.5", features = ["builder", "hazmat", "pem"] }
 x509-ocsp = { version = "0.2.1", features = ["builder", "std"] }
 
@@ -55,5 +57,4 @@ security-framework = { version = "3.7.0", default-features = false }
 
 [dev-dependencies]
 goat-fixtures = { workspace = true }
-tempfile = "3.27.0"
 pdf-text = { workspace = true }

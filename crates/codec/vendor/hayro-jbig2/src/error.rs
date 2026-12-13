@@ -116,8 +116,6 @@ pub enum SymbolError {
     Invalid,
     /// Strip delta multiplication overflowed.
     InvalidStripDelta,
-    /// Too many symbol instances in a text region.
-    TooManyInstances,
 }
 
 /// Arithmetic overflow errors.
@@ -127,10 +125,8 @@ pub enum OverflowError {
     BitmapDimension,
     /// Halftone grid dimension computation overflowed.
     GridDimension,
-    /// The bitmaps of one decode exceed the pixel budget.
-    PixelBudget,
-    /// Entropy-driven loops exceeded the per-decode operation budget.
-    DecodeBudget,
+    /// The bitmaps of one decode need more memory than is available.
+    Memory(pdf_host::memory::Shortfall),
     /// Placement coordinate computation overflowed.
     PlacementCoordinate,
     /// Reference offset computation overflowed.
@@ -165,8 +161,7 @@ impl fmt::Display for OverflowError {
             Self::ReferenceOffset => write!(f, "overflow in reference offset computation"),
             Self::Index => write!(f, "overflow in index computation"),
             Self::GridDimension => write!(f, "overflow in grid dimension computation"),
-            Self::PixelBudget => write!(f, "the bitmaps of this image exceed the pixel budget"),
-            Self::DecodeBudget => write!(f, "the image exceeds the decode operation budget"),
+            Self::Memory(shortfall) => write!(f, "the bitmaps of this image {shortfall}"),
             Self::SymbolCount => write!(f, "a symbol dictionary has too many symbols"),
         }
     }
@@ -246,7 +241,6 @@ impl fmt::Display for SymbolError {
             Self::TooManySymbols => write!(f, "symbol dictionary contains too many symbols"),
             Self::Invalid => write!(f, "invalid symbol encountered"),
             Self::InvalidStripDelta => write!(f, "strip delta overflow"),
-            Self::TooManyInstances => write!(f, "too many symbol instances"),
         }
     }
 }

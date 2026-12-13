@@ -133,6 +133,54 @@ fn form_matrix_precedes_calling_transform_and_resources_inherit() {
     assert_eq!(e.glyphs[0].1.forms[0].op, 1);
 }
 
+/// `run` on a thread with the main thread's stack, as the command line runs pages.
+fn on_a_full_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(pdf_host::stack::size())
+            .spawn_scoped(scope, run)
+            .expect("spawn")
+            .join()
+            .expect("no panic")
+    })
+}
+
+#[test]
+fn forms_nest_past_sixty_four_levels() {
+    // Seventy forms, each drawing the next: deeper than the 64 levels reading stopped at.
+    let form_dict = || {
+        let mut dict = Dict::new();
+        dict.insert("Subtype", Object::name("Form"));
+        dict.insert("BBox", Rect::new(0.0, 0.0, 10.0, 10.0).to_object());
+        dict
+    };
+    let mut form = Stream::new(form_dict(), b"0 0 1 1 re f".to_vec());
+    for _ in 0..70 {
+        let mut xobjects = Dict::new();
+        xobjects.insert("Fm", Object::Stream(form));
+        let mut resources = Dict::new();
+        resources.insert("XObject", Object::Dict(xobjects));
+        let mut dict = form_dict();
+        dict.insert("Resources", Object::Dict(resources));
+        form = Stream::new(dict, b"/Fm Do".to_vec());
+    }
+    let mut b = PdfBuilder::new();
+    b.page(100.0, 100.0)
+        .resource("XObject", "Fm", Object::Stream(form))
+        .raw_content(b"/Fm Do");
+    let doc = b.build();
+    let e = on_a_full_stack(|| events(&doc));
+    assert_eq!(e.fills.len(), 1, "the innermost form's square");
+}
+
+#[test]
+fn graphics_states_nest_past_two_thousand_levels() {
+    // Three thousand saved states: past the 2,047 reading stopped at.
+    let content = format!("{}0 0 1 1 re f {}", "q ".repeat(3000), "Q ".repeat(3000));
+    let e = events(&document(content.as_bytes()));
+    assert_eq!(e.fills.len(), 1);
+}
+
 #[test]
 fn hidden_layers_preserve_editable_text_without_painting_it() {
     let mut b = PdfBuilder::new();

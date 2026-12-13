@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+pdf-host = { workspace = true }
 # Codec-only crates (allowed by the port contract); no PDF-aware crate.
 jpeg-decoder = { version = "0.3.2", default-features = false }
 jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"] }

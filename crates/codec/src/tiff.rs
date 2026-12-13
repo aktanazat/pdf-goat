@@ -95,7 +95,7 @@ fn info_from(data: &[u8], ifd: &Ifd) -> Result<TiffPageInfo> {
     let height = ifd
         .int(data, TAG_HEIGHT)
         .ok_or_else(|| CodecError::malformed(CODEC, "missing ImageLength"))?;
-    check_dimensions(CODEC, width, height)?;
+    check_dimensions(CODEC, width, height, 64)?;
     let bits = ifd
         .ints(data, TAG_BITS_PER_SAMPLE)
         .and_then(|v| v.into_iter().max())

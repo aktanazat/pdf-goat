@@ -220,7 +220,7 @@ fn extraction_keeps_order_repeats_links_and_source_bytes() {
 }
 
 #[test]
-fn failed_extract_removes_partial_file() {
+fn an_extract_whose_output_name_is_taken_leaves_nothing_behind() {
     let case = Case::new();
     let input = case.text("source.pdf", &["one", "two"]);
     let blocked = case.path("out.pdf");
@@ -234,10 +234,15 @@ fn failed_extract_removes_partial_file() {
             "-o",
             blocked.to_str().expect("path"),
         ])
-        .expect_err("rename refused");
-    assert!(error.starts_with("IsADirectoryError:"), "{error}");
+        .expect_err("the name is taken");
+    assert!(error.starts_with("FileExistsError:"), "{error}");
     assert!(blocked.is_dir());
-    assert!(!case.path("out.pdf.part").exists());
+    let left: Vec<_> = std::fs::read_dir(blocked.parent().expect("case directory"))
+        .expect("list")
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".part"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]

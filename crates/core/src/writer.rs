@@ -22,8 +22,8 @@ use crate::document::{
 use crate::error::{Error, Result};
 use crate::filters::flate_encode;
 use crate::object::{Dict, ObjRef, Object, PdfString, Stream};
-use crate::parser::MAX_DEPTH;
 use crate::serialize::{RefMap, write_dict, write_name, write_object, write_object_mapped};
+use pdf_host::stack;
 
 mod linearize;
 
@@ -215,9 +215,9 @@ impl Document {
                     let crypt = crypt.as_ref().filter(|_| encrypt_num != Some(num));
                     match object.as_ref() {
                         Object::Dict(dict) if is_signature_dict(dict) => {
-                            write_signature(&mut out, id, dict, crypt, &mut signatures);
+                            write_signature(&mut out, id, dict, crypt, &mut signatures)?;
                         }
-                        other => emitter.indirect(&mut out, id, other, crypt.is_some()),
+                        other => emitter.indirect(&mut out, id, other, crypt.is_some())?,
                     }
                 }
                 Change::Deleted { generation } => {
@@ -304,7 +304,7 @@ impl Document {
             if encrypt_num == Some(id.num) {
                 continue;
             }
-            let Ok(Some(object)) = self.fetch(id.num, 0) else {
+            let Ok(Some(object)) = self.fetch(id.num, None) else {
                 continue;
             };
             if is_file_structure(&object) {
@@ -330,7 +330,7 @@ impl Document {
         let mut queue = VecDeque::new();
         for key in [b"Root".as_slice(), b"Info"] {
             if let Some(value) = self.trailer.get(key) {
-                collect_refs(value, &mut queue, 0)?;
+                collect_refs(value, &mut queue)?;
             }
         }
         for (key, value) in self.trailer.iter() {
@@ -338,7 +338,7 @@ impl Document {
                 key.as_bytes(),
                 b"Root" | b"Info" | b"Size" | b"Prev" | b"XRefStm" | b"ID" | b"Encrypt"
             ) {
-                collect_refs(value, &mut queue, 0)?;
+                collect_refs(value, &mut queue)?;
             }
         }
         let mut plan = Plan {
@@ -353,7 +353,7 @@ impl Document {
             }
             let object = match replaced.get(&source.num) {
                 Some(object) => Arc::clone(object),
-                None => match self.fetch(source.num, 0) {
+                None => match self.fetch(source.num, None) {
                     Ok(Some(object))
                         if encrypt_num != Some(source.num)
                             && !is_file_structure(&object)
@@ -369,7 +369,7 @@ impl Document {
             };
             let id = allocate(&mut plan.next)?;
             plan.map.insert(source.num, id);
-            collect_refs(&object, &mut queue, 0)?;
+            collect_refs(&object, &mut queue)?;
             plan.objects.push(Planned {
                 source: source.num,
                 id,
@@ -412,7 +412,7 @@ impl Document {
                     generation: planned.id.generation,
                 },
             );
-            emitter.indirect(&mut out, planned.id, &planned.object, true);
+            emitter.indirect(&mut out, planned.id, &planned.object, true)?;
         }
         if let (Some(crypt), Some(encrypt_id)) = (&crypt, encrypt_id) {
             entries.insert(
@@ -447,7 +447,7 @@ impl Document {
                 stream_id,
                 &Object::Stream(object_stream(chunk, &lookup)),
                 true,
-            );
+            )?;
         }
 
         if options.object_streams {
@@ -521,7 +521,7 @@ impl Document {
                 let handler = security.handler.clone().ok_or(Error::NeedsPassword)?;
                 Ok(Some(FullCrypt {
                     crypt: OutputCrypt::new(handler),
-                    dict: Object::Dict(self.direct_dict(&security.raw, 0)?),
+                    dict: Object::Dict(self.direct_dict(&security.raw, &mut Vec::new())?),
                     version: required_version(&security.dict),
                 }))
             }
@@ -561,7 +561,7 @@ impl Document {
                 key.as_bytes(),
                 b"Size" | b"Prev" | b"XRefStm" | b"ID" | b"Encrypt"
             ) {
-                trailer.insert(key, remapped(value, map, 0)?);
+                trailer.insert(key, remapped(value, map)?);
             }
         }
         if let Some(encrypt) = encrypt {
@@ -571,29 +571,39 @@ impl Document {
         Ok(trailer)
     }
 
-    /// `dict` with every reference inside it resolved.
-    fn direct_dict(&self, dict: &Dict, depth: usize) -> Result<Dict> {
+    /// `dict` with every reference inside it resolved. `path` holds the references being
+    /// resolved around it: one that leads back to them fails.
+    fn direct_dict(&self, dict: &Dict, path: &mut Vec<u32>) -> Result<Dict> {
         let mut out = Dict::with_capacity(dict.len());
         for (key, value) in dict.iter() {
-            out.insert(key, self.direct(value, depth + 1)?);
+            out.insert(key, self.direct(value, path)?);
         }
         Ok(out)
     }
 
-    fn direct(&self, object: &Object, depth: usize) -> Result<Object> {
-        if depth > MAX_DEPTH {
-            return Err(too_deep());
+    fn direct(&self, object: &Object, path: &mut Vec<u32>) -> Result<Object> {
+        stack::check().map_err(|_| Error::nesting("objects"))?;
+        let reference = object.as_reference();
+        if let Some(id) = reference {
+            if path.contains(&id.num) {
+                return Err(Error::invalid(format!("object {id} contains itself")));
+            }
+            path.push(id.num);
         }
-        Ok(match self.resolve(object)? {
+        let direct = match self.resolve(object)? {
             Object::Array(items) => Object::Array(
                 items
                     .iter()
-                    .map(|item| self.direct(item, depth + 1))
+                    .map(|item| self.direct(item, path))
                     .collect::<Result<_>>()?,
             ),
-            Object::Dict(dict) => Object::Dict(self.direct_dict(&dict, depth)?),
+            Object::Dict(dict) => Object::Dict(self.direct_dict(&dict, path)?),
             other => other,
-        })
+        };
+        if reference.is_some() {
+            path.pop();
+        }
+        Ok(direct)
     }
 }
 
@@ -635,22 +645,20 @@ impl OutputCrypt {
 
     /// Encrypt the strings of `dict` (never a signature's `/Contents`) as
     /// part of object `id`.
-    fn encrypt_dict(&self, dict: &mut Dict, id: ObjRef) {
+    fn encrypt_dict(&self, dict: &mut Dict, id: ObjRef) -> Result<()> {
         crypt_dict(
             dict,
             &|kind: DataKind, bytes: &[u8]| Some(self.encrypt(id, kind, bytes)),
             self.encrypts_metadata,
-            0,
-        );
+        )
     }
 
-    fn encrypt_object(&self, object: &mut Object, id: ObjRef) {
+    fn encrypt_object(&self, object: &mut Object, id: ObjRef) -> Result<()> {
         crypt_object(
             object,
             &|kind: DataKind, bytes: &[u8]| Some(self.encrypt(id, kind, bytes)),
             self.encrypts_metadata,
-            0,
-        );
+        )
     }
 }
 
@@ -747,22 +755,35 @@ struct Emitter<'a> {
 impl Emitter<'_> {
     /// `N G obj`, the object, `endobj`. `encrypt` false writes it in the
     /// clear, as the `/Encrypt` dictionary must be.
-    fn indirect(&self, out: &mut Vec<u8>, id: ObjRef, object: &Object, encrypt: bool) {
+    fn indirect(
+        &self,
+        out: &mut Vec<u8>,
+        id: ObjRef,
+        object: &Object,
+        encrypt: bool,
+    ) -> Result<()> {
         write_object_header(out, id);
         let crypt = self.crypt.filter(|_| encrypt);
         match (object, crypt) {
-            (Object::Stream(stream), _) => self.stream(out, id, stream, crypt),
+            (Object::Stream(stream), _) => self.stream(out, id, stream, crypt)?,
             (_, Some(crypt)) => {
                 let mut copy = object.clone();
-                crypt.encrypt_object(&mut copy, id);
+                crypt.encrypt_object(&mut copy, id)?;
                 write_object_mapped(out, &copy, self.map);
             }
             (_, None) => write_object_mapped(out, object, self.map),
         }
         out.extend_from_slice(b"\nendobj\n");
+        Ok(())
     }
 
-    fn stream(&self, out: &mut Vec<u8>, id: ObjRef, stream: &Stream, crypt: Option<&OutputCrypt>) {
+    fn stream(
+        &self,
+        out: &mut Vec<u8>,
+        id: ObjRef,
+        stream: &Stream,
+        crypt: Option<&OutputCrypt>,
+    ) -> Result<()> {
         let packed = if self.compress {
             compressed(stream)
         } else {
@@ -772,7 +793,7 @@ impl Emitter<'_> {
         let mut dict = Cow::Borrowed(&stream.dict);
         let mut data = Cow::Borrowed(stream.raw());
         if let Some(crypt) = crypt {
-            crypt.encrypt_dict(dict.to_mut(), id);
+            crypt.encrypt_dict(dict.to_mut(), id)?;
             if let Some(kind) = stream_data_kind(&dict, crypt.encrypts_metadata) {
                 data = Cow::Owned(crypt.encrypt(id, kind, &data));
             }
@@ -781,6 +802,7 @@ impl Emitter<'_> {
         out.extend_from_slice(b"\nstream\n");
         out.extend_from_slice(&data);
         out.extend_from_slice(b"\nendstream");
+        Ok(())
     }
 }
 
@@ -839,26 +861,24 @@ fn is_packable(planned: &Planned) -> bool {
 
 /// Queue the references in `object` in order. A stream's `/Length` is
 /// skipped: the writer puts the true length there.
-fn collect_refs(object: &Object, queue: &mut VecDeque<ObjRef>, depth: usize) -> Result<()> {
-    if depth > MAX_DEPTH {
-        return Err(too_deep());
-    }
+fn collect_refs(object: &Object, queue: &mut VecDeque<ObjRef>) -> Result<()> {
+    stack::check().map_err(|_| Error::nesting("objects"))?;
     match object {
         Object::Reference(id) => queue.push_back(*id),
         Object::Array(items) => {
             for item in items {
-                collect_refs(item, queue, depth + 1)?;
+                collect_refs(item, queue)?;
             }
         }
         Object::Dict(dict) => {
             for (_, value) in dict.iter() {
-                collect_refs(value, queue, depth + 1)?;
+                collect_refs(value, queue)?;
             }
         }
         Object::Stream(stream) => {
             for (key, value) in stream.dict.iter() {
                 if key != "Length" {
-                    collect_refs(value, queue, depth + 1)?;
+                    collect_refs(value, queue)?;
                 }
             }
         }
@@ -868,22 +888,20 @@ fn collect_refs(object: &Object, queue: &mut VecDeque<ObjRef>, depth: usize) -> 
 }
 
 /// A copy of `object` with references passed through `map`.
-fn remapped(object: &Object, map: &RefMap<'_>, depth: usize) -> Result<Object> {
-    if depth > MAX_DEPTH {
-        return Err(too_deep());
-    }
+fn remapped(object: &Object, map: &RefMap<'_>) -> Result<Object> {
+    stack::check().map_err(|_| Error::nesting("objects"))?;
     Ok(match object {
         Object::Reference(id) => map(*id).map_or(Object::Null, Object::Reference),
         Object::Array(items) => Object::Array(
             items
                 .iter()
-                .map(|item| remapped(item, map, depth + 1))
+                .map(|item| remapped(item, map))
                 .collect::<Result<_>>()?,
         ),
         Object::Dict(dict) => {
             let mut out = Dict::with_capacity(dict.len());
             for (key, value) in dict.iter() {
-                out.insert(key, remapped(value, map, depth + 1)?);
+                out.insert(key, remapped(value, map)?);
             }
             Object::Dict(out)
         }
@@ -925,10 +943,6 @@ fn too_many_objects() -> Error {
     Error::LimitExceeded("more objects than a cross-reference section can number".into())
 }
 
-fn too_deep() -> Error {
-    Error::LimitExceeded(format!("objects nested deeper than {MAX_DEPTH} levels"))
-}
-
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A new `/ID` element: MD5 of the time, a process-wide counter, and the
@@ -961,11 +975,11 @@ fn write_signature(
     dict: &Dict,
     crypt: Option<&OutputCrypt>,
     spans: &mut Vec<SignatureSpan>,
-) {
+) -> Result<()> {
     let dict = match crypt {
         Some(crypt) => {
             let mut copy = dict.clone();
-            crypt.encrypt_dict(&mut copy, id);
+            crypt.encrypt_dict(&mut copy, id)?;
             Cow::Owned(copy)
         }
         None => Cow::Borrowed(dict),
@@ -994,6 +1008,7 @@ fn write_signature(
             byte_range,
         });
     }
+    Ok(())
 }
 
 fn write_header(out: &mut Vec<u8>, (major, minor): (u8, u8)) {

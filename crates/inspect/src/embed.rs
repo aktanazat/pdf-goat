@@ -17,7 +17,6 @@ use pdf_font::{
 
 use crate::doc;
 
-const MAX_DEPTH: usize = 64;
 const MAX_CODES: u64 = 1_114_112;
 type FontKey = (String, u32, Option<u16>, Script);
 
@@ -472,10 +471,14 @@ fn embed_simple(
     Ok(true)
 }
 
-fn cmap(document: &Document, value: &Object, depth: usize) -> Result<CMap, GoatError> {
-    if depth > MAX_DEPTH {
-        return Err(failure("CMap inheritance is too deep"));
+/// `chain` holds the CMaps loading now, outermost first: one that uses itself fails.
+fn cmap(document: &Document, value: &Object, chain: &mut Vec<ObjRef>) -> Result<CMap, GoatError> {
+    let id = value.as_reference();
+    if id.is_some_and(|id| chain.contains(&id)) {
+        return Err(failure("a CMap uses itself"));
     }
+    pdf_host::stack::check()
+        .map_err(|_| failure("CMaps use each other deeper than the stack holds"))?;
     match document.resolve(value).map_err(doc::pdf_error)? {
         Object::Name(name) => {
             CMap::predefined(&String::from_utf8_lossy(name.as_bytes())).map_err(failure)
@@ -484,7 +487,14 @@ fn cmap(document: &Document, value: &Object, depth: usize) -> Result<CMap, GoatE
             let decoded = document.decode_stream(&stream).map_err(doc::pdf_error)?;
             let map = CMap::parse(&decoded.data).map_err(failure)?;
             match stream.dict.get(b"UseCMap") {
-                Some(base) => Ok(map.with_base(&cmap(document, base, depth + 1)?)),
+                Some(base) => {
+                    chain.extend(id);
+                    let base = cmap(document, base, chain);
+                    if id.is_some() {
+                        chain.pop();
+                    }
+                    Ok(map.with_base(&base?))
+                }
                 None => Ok(map),
             }
         }
@@ -530,7 +540,7 @@ fn embed_composite(
         document,
         font.get(b"Encoding")
             .ok_or_else(|| failure("Type0 font has no Encoding"))?,
-        0,
+        &mut Vec::new(),
     )?;
     let unicode = unicode_map(document, font)?;
     if unicode.is_none() && collection.is_none() && !substitute.exact {
@@ -640,24 +650,23 @@ fn embed_composite(
     Ok(true)
 }
 
-/// Visit the reachable resource graph, including forms, patterns, annotation
-/// appearances, and AcroForm defaults. Cyclic and shared references are visited once.
+/// Embeds the fonts in `object`'s direct structure; the objects it refers to and nothing
+/// has queued yet go on `queue`. Whether `object` changed.
 fn walk(
     document: &mut Document,
     object: &mut Object,
     cache: &mut HashMap<FontKey, Substitute>,
     seen: &mut HashSet<ObjRef>,
-    depth: usize,
+    queue: &mut Vec<ObjRef>,
 ) -> Result<bool, GoatError> {
-    if depth > MAX_DEPTH {
-        return Err(failure("font resource graph is too deep"));
-    }
+    // Direct objects cannot contain themselves; they nest as deep as the stack holds.
+    pdf_host::stack::check()
+        .map_err(|_| failure("a font resource nests deeper than the stack holds"))?;
     let mut changed = false;
     match object {
-        Object::Reference(id) if seen.insert(*id) => {
-            let mut target = document.get(*id).map_err(doc::pdf_error)?;
-            if walk(document, &mut target, cache, seen, depth + 1)? {
-                document.set(*id, target);
+        Object::Reference(id) => {
+            if seen.insert(*id) {
+                queue.push(*id);
             }
         }
         Object::Dict(dict) => {
@@ -671,17 +680,17 @@ fn walk(
                 }
             }
             for (_, value) in dict.iter_mut() {
-                changed |= walk(document, value, cache, seen, depth + 1)?;
+                changed |= walk(document, value, cache, seen, queue)?;
             }
         }
         Object::Array(values) => {
             for value in values {
-                changed |= walk(document, value, cache, seen, depth + 1)?;
+                changed |= walk(document, value, cache, seen, queue)?;
             }
         }
         Object::Stream(stream) => {
             for (_, value) in stream.dict.iter_mut() {
-                changed |= walk(document, value, cache, seen, depth + 1)?;
+                changed |= walk(document, value, cache, seen, queue)?;
             }
         }
         _ => {}
@@ -691,12 +700,16 @@ fn walk(
 
 pub(crate) fn embed_missing(document: &mut Document) -> Result<(), GoatError> {
     let root = document.catalog_ref().map_err(doc::pdf_error)?;
-    walk(
-        document,
-        &mut Object::Reference(root),
-        &mut HashMap::new(),
-        &mut HashSet::new(),
-        0,
-    )?;
+    // The reachable graph, including forms, patterns, annotation appearances and AcroForm
+    // defaults, walked from a work list: each object once, however long its chains run.
+    let mut cache = HashMap::new();
+    let mut seen = HashSet::from([root]);
+    let mut queue = vec![root];
+    while let Some(id) = queue.pop() {
+        let mut target = document.get(id).map_err(doc::pdf_error)?;
+        if walk(document, &mut target, &mut cache, &mut seen, &mut queue)? {
+            document.set(id, target);
+        }
+    }
     Ok(())
 }

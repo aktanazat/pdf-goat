@@ -9,9 +9,6 @@ use pdf_core::{Dict, Document, ObjRef, Object};
 use crate::dest::{self, Target};
 use crate::open::pdf_error;
 
-/// Deepest outline nesting followed.
-const MAX_DEPTH: usize = 64;
-
 /// One `get_toc()` row and the outline item it came from.
 pub(crate) struct TocItem {
     /// The item object; `None` for an item written inline (PyMuPDF's xref 0).
@@ -49,9 +46,8 @@ fn walk(
     marked: &mut HashSet<u32>,
     items: &mut Vec<TocItem>,
 ) -> Result<(), GoatError> {
-    if level > MAX_DEPTH {
-        return Ok(());
-    }
+    pdf_host::stack::check()
+        .map_err(|_| GoatError::message("outline items nest deeper than the stack holds"))?;
     let mut chain = Vec::new();
     let mut node = Some(first);
     while let Some(object) = node.take() {

@@ -6,10 +6,6 @@ use crate::outline::{Outline, OutlineBuilder};
 
 /// Type 2 operand stack limit.
 const MAX_STACK: usize = 48;
-/// Subroutine nesting limit (the Type 2 specification allows 10).
-const MAX_SUBR_DEPTH: u32 = 16;
-/// Most operators and operands executed for one glyph.
-const MAX_WORK: u32 = 1_000_000;
 
 pub(crate) struct Type2Context<'a> {
     pub(crate) cff: &'a [u8],
@@ -55,10 +51,10 @@ pub(crate) fn run_type2(ctx: &Type2Context<'_>, charstring: &[u8]) -> Result<Typ
         width: None,
         width_done: false,
         seac: None,
-        work: 0,
+        calls: Vec::new(),
         seed: 0x2545_F491,
     };
-    m.exec(charstring, 0)?;
+    m.exec(charstring)?;
     Ok(Type2Output {
         outline: m.b.finish()?,
         width: m.width,
@@ -83,7 +79,8 @@ struct Machine<'a, 'c> {
     width: Option<f64>,
     width_done: bool,
     seac: Option<Seac>,
-    work: u32,
+    /// The subroutines running, outermost first: calling one of them again would never end.
+    calls: Vec<(bool, u32)>,
     seed: u32,
 }
 
@@ -145,10 +142,7 @@ impl Machine<'_, '_> {
         )
     }
 
-    fn call_subr(&mut self, global: bool, depth: u32) -> Result<Flow> {
-        if depth >= MAX_SUBR_DEPTH {
-            return Err(FontError::LimitExceeded("Type 2 subroutine depth"));
-        }
+    fn call_subr(&mut self, global: bool) -> Result<Flow> {
         let index = if global {
             Some(self.ctx.global_subrs)
         } else {
@@ -157,19 +151,24 @@ impl Machine<'_, '_> {
         let index = index.ok_or(FontError::Missing("Type 2 local subroutines"))?;
         let n = self.pop()? as i64 + subr_bias(index.count());
         let n = u32::try_from(n).map_err(|_| FontError::Malformed("Type 2 subroutine index"))?;
+        if self.calls.contains(&(global, n)) {
+            return Err(FontError::Malformed("Type 2 subroutine calls itself"));
+        }
+        pdf_host::stack::check().map_err(|_| {
+            FontError::LimitExceeded("Type 2 subroutines nested deeper than the stack holds")
+        })?;
         let subr = index
             .get(self.ctx.cff, n)
             .ok_or(FontError::Malformed("Type 2 subroutine index"))?;
-        self.exec(subr, depth + 1)
+        self.calls.push((global, n));
+        let flow = self.exec(subr);
+        self.calls.pop();
+        flow
     }
 
-    fn exec(&mut self, code: &[u8], depth: u32) -> Result<Flow> {
+    fn exec(&mut self, code: &[u8]) -> Result<Flow> {
         let mut i = 0usize;
         while i < code.len() {
-            self.work += 1;
-            if self.work > MAX_WORK {
-                return Err(FontError::LimitExceeded("Type 2 charstring work"));
-            }
             let b0 = code[i];
             i += 1;
             match b0 {
@@ -319,7 +318,7 @@ impl Machine<'_, '_> {
                     self.stack = args;
                     self.stack.clear();
                 }
-                10 | 29 => match self.call_subr(b0 == 29, depth)? {
+                10 | 29 => match self.call_subr(b0 == 29)? {
                     Flow::End => return Ok(Flow::End),
                     Flow::Continue | Flow::Return => {}
                 },

@@ -8,9 +8,6 @@ use crate::ifd;
 
 const CODEC: &str = "dct";
 
-/// Largest decoded sample buffer accepted from `jpeg-decoder`.
-const MAX_DECODE_BYTES: usize = (crate::error::MAX_PIXELS as usize) * 4;
-
 /// `/DecodeParms` of a `/DCTDecode` filter.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DctParams {
@@ -234,7 +231,7 @@ pub fn decode_dct(data: &[u8], params: &DctParams) -> Result<DctImage> {
             "zero image dimension (DNL not supported)",
         ));
     }
-    check_dimensions(CODEC, info.width, info.height)?;
+    check_dimensions(CODEC, info.width, info.height, 32)?;
 
     // Transform selection per ISO 32000-1 Table 13: the Adobe flag wins,
     // then the DecodeParms value, then the default (YCbCr for three
@@ -260,7 +257,10 @@ pub fn decode_dct(data: &[u8], params: &DctParams) -> Result<DctImage> {
     };
 
     let mut decoder = jpeg_decoder::Decoder::new(data);
-    decoder.set_max_decoding_buffer_size(MAX_DECODE_BYTES);
+    // jpeg-decoder's own buffers may take what memory is available now.
+    decoder.set_max_decoding_buffer_size(
+        usize::try_from(pdf_host::memory::available()).unwrap_or(usize::MAX),
+    );
     if info.components > 1 {
         decoder.set_color_transform(transform);
     }

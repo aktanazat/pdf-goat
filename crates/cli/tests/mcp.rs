@@ -398,6 +398,8 @@ fn run_returns_what_pdf_goat_prints_and_flags_its_failures() {
         let expected = scratch.cli(&argv);
         assert_eq!(!expected.status.success(), fails, "pdf-goat {argv:?}");
         let stdout = String::from_utf8(expected.stdout).expect("UTF-8 stdout");
+        // Outputs are always new files: the same run through MCP writes this one again.
+        let _ = fs::remove_file(&stamped);
 
         let result = client.call("run", json!({ "command": command, "args": args }));
 

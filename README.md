@@ -27,7 +27,9 @@ it does not install packages or build code on first use. Rebuild after pulling
 source changes.
 
 OCR uses Apple's Vision framework and requires macOS. Speech conversion uses
-the macOS speech tools. `convert from-office` needs `office2pdf` on `PATH`.
+the macOS speech tools. `convert from-office` needs `office2pdf` on `PATH`; it is
+stopped only after 180 seconds without progress (no CPU time used, nothing written
+to its output or messages), however long a conversion that keeps working takes.
 The `office` family uses LibreOffice for macOS, installed with
 `brew install --cask libreoffice` in `/Applications/LibreOffice.app`.
 Ordinary PDF commands need neither Python, Ghostscript, qpdf, nor Tesseract.
@@ -84,10 +86,10 @@ sequentially. After 200 ms, they use worker threads if at least eight pages
 remain. The worker ceiling is eight by default, or `PDF_GOAT_WORKERS`, capped
 at the CPU count. Each worker opens its own document handle.
 `PDF_GOAT_WORKERS=1` keeps page work sequential. `render` and
-`compare visual` also share a 2 GiB pixel budget, about 11 bytes per output
-pixel, so pages at high `--dpi` wait for one another instead of each worker
-holding a full page; a page larger than the budget renders alone. The files are
-the same as a sequential run's.
+`compare visual` also share a pixel budget, the memory available when the
+command starts at about 11 bytes per output pixel, so pages at high `--dpi`
+wait for one another instead of each worker holding a full page; a page larger
+than the budget renders alone. The files are the same as a sequential run's.
 
 The CLI stores a derived text cache at `PDF_GOAT_HOME/cache.sqlite`. The
 `PDF_GOAT_CACHE_MB` setting limits cached row payloads to 256 MiB by default.

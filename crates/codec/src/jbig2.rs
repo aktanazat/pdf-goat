@@ -56,7 +56,7 @@ impl pdf_codec_jbig2::Decoder for Sink {
 fn map_error(err: pdf_codec_jbig2::DecodeError) -> CodecError {
     use pdf_codec_jbig2::{DecodeError, OverflowError};
     match err {
-        DecodeError::Overflow(OverflowError::PixelBudget | OverflowError::DecodeBudget) => {
+        DecodeError::Overflow(OverflowError::Memory(_)) => {
             CodecError::limit(CODEC, err.to_string())
         }
         _ => CodecError::malformed(CODEC, format!("{err:?}")),
@@ -65,7 +65,7 @@ fn map_error(err: pdf_codec_jbig2::DecodeError) -> CodecError {
 
 fn run(image: &pdf_codec_jbig2::Image<'_>) -> Result<BilevelImage> {
     let (width, height) = (image.width(), image.height());
-    check_dimensions(CODEC, width, height)?;
+    check_dimensions(CODEC, width, height, 1)?;
     let stride = (width as usize).div_ceil(8);
     let mut sink = Sink {
         width,
@@ -75,9 +75,7 @@ fn run(image: &pdf_codec_jbig2::Image<'_>) -> Result<BilevelImage> {
         rows: height as usize,
         data: vec![0u8; stride * height as usize],
     };
-    image
-        .decode(&mut sink, crate::error::MAX_PIXELS)
-        .map_err(map_error)?;
+    image.decode(&mut sink).map_err(map_error)?;
     let mut out = BilevelImage {
         width,
         height,
@@ -182,15 +180,18 @@ mod tests {
     }
 
     #[test]
-    fn oversized_intermediate_region_is_rejected_before_allocating_it() {
+    fn a_region_far_bigger_than_its_page_is_read_while_memory_holds_it() {
         let mut stream = embedded_mmr_stream(&[0xFF; 32], 16, 16);
-        // Keep a small page but declare a region requiring nearly four billion pixels.
+        // A small page and a region of nearly four billion pixels, half a gibibyte as a
+        // bitmap: more than the page's own budget allowed it, well within memory.
         stream[41..45].copy_from_slice(&65535u32.to_be_bytes());
         stream[45..49].copy_from_slice(&65535u32.to_be_bytes());
-        assert!(matches!(
-            decode_jbig2(&stream, None),
-            Err(CodecError::Limit { .. })
-        ));
+        let result = decode_jbig2(&stream, None);
+        assert!(
+            !matches!(result, Err(CodecError::Limit { .. })),
+            "{:?}",
+            result.err()
+        );
         let valid = embedded_mmr_stream(&[0x0F; 10], 16, 5);
         assert_eq!(decode_jbig2(&valid, None).unwrap().data, [0xF0; 10]);
     }

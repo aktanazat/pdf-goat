@@ -1,10 +1,8 @@
-//! A byte budget the threads rendering pages at once share, so a pool of workers at a
-//! high resolution holds about as much memory as the budget, not one page per worker.
+//! A byte budget the threads rendering pages at once share: the memory available when the
+//! render starts, so a pool of workers at a high resolution holds about as much memory as the
+//! machine has to give, not one page per worker.
 
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-
-/// Bytes the pages rendering at once may hold.
-pub(crate) const DEFAULT_BYTES: u64 = 2 << 30;
 
 /// Bytes one pixel costs while its page renders and saves: the RGBA pixmap (4) with its
 /// RGB copy (3), then, once the pixmap is dropped, the RGB copy with the filtered PNG rows
@@ -34,6 +32,12 @@ pub(crate) struct Reservation<'a> {
 }
 
 impl Budget {
+    /// A budget of the memory available when the command starts: pages wait for each other
+    /// within it, and one bigger than all of it renders alone and fails saying what it needs.
+    pub(crate) fn of_available_memory() -> Budget {
+        Budget::new(pdf_host::memory::available())
+    }
+
     pub(crate) fn new(capacity: u64) -> Budget {
         let capacity = capacity.max(1);
         Budget {

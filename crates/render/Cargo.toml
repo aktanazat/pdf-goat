@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "Page rasterisation on pdf-interp and pdf-raster, and the render and compare visual verbs"
 
 [dependencies]
+pdf-host = { workspace = true }
 pdf-core = { workspace = true }
 pdf-interp = { workspace = true }
 pdf-raster = { workspace = true }

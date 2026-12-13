@@ -8,7 +8,7 @@ use crate::verbs::{file, object, path_value};
 use chrono::{DateTime, SecondsFormat, Utc};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use goat_common::args::{many, optional, required};
-use goat_common::paths::{ensure_parent, expanduser, resolve, resolve_lenient};
+use goat_common::paths::{Access, expanduser, new_output, resolve, resolve_lenient, write_new};
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -125,11 +125,11 @@ pub(crate) fn provenance(
     )
 }
 
-fn read(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn read(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let source = resolve(required::<String>(matches, "file")?)?;
     let output = optional::<String>(matches, "output")?
         .filter(|s| !s.is_empty())
-        .map(|s| resolve_lenient(&expanduser(s)))
+        .map(|s| new_output(s))
         .transpose()?;
     if let Some(out) = &output {
         let same = match (fs::metadata(out), fs::metadata(&source)) {
@@ -150,9 +150,12 @@ fn read(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatErro
         to.extend(from.clone());
     }
     if let Some(out) = output {
-        let out = ensure_parent(&out.to_string_lossy())?;
-        fs::write(&out, goat_common::py::json_pretty(&parsed))
-            .map_err(|e| GoatError::os(&e, &out))?;
+        write_new(
+            ctx,
+            &out,
+            Access::Default,
+            goat_common::py::json_pretty(&parsed).as_bytes(),
+        )?;
         result["outputs"] = json!([path_value(&out)]);
     }
     object(result)

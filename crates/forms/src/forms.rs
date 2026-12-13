@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use goat_common::args::{flag, int_value, optional, required};
@@ -30,21 +30,25 @@ pub(crate) fn output(
     suffix: &str,
     extension: &str,
 ) -> Result<PathBuf, GoatError> {
-    paths::ensure_parent(&requested(matches, source, suffix, extension)?)
+    paths::new_output(&requested(matches, source, suffix, extension)?)
 }
 
-pub(crate) fn save(doc: &Document, path: &PathBuf, compressed: bool) -> Result<(), GoatError> {
-    doc.save(
-        path,
-        &SaveOptions {
+pub(crate) fn save(
+    ctx: &Ctx,
+    doc: &Document,
+    path: &Path,
+    compressed: bool,
+) -> Result<(), GoatError> {
+    let bytes = doc
+        .save_to_bytes(&SaveOptions {
             compress_streams: compressed,
             object_streams: compressed,
             garbage_collect: true,
             encryption: Encryption::Remove,
             ..SaveOptions::default()
-        },
-    )
-    .map_err(error)
+        })
+        .map_err(error)?;
+    paths::write_new(ctx, path, paths::Access::Default, &bytes)
 }
 
 pub(crate) fn acroform(doc: &mut Document, create: bool) -> Result<ObjRef, GoatError> {
@@ -338,13 +342,17 @@ fn button_state(
     )))
 }
 
-fn fill(matches: &ArgMatches, _: &Ctx) -> Result<Map<String, Value>, GoatError> {
-    fill_or_import(matches, false)
+fn fill(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+    fill_or_import(matches, ctx, false)
 }
-fn import(matches: &ArgMatches, _: &Ctx) -> Result<Map<String, Value>, GoatError> {
-    fill_or_import(matches, true)
+fn import(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+    fill_or_import(matches, ctx, true)
 }
-fn fill_or_import(matches: &ArgMatches, importing: bool) -> Result<Map<String, Value>, GoatError> {
+fn fill_or_import(
+    matches: &ArgMatches,
+    ctx: &Ctx,
+    importing: bool,
+) -> Result<Map<String, Value>, GoatError> {
     let source = paths::resolve(required::<String>(matches, "file")?)?
         .to_string_lossy()
         .into_owned();
@@ -356,7 +364,7 @@ fn fill_or_import(matches: &ArgMatches, importing: bool) -> Result<Map<String, V
     if flattened {
         crate::flatten::flatten(&mut doc, false)?;
     }
-    save(&doc, &output, false)?;
+    save(ctx, &doc, &output, false)?;
     let mut result = result(
         if importing {
             "form-import"
@@ -382,11 +390,32 @@ fn qualified_name(doc: &Document, field: &Dict) -> Result<String, GoatError> {
     field_full_name(doc, field)
 }
 
-fn pdf_value(doc: &Document, object: &Object, depth: usize) -> Result<String, GoatError> {
-    if depth > 128 {
-        return Err(GoatError::message("form value nesting exceeds 128"));
+/// `chain` holds the arrays being written, outermost first: one that contains itself fails.
+fn pdf_value(
+    doc: &Document,
+    object: &Object,
+    chain: &mut Vec<ObjRef>,
+) -> Result<String, GoatError> {
+    pdf_host::stack::check()
+        .map_err(|_| GoatError::message("form value nests deeper than the stack holds"))?;
+    let id = object.as_reference();
+    if id.is_some_and(|id| chain.contains(&id)) {
+        return Err(GoatError::message("form value contains itself"));
     }
     let object = doc.resolve(object).map_err(error)?;
+    chain.extend(id);
+    let value = pdf_value_of(doc, object, chain);
+    if id.is_some() {
+        chain.pop();
+    }
+    value
+}
+
+fn pdf_value_of(
+    doc: &Document,
+    object: Object,
+    chain: &mut Vec<ObjRef>,
+) -> Result<String, GoatError> {
     Ok(match object {
         Object::Null => String::new(),
         Object::String(s) => s.to_text(),
@@ -395,7 +424,7 @@ fn pdf_value(doc: &Document, object: &Object, depth: usize) -> Result<String, Go
             "[{}]",
             values
                 .iter()
-                .map(|v| pdf_value(doc, v, depth + 1).map(|s| goat_common::py::repr_str(&s)))
+                .map(|v| pdf_value(doc, v, chain).map(|s| goat_common::py::repr_str(&s)))
                 .collect::<Result<Vec<_>, _>>()?
                 .join(", ")
         ),
@@ -409,19 +438,17 @@ fn pdf_value(doc: &Document, object: &Object, depth: usize) -> Result<String, Go
 fn export_values(doc: &Document) -> Result<Map<String, Value>, GoatError> {
     let acro = child_dict(doc, &doc.catalog().map_err(error)?, b"AcroForm")?;
     let fields = doc.resolve_key(&acro, b"Fields").map_err(error)?;
-    let mut stack: Vec<_> = fields
+    // Walked with a work list: the seen set ends a tree that leads back to a field.
+    let mut stack: Vec<Object> = fields
         .as_array()
         .unwrap_or(&[])
         .iter()
         .rev()
-        .map(|o| (o.clone(), 0_usize))
+        .cloned()
         .collect();
     let mut seen = HashSet::new();
     let mut values = Map::new();
-    while let Some((object, depth)) = stack.pop() {
-        if depth >= 128 {
-            return Err(GoatError::message("form field nesting exceeds 128"));
-        }
+    while let Some(object) = stack.pop() {
         if let Some(id) = object.as_reference()
             && !seen.insert(id)
         {
@@ -433,22 +460,19 @@ fn export_values(doc: &Document) -> Result<Map<String, Value>, GoatError> {
         }
         values.insert(
             qualified_name(doc, &field)?,
-            json!(pdf_value(doc, field.get(b"V").unwrap_or(&Object::Null), 0)?),
+            json!(pdf_value(
+                doc,
+                field.get(b"V").unwrap_or(&Object::Null),
+                &mut Vec::new()
+            )?),
         );
         let children = doc.resolve_key(&field, b"Kids").map_err(error)?;
-        stack.extend(
-            children
-                .as_array()
-                .unwrap_or(&[])
-                .iter()
-                .rev()
-                .map(|o| (o.clone(), depth + 1)),
-        );
+        stack.extend(children.as_array().unwrap_or(&[]).iter().rev().cloned());
     }
     Ok(values)
 }
 
-fn export(matches: &ArgMatches, _: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn export(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let (doc, source) = open(required::<String>(matches, "file")?, "pypdf")?;
     let values = export_values(&doc)?;
     let format = required::<String>(matches, "format")?;
@@ -479,7 +503,7 @@ fn export(matches: &ArgMatches, _: &Ctx) -> Result<Map<String, Value>, GoatError
         }
         _ => goat_common::py::json_pretty(&Value::Object(values.clone())),
     };
-    std::fs::write(&output, contents).map_err(|e| GoatError::os(&e, &output))?;
+    paths::write_new(ctx, &output, paths::Access::Default, contents.as_bytes())?;
     let mut result = result(
         "form-export",
         &source,
@@ -495,13 +519,17 @@ fn escape_xml(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn create_text(matches: &ArgMatches, _: &Ctx) -> Result<Map<String, Value>, GoatError> {
-    create(matches, false)
+fn create_text(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+    create(matches, ctx, false)
 }
-fn create_checkbox(matches: &ArgMatches, _: &Ctx) -> Result<Map<String, Value>, GoatError> {
-    create(matches, true)
+fn create_checkbox(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+    create(matches, ctx, true)
 }
-fn create(matches: &ArgMatches, checkbox: bool) -> Result<Map<String, Value>, GoatError> {
+fn create(
+    matches: &ArgMatches,
+    ctx: &Ctx,
+    checkbox: bool,
+) -> Result<Map<String, Value>, GoatError> {
     let (mut doc, source) = open(required::<String>(matches, "file")?, "pymupdf")?;
     let index = goat_common::parse::selected_page(
         *required::<i64>(matches, "page")?,
@@ -563,7 +591,7 @@ fn create(matches: &ArgMatches, checkbox: bool) -> Result<Map<String, Value>, Go
         if checkbox { "checkbox" } else { "field" },
         "pdf",
     )?;
-    save(&doc, &output, true)?;
+    save(ctx, &doc, &output, true)?;
     let mut result = result(
         if checkbox {
             "form-create-checkbox"

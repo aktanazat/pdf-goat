@@ -6,9 +6,6 @@ use crate::reader::{Reader, read_i16, read_u16, read_u32};
 
 pub(crate) const TAG_TTCF: [u8; 4] = *b"ttcf";
 
-/// Largest number of tables accepted in one table directory.
-const MAX_TABLES: u16 = 512;
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TableRecord {
     pub(crate) tag: [u8; 4],
@@ -35,9 +32,6 @@ impl Sfnt {
             return Err(FontError::Malformed("not an sfnt font"));
         }
         let num_tables = r.u16()?;
-        if num_tables > MAX_TABLES {
-            return Err(FontError::LimitExceeded("sfnt table count"));
-        }
         r.skip(6)?;
         let mut tables = Vec::with_capacity(usize::from(num_tables));
         for _ in 0..num_tables {
@@ -81,10 +75,8 @@ pub(crate) fn collection_offsets(data: &[u8]) -> Result<Option<Vec<usize>>> {
     if count == 0 {
         return Err(FontError::Malformed("empty TrueType collection"));
     }
-    if count > 4096 {
-        return Err(FontError::LimitExceeded("TrueType collection face count"));
-    }
-    let mut out = Vec::with_capacity(count as usize);
+    // As many offsets as the header claims and the data holds: a short header fails.
+    let mut out = Vec::new();
     for _ in 0..count {
         out.push(r.u32()? as usize);
     }
@@ -268,7 +260,7 @@ pub(crate) fn name_string(name: &[u8], name_id: u16) -> Option<String> {
     let count = usize::from(read_u16(name, 2)?);
     let storage = usize::from(read_u16(name, 4)?);
     let mut best: Option<(u8, String)> = None;
-    for i in 0..count.min(4096) {
+    for i in 0..count {
         let rec = 6 + 12 * i;
         let platform = read_u16(name, rec)?;
         let encoding = read_u16(name, rec + 2)?;
@@ -415,8 +407,10 @@ impl CmapSubtable {
         (gid != 0).then_some(gid)
     }
 
-    /// Every (code, glyph) pair of the subtable, glyph 0 excluded, at most `limit` pairs.
-    pub(crate) fn mappings(&self, data: &[u8], limit: usize) -> Vec<(u32, u16)> {
+    /// Every (code, glyph) pair of the subtable, glyph 0 excluded. Overlapping segments or
+    /// groups cover each code once, mapped as a lookup maps it, so the pairs and the work
+    /// stay within the code space whatever the table claims.
+    pub(crate) fn mappings(&self, data: &[u8]) -> Vec<(u32, u16)> {
         let mut out = Vec::new();
         let Some(t) = data.get(self.offset..self.end) else {
             return out;
@@ -424,7 +418,6 @@ impl CmapSubtable {
         let mut push = |code: u32, gid: Option<u16>| {
             if let Some(g) = gid
                 && g != 0
-                && out.len() < limit
             {
                 out.push((code, g));
             }
@@ -437,62 +430,53 @@ impl CmapSubtable {
             }
             4 => {
                 let seg_count = read_u16(t, 6).map_or(0, |v| usize::from(v / 2));
-                for s in 0..seg_count {
-                    let (Some(end), Some(start)) = (
-                        read_u16(t, 14 + 2 * s),
-                        read_u16(t, 16 + 2 * seg_count + 2 * s),
-                    ) else {
-                        break;
-                    };
-                    if start > end {
-                        continue;
-                    }
-                    for code in u32::from(start)..=u32::from(end) {
-                        push(code, lookup_format4(t, code));
-                    }
+                let ranges = (0..seg_count).map_while(|s| {
+                    Some((
+                        u32::from(read_u16(t, 16 + 2 * seg_count + 2 * s)?),
+                        u32::from(read_u16(t, 14 + 2 * s)?),
+                    ))
+                });
+                for code in covered(ranges) {
+                    push(code, lookup_format4(t, code));
                 }
             }
             10 => {
                 let first = read_u32(t, 12).unwrap_or(0);
-                let count = read_u32(t, 16).unwrap_or(0).min(0x11_0000);
+                // Each glyph takes two bytes: the count is at most what the table holds.
+                let held = u32::try_from(t.len().saturating_sub(20) / 2).unwrap_or(u32::MAX);
+                let count = read_u32(t, 16).unwrap_or(0).min(held);
                 for i in 0..count {
                     push(first.saturating_add(i), read_u16(t, 20 + 2 * i as usize));
                 }
             }
             12 | 13 => {
                 let groups = read_u32(t, 12).unwrap_or(0) as usize;
-                let mut budget = 0x11_0000u32;
-                for g in 0..groups.min(t.len() / 12) {
+                let ranges = (0..groups.min(t.len() / 12)).map_while(|g| {
                     let base = 16 + 12 * g;
-                    let (Some(start), Some(end), Some(glyph)) = (
-                        read_u32(t, base),
-                        read_u32(t, base + 4),
-                        read_u32(t, base + 8),
-                    ) else {
-                        break;
-                    };
-                    if start > end || start > 0x10_FFFF {
-                        continue;
-                    }
-                    let end = end.min(0x10_FFFF);
-                    for code in start..=end {
-                        if budget == 0 {
-                            return out;
-                        }
-                        budget -= 1;
-                        let gid = if self.format == 13 {
-                            glyph
-                        } else {
-                            glyph.wrapping_add(code - start)
-                        };
-                        push(code, u16::try_from(gid).ok());
-                    }
+                    Some((read_u32(t, base)?, read_u32(t, base + 4)?.min(0x10_FFFF)))
+                });
+                for code in covered(ranges) {
+                    push(code, lookup_groups(t, code, self.format == 13));
                 }
             }
             _ => {}
         }
         out
     }
+}
+
+/// The codes the inclusive `ranges` cover, each once, in order; empty ranges are skipped.
+fn covered(ranges: impl Iterator<Item = (u32, u32)>) -> impl Iterator<Item = u32> {
+    let mut ranges: Vec<(u32, u32)> = ranges.filter(|(start, end)| start <= end).collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged.into_iter().flat_map(|(start, end)| start..=end)
 }
 
 fn lookup_format2(t: &[u8], code: u32) -> Option<u16> {

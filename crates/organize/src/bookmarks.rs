@@ -62,7 +62,7 @@ fn get(matches: &ArgMatches, _ctx: &Ctx) -> Output {
     Ok(map)
 }
 
-fn clear(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn clear(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let out = out_path(matches, &src, "unbookmarked")?;
     let mut doc = open::load(&src, Lib::PyMuPdf)?;
@@ -70,7 +70,7 @@ fn clear(matches: &ArgMatches, _ctx: &Ctx) -> Output {
         return Err(open::still_encrypted());
     }
     let removed = clear_outline(&mut doc)?;
-    open::save_mupdf(&doc, &out)?;
+    open::save_mupdf(ctx, &doc, &out)?;
     let mut map = result("bookmarks-clear", vec![display(&src)], vec![display(&out)]);
     map.insert("removed".into(), removed.into());
     Ok(map)
@@ -103,7 +103,7 @@ fn key<'a>(row: &'a Value, key: &str) -> Result<&'a Value, GoatError> {
         .ok_or_else(|| GoatError::exception("KeyError", format!("'{key}'")))
 }
 
-fn set(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn set(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let out = out_path(matches, &src, "outlined")?;
     let path = paths::expanduser(required::<String>(matches, "data")?);
@@ -156,7 +156,7 @@ fn set(matches: &ArgMatches, _ctx: &Ctx) -> Output {
         }
     }
     write_outline(&mut doc, &rows)?;
-    open::save_mupdf(&doc, &out)?;
+    open::save_mupdf(ctx, &doc, &out)?;
     let mut map = result("bookmarks-set", vec![display(&src)], vec![display(&out)]);
     map.insert("count".into(), rows.len().into());
     Ok(map)

@@ -13,6 +13,7 @@ roxmltree = "0.21.1"
 goat-common = { workspace = true }
 pdf-core = { workspace = true }
 pdf-font = { workspace = true }
+pdf-host = { workspace = true }
 pdf-interp = { workspace = true }
 pdf-text = { workspace = true }
 

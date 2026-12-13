@@ -382,11 +382,11 @@ fn flatten_appearances(
     Ok(())
 }
 
-fn pages(matches: &ArgMatches, _: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn pages(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let (mut doc, source) = open(required::<String>(matches, "file")?, "pymupdf")?;
     let output = crate::forms::output(matches, &source, "flattened", "pdf")?;
     flatten_appearances(&mut doc, true, true)?;
-    crate::forms::save(&doc, &output, true)?;
+    crate::forms::save(ctx, &doc, &output, true)?;
     let mut output = result(
         "pages-flatten",
         &source,

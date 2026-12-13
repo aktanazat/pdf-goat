@@ -9,9 +9,6 @@ use crate::predefined::{self, UnicodeRuns};
 use crate::ps::{Lexer, Token};
 use crate::sfnt::decode_utf16be;
 
-/// Deepest chain of predefined `usecmap` references followed.
-const MAX_USECMAP_DEPTH: u32 = 8;
-
 /// A codespace range: codes of `len` bytes whose every byte lies between the matching bytes of
 /// `low` and `high`. Bytes past `len` are zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,7 +226,7 @@ impl CMap {
         }
         let index =
             predefined::find_code_cmap(name).ok_or(FontError::Missing("predefined CMap"))?;
-        load_predefined(index, 0)
+        load_predefined(index, &mut Vec::new())
     }
 
     /// Parses an embedded CMap stream. A `usecmap` naming a predefined CMap is applied; any other
@@ -311,7 +308,7 @@ impl CMap {
                 Token::Word(b"usecmap") => {
                     if let Some(name) = last_name.take() {
                         let name = String::from_utf8_lossy(&name).into_owned();
-                        match predefined_by_name(&name, 1) {
+                        match predefined_by_name(&name) {
                             Some(b) => base = Some(b),
                             None => own.use_cmap = Some(name),
                         }
@@ -470,27 +467,26 @@ impl CMap {
     }
 }
 
-fn predefined_by_name(name: &str, depth: u32) -> Option<CMap> {
-    if depth > MAX_USECMAP_DEPTH {
-        return None;
-    }
+fn predefined_by_name(name: &str) -> Option<CMap> {
     match name {
         "Identity-H" | "Identity-V" | "OneByteIdentityH" | "OneByteIdentityV" => {
             CMap::predefined(name).ok()
         }
-        _ => load_predefined(predefined::find_code_cmap(name)?, depth).ok(),
+        _ => load_predefined(predefined::find_code_cmap(name)?, &mut Vec::new()).ok(),
     }
 }
 
-fn load_predefined(index: usize, depth: u32) -> Result<CMap> {
-    if depth > MAX_USECMAP_DEPTH {
-        return Err(FontError::LimitExceeded("usecmap depth"));
+/// A predefined CMap with the ones it uses; `chain` holds the ones loading now, outermost
+/// first, so a chain that comes back to one of them fails instead of never ending.
+fn load_predefined(index: usize, chain: &mut Vec<usize>) -> Result<CMap> {
+    if chain.contains(&index) {
+        return Err(FontError::Malformed("predefined CMap uses itself"));
     }
     let data = predefined::load_code_cmap(index)?;
-    let mut cmap = match data.base {
-        Some(b) => load_predefined(b, depth + 1)?,
-        None => CMap::default(),
-    };
+    chain.push(index);
+    let base = data.base.map(|b| load_predefined(b, chain)).transpose();
+    chain.pop();
+    let mut cmap = base?.unwrap_or_default();
     cmap.name = predefined::entry_name(index).map(str::to_owned);
     cmap.vertical = data.vertical;
     cmap.codespaces = data

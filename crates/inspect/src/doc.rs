@@ -7,17 +7,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
-use goat_common::GoatError;
 use goat_common::args::optional;
 use goat_common::paths;
+use goat_common::{Ctx, GoatError};
 use pdf_core::{
     Dict, Document, Encryption, Error as PdfError, ObjRef, Object, Page, PdfString, SaveOptions,
     Stream,
 };
 use serde_json::{Map, Value};
-
-/// Nesting bound for walks over direct objects and resource trees.
-const MAX_DEPTH: usize = 64;
 
 /// The Python library that opened the file in the reference CLI; it decides the text of
 /// the error a damaged file raises.
@@ -157,19 +154,9 @@ fn requested(matches: &ArgMatches, source: &str, suffix: &str) -> Result<String,
     }
 }
 
-/// `ensure_parent(a.output or default_out(src, suffix))`.
+/// `a.output or default_out(src, suffix)`, its parent directory created and its last
+/// component kept as given, for the publish to refuse anything already there.
 pub(crate) fn output_path(
-    matches: &ArgMatches,
-    source: &str,
-    suffix: &str,
-) -> Result<String, GoatError> {
-    Ok(paths::ensure_parent(&requested(matches, source, suffix)?)?
-        .to_string_lossy()
-        .into_owned())
-}
-
-/// The output a verb publishes with `paths::write_new`: its last component is not resolved.
-pub(crate) fn new_output_path(
     matches: &ArgMatches,
     source: &str,
     suffix: &str,
@@ -202,8 +189,15 @@ pub(crate) fn pikepdf_save_options() -> SaveOptions {
     }
 }
 
-pub(crate) fn save(doc: &Document, out: &str, options: &SaveOptions) -> Result<(), GoatError> {
-    doc.save(out, options).map_err(pdf_error)
+/// Publishes `doc` as a new file at `out`.
+pub(crate) fn save(
+    ctx: &Ctx,
+    doc: &Document,
+    out: &str,
+    options: &SaveOptions,
+) -> Result<(), GoatError> {
+    let bytes = doc.save_to_bytes(options).map_err(pdf_error)?;
+    paths::write_new(ctx, Path::new(out), paths::Access::Default, &bytes)
 }
 
 /// Python `round(value, 1)` on a MuPDF single-precision coordinate.
@@ -690,7 +684,6 @@ pub(crate) fn page_fonts(doc: &Document, page: &Page) -> Vec<FontEntry> {
         &page.resources,
         &mut |resources| gather_fonts(doc, resources, &mut out),
         &mut tracer,
-        0,
     );
     out
 }
@@ -703,7 +696,6 @@ pub(crate) fn page_images(doc: &Document, page: &Page) -> Vec<ImageEntry> {
         &page.resources,
         &mut |resources| gather_images(doc, resources, &mut out),
         &mut tracer,
-        0,
     );
     out
 }
@@ -713,9 +705,9 @@ fn scan_resources(
     resources: &Dict,
     gather: &mut dyn FnMut(&Dict),
     tracer: &mut Vec<u32>,
-    depth: usize,
 ) {
-    if depth > MAX_DEPTH {
+    // Resource trees nest as deep as the stack holds; the tracer ends one that loops.
+    if pdf_host::stack::check().is_err() {
         return;
     }
     gather(resources);
@@ -741,7 +733,7 @@ fn scan_resources(
             return;
         }
         tracer.push(xref);
-        scan_resources(doc, &sub, gather, tracer, depth + 1);
+        scan_resources(doc, &sub, gather, tracer);
     }
 }
 
@@ -988,32 +980,33 @@ pub(crate) fn structure(doc: &Document) -> Structure {
 
 /// Every dictionary reachable from `object` without following references.
 pub(crate) fn walk_direct(object: &Object, visit: &mut dyn FnMut(&Dict)) {
-    fn walk(object: &Object, visit: &mut dyn FnMut(&Dict), depth: usize) {
-        if depth > MAX_DEPTH {
+    fn walk(object: &Object, visit: &mut dyn FnMut(&Dict)) {
+        // Direct objects cannot contain themselves; they nest as deep as the stack holds.
+        if pdf_host::stack::check().is_err() {
             return;
         }
         match object {
             Object::Dict(dict) => {
                 visit(dict);
                 for (_, value) in dict.iter() {
-                    walk(value, visit, depth + 1);
+                    walk(value, visit);
                 }
             }
             Object::Stream(stream) => {
                 visit(&stream.dict);
                 for (_, value) in stream.dict.iter() {
-                    walk(value, visit, depth + 1);
+                    walk(value, visit);
                 }
             }
             Object::Array(items) => {
                 for item in items {
-                    walk(item, visit, depth + 1);
+                    walk(item, visit);
                 }
             }
             _ => {}
         }
     }
-    walk(object, visit, 0);
+    walk(object, visit);
 }
 
 // ----------------------------------------------------------------------------------- //

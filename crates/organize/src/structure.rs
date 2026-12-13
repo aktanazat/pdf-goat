@@ -12,13 +12,8 @@ use pdf_core::{Dict, Document, ObjRef, Object};
 use serde_json::{Map, Value};
 
 use crate::dest;
-use crate::open::{
-    self, Lib, display, one_based, out_path, pdf_error, result, save_atomic, source,
-};
+use crate::open::{self, Lib, display, one_based, out_path, pdf_error, result, source};
 use crate::outline;
-
-/// Deepest page tree walked for an inherited `/Rotate`.
-const MAX_TREE_DEPTH: usize = 64;
 
 type Output = Result<Map<String, Value>, GoatError>;
 
@@ -93,13 +88,13 @@ pub(crate) fn register(registry: &mut Registry) {
 /// `merge`: every page of every input, in order, into a new document (pikepdf
 /// `pages.extend`): the inputs' outlines and forms stay behind, links between copied
 /// pages follow them.
-fn merge(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn merge(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let sources = many::<String>(matches, "files")?
         .into_iter()
         .map(|file| paths::resolve(file))
         .collect::<Result<Vec<_>, _>>()?;
     let requested = optional::<String>(matches, "output")?.filter(|path| !path.is_empty());
-    let out = paths::ensure_parent(requested.map_or("merged.pdf", String::as_str))?;
+    let out = paths::new_output(requested.map_or("merged.pdf", String::as_str))?;
     let mut merged = Document::new();
     let mut total = 0;
     for src in &sources {
@@ -109,7 +104,7 @@ fn merge(matches: &ArgMatches, _ctx: &Ctx) -> Output {
         merged.import_pages(&pdf, &pages, at).map_err(pdf_error)?;
         total += pages.len();
     }
-    open::save_qpdf_new(&merged, &out)?;
+    open::save_qpdf_new(ctx, &merged, &out)?;
     let inputs = sources.iter().map(|src| display(src)).collect();
     let mut map = result("merge", inputs, vec![display(&out)]);
     map.insert("merged_pages".to_owned(), Value::from(total));
@@ -133,7 +128,7 @@ fn split(matches: &ArgMatches, ctx: &Ctx) -> Output {
         let mut chunk = Document::new();
         chunk.import_pages(&pdf, &pages, 0).map_err(pdf_error)?;
         let out = outdir.join(format!("{stem}_{:03}.pdf", part + 1));
-        save_atomic(ctx, &out, |partial| open::save_qpdf_new(&chunk, partial))?;
+        open::save_qpdf_new(ctx, &chunk, &out)?;
         outputs.push(display(&out));
     }
     let parts = outputs.len();
@@ -153,9 +148,7 @@ fn extract(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let pages = parse_pages(required::<String>(matches, "pages")?, count)?;
     let mut extracted = Document::new();
     extracted.import_pages(&pdf, &pages, 0).map_err(pdf_error)?;
-    save_atomic(ctx, &out, |partial| {
-        open::save_qpdf_new(&extracted, partial)
-    })?;
+    open::save_qpdf_new(ctx, &extracted, &out)?;
     let mut map = result("extract", vec![display(&src)], vec![display(&out)]);
     map.insert("pages".to_owned(), one_based(&pages));
     Ok(map)
@@ -179,7 +172,7 @@ fn delete(matches: &ArgMatches, ctx: &Ctx) -> Output {
         }
         delete_pages(&mut doc, &dropped)?;
     }
-    save_atomic(ctx, &out, |partial| open::save_mupdf(&doc, partial))?;
+    open::save_mupdf(ctx, &doc, &out)?;
     let mut map = result("delete", vec![display(&src)], vec![display(&out)]);
     map.insert("deleted_pages".to_owned(), one_based(&dropped));
     map.insert(
@@ -299,7 +292,7 @@ fn reorder(matches: &ArgMatches, ctx: &Ctx) -> Output {
     }
     permute(&mut doc, &order)?;
     crate::select::cleanup(&mut doc)?;
-    save_atomic(ctx, &out, |partial| open::save_mupdf(&doc, partial))?;
+    open::save_mupdf(ctx, &doc, &out)?;
     let mut map = result("reorder", vec![display(&src)], vec![display(&out)]);
     map.insert("order".to_owned(), one_based(&order));
     Ok(map)
@@ -324,7 +317,7 @@ fn permute(doc: &mut Document, order: &[usize]) -> Result<(), GoatError> {
 
 /// `rotate`: turn the `--pages` selection (every page when absent or empty) by `--deg`
 /// relative to its current rotation.
-fn rotate(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn rotate(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let deg = *required::<i64>(matches, "deg")?;
     if deg % 90 != 0 {
         return Err(GoatError::message("--deg must be a multiple of 90"));
@@ -344,7 +337,7 @@ fn rotate(matches: &ArgMatches, _ctx: &Ctx) -> Output {
             rotate_page(&mut pdf, id, deg)?;
         }
     }
-    open::save_qpdf(&pdf, &out)?;
+    open::save_qpdf(ctx, &pdf, &out)?;
     let mut map = result("rotate", vec![display(&src)], vec![display(&out)]);
     map.insert("rotated_pages".to_owned(), one_based(&selected));
     map.insert("deg".to_owned(), Value::from(deg));
@@ -371,16 +364,22 @@ fn rotate_page(doc: &mut Document, id: ObjRef, angle: i64) -> Result<(), GoatErr
 
 /// The first integer `/Rotate` on the page or up its `/Parent` chain, read as a C `int`
 /// (a value outside its range clamps to one that is not a multiple of 90).
+/// A `/Parent` chain that comes back to a node ends there.
 fn inherited_rotate(doc: &Document, page: &Dict) -> Result<i64, GoatError> {
     let mut node = page.clone();
-    for _ in 0..MAX_TREE_DEPTH {
+    let mut seen = std::collections::HashSet::new();
+    loop {
         if let Object::Integer(value) = doc.resolve_key(&node, b"Rotate").map_err(pdf_error)? {
             return Ok(i32::try_from(value).map_or(0, i64::from));
         }
+        if let Some(parent) = node.get(b"Parent").and_then(Object::as_reference)
+            && !seen.insert(parent)
+        {
+            return Ok(0);
+        }
         match doc.resolve_key(&node, b"Parent").map_err(pdf_error)? {
             Object::Dict(parent) => node = parent,
-            _ => break,
+            _ => return Ok(0),
         }
     }
-    Ok(0)
 }

@@ -307,7 +307,12 @@ fn text_pages_reads_only_the_selected_pages_in_every_form() {
         fs::read_to_string(output).expect("text output"),
         "two\n\nthree\n"
     );
-    let plain = run(dir, &["text", &source, "-o", output]).expect("export all");
+    let all = dir.join("all.txt");
+    let plain = run(
+        dir,
+        &["text", &source, "-o", all.to_str().expect("UTF-8 path")],
+    )
+    .expect("export all");
     assert!(plain.get("selected_pages").is_none());
     let layout = run(dir, &["text", &source, "--layout", "--pages", "2"]).expect("layout range");
     let pages = layout["pages"].as_array().expect("layout pages");
@@ -391,12 +396,19 @@ fn cache_cold_warm_and_bypassed_receipts_agree_for_every_cached_verb() {
         vec!["search", &source, "New York"],
         vec!["compare", "text", &source, &source],
     ] {
-        let cold = run(dir, &args).expect("cold extraction");
-        let warm = run(dir, &args).expect("cached extraction");
+        // Each run publishes its own output: the one before is moved out of its way.
+        let fresh = |args: &[&str]| {
+            if args.contains(&"-o") {
+                let _ = fs::remove_file(output);
+            }
+            run(dir, args)
+        };
+        let cold = fresh(&args).expect("cold extraction");
+        let warm = fresh(&args).expect("cached extraction");
         assert_eq!(warm, cold);
         let mut bypassed = args;
         bypassed.push("--no-cache");
-        assert_eq!(run(dir, &bypassed).expect("uncached extraction"), cold);
+        assert_eq!(fresh(&bypassed).expect("uncached extraction"), cold);
     }
     assert_eq!(
         fs::read_to_string(output).expect("export"),

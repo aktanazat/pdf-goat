@@ -6,8 +6,6 @@ use pdf_core::{Dict, Document, ObjRef, Object};
 use crate::appearance::{child_dict, dict, store_child};
 use crate::{error, field_full_name, page_widgets, update_widget_appearance};
 
-const MAX_DEPTH: usize = 128;
-
 /// Clear a field's live, reset, and rich-text values, including shared parents.
 ///
 /// Every widget with the selected full field name is rebuilt. Old normal,
@@ -30,19 +28,12 @@ pub fn clear_field_value(doc: &mut Document, widget: ObjRef) -> Result<(), GoatE
     // /DV or /RV could survive a full garbage-collecting save through /Fields.
     let acro = child_dict(doc, &doc.catalog().map_err(error)?, b"AcroForm")?;
     let fields = doc.resolve_key(&acro, b"Fields").map_err(error)?;
-    let mut pending: Vec<_> = fields
-        .as_array()
-        .unwrap_or(&[])
-        .iter()
-        .map(|o| (o.clone(), 0_usize))
-        .collect();
+    // Walked with a work list: the visited set ends a tree that leads back to a field.
+    let mut pending: Vec<Object> = fields.as_array().unwrap_or(&[]).to_vec();
     let mut visited = HashSet::new();
     let mut affected: HashSet<ObjRef> = widgets.iter().copied().collect();
     affected.insert(widget);
-    while let Some((object, depth)) = pending.pop() {
-        if depth >= MAX_DEPTH {
-            return Err(GoatError::message("form field nesting exceeds 128"));
-        }
+    while let Some(object) = pending.pop() {
         if let Some(id) = object.as_reference()
             && !visited.insert(id)
         {
@@ -55,32 +46,24 @@ pub fn clear_field_value(doc: &mut Document, widget: ObjRef) -> Result<(), GoatE
             affected.insert(id);
         }
         let kids = doc.resolve_key(&field, b"Kids").map_err(error)?;
-        pending.extend(
-            kids.as_array()
-                .unwrap_or(&[])
-                .iter()
-                .map(|o| (o.clone(), depth + 1)),
-        );
+        pending.extend(kids.as_array().unwrap_or(&[]).iter().cloned());
     }
 
-    let mut ancestors: Vec<_> = affected.iter().map(|id| (*id, 0_usize)).collect();
+    let mut ancestors: Vec<ObjRef> = affected.iter().copied().collect();
     let mut visited = HashSet::new();
-    while let Some((id, depth)) = ancestors.pop() {
-        if depth >= MAX_DEPTH {
-            return Err(GoatError::message("form field parent nesting exceeds 128"));
-        }
+    while let Some(id) = ancestors.pop() {
         if !visited.insert(id) {
             continue;
         }
         let field = dict(doc, &Object::Reference(id))?;
         if let Some(parent) = field.get_ref(b"Parent") {
             affected.insert(parent);
-            ancestors.push((parent, depth + 1));
+            ancestors.push(parent);
         }
     }
     for id in affected {
         let mut field = dict(doc, &Object::Reference(id))?;
-        clear_dictionary(&mut field, 0)?;
+        clear_dictionary(&mut field)?;
         doc.set(id, field);
     }
     for id in widgets {
@@ -145,10 +128,10 @@ pub fn detach_widgets(doc: &mut Document, widgets: &HashSet<ObjRef>) -> Result<(
     Ok(())
 }
 
-fn clear_dictionary(field: &mut Dict, depth: usize) -> Result<(), GoatError> {
-    if depth >= MAX_DEPTH {
-        return Err(GoatError::message("form field parent nesting exceeds 128"));
-    }
+/// Clears `field` and the direct parents it holds, as deep as the stack holds them.
+fn clear_dictionary(field: &mut Dict) -> Result<(), GoatError> {
+    pdf_host::stack::check()
+        .map_err(|_| GoatError::message("form field parents nest deeper than the stack holds"))?;
     for key in [b"V".as_slice(), b"DV", b"RV", b"I", b"AP"] {
         field.remove(key);
     }
@@ -156,7 +139,7 @@ fn clear_dictionary(field: &mut Dict, depth: usize) -> Result<(), GoatError> {
         field.insert("AS", Object::name("Off"));
     }
     if let Some(Object::Dict(parent)) = field.get_mut(b"Parent") {
-        clear_dictionary(parent, depth + 1)?;
+        clear_dictionary(parent)?;
     }
     Ok(())
 }

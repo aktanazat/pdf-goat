@@ -277,25 +277,16 @@ pub fn default_out(source: &str, suffix: &str, ext: &str) -> Result<String, Goat
     Ok(format!("{root}{}", parts.join("/")))
 }
 
-/// `ensure_parent(path)`: the resolved output path, with its parent directory created.
-pub fn ensure_parent(path: &str) -> Result<PathBuf, GoatError> {
-    let resolved = resolve_lenient(&expanduser(path))?;
-    if let Some(parent) = resolved.parent() {
-        mkdir_parents(parent)?;
-    }
-    Ok(resolved)
-}
-
-/// The path for a verb that publishes with [`write_new`]: the parent directory resolved and
-/// created, and the last component kept as given. A symlink there, dangling or not, is then
-/// refused by the publish instead of followed to wherever it points.
+/// The path every command's output gets, for an [`Output`] to publish: the parent directory
+/// resolved and created, and the last component kept as given. A symlink there, dangling or
+/// not, is then refused by the publish instead of followed to wherever it points.
 pub fn new_output(path: &str) -> Result<PathBuf, GoatError> {
     let (parent, name) = output_parts(path)?;
     mkdir_parents(&parent)?;
     Ok(parent.join(name))
 }
 
-/// What [`new_output`] and [`write_new`] would do with `path`, creating nothing: the path, or
+/// What [`new_output`] and an [`Output`] would do with `path`, creating nothing: the path, or
 /// the error the publish gives when something already has its name.
 pub fn check_new_output(path: &str) -> Result<PathBuf, GoatError> {
     let (parent, name) = output_parts(path)?;
@@ -364,9 +355,9 @@ pub fn mkdir_parents(path: &Path) -> Result<(), GoatError> {
     }
 }
 
-/// How [`write_new`] put a file in place.
+/// How [`Output::publish`] put a file in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Published {
+enum Published {
     /// Renamed or linked into place complete: a write cut short leaves nothing at the
     /// destination.
     Whole,
@@ -379,7 +370,7 @@ pub enum Published {
 
 impl Published {
     /// The warning a receipt carries when the output did not arrive whole in one step.
-    pub fn warning(self) -> Option<&'static str> {
+    fn warning(self) -> Option<&'static str> {
         match self {
             Published::Whole => None,
             Published::Reserved => Some(
@@ -395,104 +386,237 @@ impl Published {
 /// The directory under the state directory where each write records the files it makes.
 const JOURNALS: &str = "writes";
 
-/// Publish a complete candidate as a new file at `path`, readable only by its owner, without
-/// replacing anything already there: a source, a hard link, a symlink (dangling or not), or an
-/// older output. The caller has already validated the bytes.
+/// Who may read a new output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Its owner alone (mode 0600): what redaction, encryption and decryption write.
+    Owner,
+    /// Whoever the mode a new file gets (0666 less the umask) lets read it.
+    Default,
+}
+
+/// A new file on its way to `path`. Every command's output goes through one: its bytes reach
+/// disk in a private temporary file beside `path` first, which [`Output::publish`] then gives
+/// `path`'s name without replacing anything there: a source, a hard link, a symlink (dangling
+/// or not), or an older output. So no command writes over its input or another file, and a
+/// write cut short leaves nothing at `path`.
 ///
-/// They reach disk in a private temporary file beside `path` first. The final name appears
-/// through a rename that refuses an existing one, a hard link where the volume has no such
-/// rename, or, on a volume with neither (exFAT), a rename over an empty file of this write's
-/// own that took the name with `O_EXCL` first ([`Published::Reserved`]). Only a volume that
-/// cannot rename at all gets the bytes written at the name itself ([`Published::InPlace`]).
+/// The final name appears through a rename that refuses an existing one, a hard link where
+/// the volume has no such rename, or, on a volume with neither (exFAT), a rename over an empty
+/// file of this write's own that took the name with `O_EXCL` first. Only a volume that cannot
+/// rename at all gets the bytes copied in at the name itself. The last two warn in the receipt.
 ///
-/// A write removes only files it made itself: on every error, and when a signal ends the
-/// process. Each write records the files it makes, with their device and inode, in a journal
-/// of its own under `ctx`'s state directory, locked while the write runs; a later write removes
-/// the files a journal nobody holds names, when they are still those files, and then the
-/// journal.
-pub fn write_new(ctx: &Ctx, path: &Path, bytes: &[u8]) -> Result<Published, GoatError> {
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let journals = ctx.home().join(JOURNALS);
-    sweep(&journals);
-    let mut guard = cleanup::Guard::arm();
-    let mut journal = Journal::open(&journals);
-    if let Some(journal) = &journal {
-        guard.add(&journal.path);
+/// A write removes only files it made itself: on every error, and, for the one write at a time
+/// that holds the signal guard, when a signal ends the process. Each write records the files it
+/// makes, with their device and inode, in a journal of its own under the state directory,
+/// locked while the write runs; a later write removes the files a journal nobody holds names,
+/// when they are still those files, and then the journal.
+pub struct Output {
+    path: PathBuf,
+    temporary: PathBuf,
+    file: fs::File,
+    /// Whether the temporary file is gone: published or removed.
+    done: bool,
+    guard: Option<cleanup::Guard>,
+    /// Held while the write lasts: dropping it ends the record.
+    journal: Option<Journal>,
+}
+
+impl std::fmt::Debug for Output {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Output")
+            .field("path", &self.path)
+            .field("temporary", &self.temporary)
+            .finish_non_exhaustive()
     }
-    let (temporary, mut file) = temporary_in(directory, path, 0o600)?;
-    guard.add(&temporary);
-    if let Some(journal) = &mut journal {
-        journal.record(&temporary);
+}
+
+impl Output {
+    /// Plans a new file at `path`, refusing a `path` that already names anything.
+    pub fn new(ctx: &Ctx, path: impl Into<PathBuf>, access: Access) -> Result<Self, GoatError> {
+        Self::plan(ctx, path.into(), access, false)
     }
-    let fail = |error: io::Error, temporary: &Path| -> GoatError {
-        match fs::remove_file(temporary) {
-            Ok(()) => GoatError::os(&error, path),
+
+    /// [`Output::new`] for a writer that picks its format from the name it writes to: the
+    /// temporary file ends in the extension `path` has.
+    pub fn named_like(
+        ctx: &Ctx,
+        path: impl Into<PathBuf>,
+        access: Access,
+    ) -> Result<Self, GoatError> {
+        Self::plan(ctx, path.into(), access, true)
+    }
+
+    fn plan(ctx: &Ctx, path: PathBuf, access: Access, extension: bool) -> Result<Self, GoatError> {
+        if fs::symlink_metadata(&path).is_ok() {
+            return Err(GoatError::os(
+                &io::Error::from_raw_os_error(libc::EEXIST),
+                &path,
+            ));
+        }
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf();
+        let journals = ctx.home().join(JOURNALS);
+        sweep(&journals);
+        let mut guard = cleanup::Guard::arm();
+        let mut journal = Journal::open(&journals);
+        if let (Some(guard), Some(journal)) = (&mut guard, &journal) {
+            guard.add(&journal.path);
+        }
+        let mode = match access {
+            Access::Owner => 0o600,
+            Access::Default => 0o666,
+        };
+        let extension = path.extension().filter(|_| extension);
+        let (temporary, file) = temporary_in(&directory, &path, mode, extension)?;
+        if let Some(guard) = &mut guard {
+            guard.add(&temporary);
+        }
+        if let Some(journal) = &mut journal {
+            journal.record(&temporary);
+        }
+        Ok(Self {
+            path,
+            temporary,
+            file,
+            done: false,
+            guard,
+            journal,
+        })
+    }
+
+    /// The temporary file, for a writer that takes a path.
+    pub fn temporary(&self) -> &Path {
+        &self.temporary
+    }
+
+    /// The name the file will have.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Appends `bytes` to the temporary file.
+    pub fn write_all(&mut self, bytes: &[u8]) -> Result<(), GoatError> {
+        self.file
+            .write_all(bytes)
+            .map_err(|error| GoatError::os(&error, &self.path))
+    }
+
+    /// Appends the contents of the file at `from`, read as it streams.
+    pub fn copy_from(&mut self, from: &Path) -> Result<(), GoatError> {
+        let mut source = fs::File::open(from).map_err(|error| GoatError::os(&error, from))?;
+        io::copy(&mut source, &mut self.file)
+            .map(drop)
+            .map_err(|error| GoatError::os_pair(&error, from, &self.path))
+    }
+
+    /// Flushes the finished temporary file to disk and gives it its name, noting in `ctx` the
+    /// warning a receipt carries when that took more than one step.
+    pub fn publish(mut self, ctx: &Ctx) -> Result<(), GoatError> {
+        // A writer that took the path may have replaced the file the handle names.
+        let synced = fs::File::open(&self.temporary).and_then(|file| file.sync_all());
+        if let Err(error) = synced {
+            return Err(self.fail(&error));
+        }
+        let published = self.place()?;
+        if let Some(warning) = published.warning() {
+            ctx.note(warning);
+        }
+        Ok(())
+    }
+
+    fn place(&mut self) -> Result<Published, GoatError> {
+        match rename_new(&self.temporary, &self.path) {
+            Ok(()) => return Ok(self.placed(Published::Whole)),
+            Err(error) if !unsupported(&error) => return Err(self.fail(&error)),
+            Err(_) => {}
+        }
+        match fs::hard_link(&self.temporary, &self.path) {
+            Ok(()) => {
+                // The output is in place; a temporary name a failed unlink leaves is journaled.
+                let _ = fs::remove_file(&self.temporary);
+                return Ok(self.placed(Published::Whole));
+            }
+            Err(error) if unsupported(&error) || error.raw_os_error() == Some(libc::EPERM) => {}
+            Err(error) => return Err(self.fail(&error)),
+        }
+        // Take the name with an empty file of this write's own, which a signal may then remove:
+        // nothing that was there before is ever pointed at.
+        if let Err(error) = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&self.path)
+        {
+            return Err(self.fail(&error));
+        }
+        if let Some(guard) = &mut self.guard {
+            guard.add(&self.path);
+        }
+        if let Some(journal) = &mut self.journal {
+            journal.record(&self.path);
+        }
+        match fs::rename(&self.temporary, &self.path) {
+            Ok(()) => Ok(self.placed(Published::Reserved)),
+            Err(error) if unsupported(&error) => {
+                let copied = fs::File::open(&self.temporary).and_then(|mut from| {
+                    let mut to = fs::OpenOptions::new().write(true).open(&self.path)?;
+                    io::copy(&mut from, &mut to)?;
+                    to.sync_all()
+                });
+                if let Err(error) = copied {
+                    let _ = fs::remove_file(&self.path);
+                    return Err(self.fail(&error));
+                }
+                let _ = fs::remove_file(&self.temporary);
+                Ok(self.placed(Published::InPlace))
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&self.path);
+                Err(self.fail(&error))
+            }
+        }
+    }
+
+    fn placed(&mut self, published: Published) -> Published {
+        self.done = true;
+        if let Some(guard) = &mut self.guard {
+            guard.clear();
+        }
+        published
+    }
+
+    /// Removes the temporary file after `error`, saying so when that fails too.
+    fn fail(&mut self, error: &io::Error) -> GoatError {
+        self.done = true;
+        match fs::remove_file(&self.temporary) {
+            Ok(()) => GoatError::os(error, &self.path),
             Err(cleanup) => GoatError::message(format!(
                 "candidate write failed ({error}); temporary file cleanup failed at {} ({cleanup})",
-                temporary.display()
+                self.temporary.display()
             )),
         }
-    };
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        return Err(fail(error, &temporary));
     }
-    drop(file);
-    match rename_new(&temporary, path) {
-        Ok(()) => {
-            guard.clear();
-            return Ok(Published::Whole);
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        // A write that never reached `publish` failed: its temporary file goes, and a failed
+        // cleanup must not hide the verb's own error.
+        if !self.done {
+            let _ = fs::remove_file(&self.temporary);
         }
-        Err(error) if !unsupported(&error) => return Err(fail(error, &temporary)),
-        Err(_) => {}
     }
-    match fs::hard_link(&temporary, path) {
-        Ok(()) => {
-            guard.clear();
-            // The output is in place; a temporary name a failed unlink leaves is journaled.
-            let _ = fs::remove_file(&temporary);
-            return Ok(Published::Whole);
-        }
-        Err(error) if unsupported(&error) || error.raw_os_error() == Some(libc::EPERM) => {}
-        Err(error) => return Err(fail(error, &temporary)),
-    }
-    // Take the name with an empty file of this write's own, which a signal may then remove:
-    // nothing that was there before is ever pointed at.
-    if let Err(error) = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-    {
-        return Err(fail(error, &temporary));
-    }
-    guard.add(path);
-    if let Some(journal) = &mut journal {
-        journal.record(path);
-    }
-    let published = match fs::rename(&temporary, path) {
-        Ok(()) => Published::Reserved,
-        Err(error) if unsupported(&error) => {
-            let written = fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()));
-            if let Err(error) = written {
-                let _ = fs::remove_file(path);
-                return Err(fail(error, &temporary));
-            }
-            let _ = fs::remove_file(&temporary);
-            Published::InPlace
-        }
-        Err(error) => {
-            let _ = fs::remove_file(path);
-            return Err(fail(error, &temporary));
-        }
-    };
-    guard.clear();
-    Ok(published)
+}
+
+/// Publishes `bytes` as a new file at `path` through an [`Output`].
+pub fn write_new(ctx: &Ctx, path: &Path, access: Access, bytes: &[u8]) -> Result<(), GoatError> {
+    let mut output = Output::new(ctx, path, access)?;
+    output.write_all(bytes)?;
+    output.publish(ctx)
 }
 
 /// An error a volume gives for an operation it does not implement.
@@ -505,15 +629,22 @@ fn unsupported(error: &io::Error) -> bool {
 
 /// A new file `.pdf-goat.{pid}.{n}.part` in `directory` with `mode` (before the umask),
 /// created only if no file has the name: short, so any name the volume allows for the output
-/// can be published.
+/// can be published. With an `extension`, the name ends in it: `.pdf-goat.{pid}.{n}.part.aiff`.
 fn temporary_in(
     directory: &Path,
     path: &Path,
     mode: u32,
+    extension: Option<&std::ffi::OsStr>,
 ) -> Result<(PathBuf, fs::File), GoatError> {
     let mut attempt = 0_u64;
     loop {
-        let temporary = directory.join(format!(".pdf-goat.{}.{attempt}.part", std::process::id()));
+        let mut name =
+            std::ffi::OsString::from(format!(".pdf-goat.{}.{attempt}.part", std::process::id()));
+        if let Some(extension) = extension {
+            name.push(".");
+            name.push(extension);
+        }
+        let temporary = directory.join(name);
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -695,6 +826,8 @@ mod cleanup {
     static PATHS: [[AtomicU8; CAPACITY]; SLOTS] =
         [const { [const { AtomicU8::new(0) }; CAPACITY] }; SLOTS];
     static ARMED: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
+    /// Whether a write holds the guard.
+    static HELD: AtomicBool = AtomicBool::new(false);
 
     extern "C" fn remove_and_end(signal: libc::c_int) {
         for (armed, stored) in ARMED.iter().zip(&PATHS) {
@@ -716,15 +849,19 @@ mod cleanup {
         }
     }
 
-    /// The handlers it replaced, restored when it drops. One write at a time: a second
-    /// guard would take over the slots.
+    /// The handlers it replaced, restored when it drops. One write at a time holds it, since
+    /// a handler can read only fixed slots; writes running alongside it rely on the journal.
     pub(super) struct Guard {
         previous: Vec<(libc::c_int, libc::sigaction)>,
         used: usize,
     }
 
     impl Guard {
-        pub(super) fn arm() -> Guard {
+        /// `None` while another write holds the guard.
+        pub(super) fn arm() -> Option<Guard> {
+            if HELD.swap(true, Ordering::SeqCst) {
+                return None;
+            }
             for armed in &ARMED {
                 armed.store(false, Ordering::SeqCst);
             }
@@ -750,7 +887,7 @@ mod cleanup {
                     guard.previous.push((signal, old));
                 }
             }
-            guard
+            Some(guard)
         }
 
         /// Adds `path`, a file this write made, to those a signal removes.
@@ -782,6 +919,7 @@ mod cleanup {
                 // SAFETY: `old` is the action sigaction returned for this signal.
                 unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
             }
+            HELD.store(false, Ordering::SeqCst);
         }
     }
 }
@@ -818,68 +956,6 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// `AtomicOutput`: write a new temporary file beside the output, then
-/// [`commit`](Self::commit) renames it over `path`. The temporary file is created only if no
-/// file has its name, so the one it removes, whether or not the write succeeded, is its own;
-/// a journal in the state directory records it, so a later write removes it when this one is
-/// killed before it can.
-#[derive(Debug)]
-pub struct AtomicOutput {
-    path: PathBuf,
-    partial: PathBuf,
-    /// Held while the write lasts: dropping it ends the record.
-    _journal: Option<Journal>,
-}
-
-impl AtomicOutput {
-    /// Plans a write of `path` through a new temporary file beside it, with the permissions a
-    /// newly created file gets.
-    pub fn new(ctx: &Ctx, path: impl Into<PathBuf>) -> Result<Self, GoatError> {
-        let path = path.into();
-        let directory = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."))
-            .to_path_buf();
-        let journals = ctx.home().join(JOURNALS);
-        sweep(&journals);
-        let mut journal = Journal::open(&journals);
-        let (partial, _) = temporary_in(&directory, &path, 0o666)?;
-        if let Some(journal) = &mut journal {
-            journal.record(&partial);
-        }
-        Ok(Self {
-            path,
-            partial,
-            _journal: journal,
-        })
-    }
-
-    /// The file to write.
-    pub fn partial(&self) -> &Path {
-        &self.partial
-    }
-
-    /// The file the partial becomes.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Renames the finished partial over the output.
-    pub fn commit(self) -> Result<(), GoatError> {
-        fs::rename(&self.partial, &self.path)
-            .map_err(|error| GoatError::os_pair(&error, &self.partial, &self.path))
-    }
-}
-
-impl Drop for AtomicOutput {
-    fn drop(&mut self) {
-        // After a commit there is nothing left to remove, and a failed cleanup must not hide
-        // the verb's own result.
-        let _ = fs::remove_file(&self.partial);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,11 +969,11 @@ mod tests {
         let journals = home.path().join(JOURNALS);
         let mut journal = Journal::open(&journals).expect("journal");
         let (left, _) =
-            temporary_in(out.path(), &out.path().join("a.pdf"), 0o600).expect("temporary");
+            temporary_in(out.path(), &out.path().join("a.pdf"), 0o600, None).expect("temporary");
         journal.record(&left);
         // A recorded name that now holds another file: the user's, which stays.
         let (replaced, _) =
-            temporary_in(out.path(), &out.path().join("b.pdf"), 0o600).expect("temporary");
+            temporary_in(out.path(), &out.path().join("b.pdf"), 0o600, None).expect("temporary");
         journal.record(&replaced);
         let record = fs::read(&journal.path).expect("journal bytes");
         let journal_path = journal.path.clone();
@@ -911,7 +987,13 @@ mod tests {
         for name in lookalikes {
             fs::write(out.path().join(name), b"user data").expect("lookalike");
         }
-        write_new(&ctx, &out.path().join("candidate.pdf"), b"complete").expect("publish");
+        write_new(
+            &ctx,
+            &out.path().join("candidate.pdf"),
+            Access::Owner,
+            b"complete",
+        )
+        .expect("publish");
         assert!(!left.exists(), "the killed write's temporary file stays");
         assert_eq!(fs::read(&replaced).expect("kept"), b"the user's own file");
         for name in lookalikes {

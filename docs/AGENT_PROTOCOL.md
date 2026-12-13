@@ -158,12 +158,16 @@ code 32 one byte, or whose program cannot be rebuilt keeps its numbering, and th
 receipt warns: it loses ToUnicode entries, widths, names, CIDSet bits and the
 glyphs only the removed text used, emptied in place. A font without an embedded
 program keeps the codes its encoding gives, which a viewer needs to find its
-glyphs, losing the same records. A record several fonts share keeps what any of
+glyphs, losing the same records, and the receipt names it too. A record several fonts share keeps what any of
 them still shows. A table that also covers glyphs the document never showed, such
 as a full font program or a `/Widths` array filled for every code, is left whole,
 so the removed glyphs leave no gap to read in it; so are the fonts of an
 interactive form's default resources. Every glyph the document still shows is
-then checked to keep its outline and place, or nothing is written.
+then checked to keep its outline and place, or nothing is written: from the one
+reading of the pages, each code they showed must draw the same outline (a Type 3
+glyph, the same procedure) and move the pen as far in its font as rewritten, and
+each show operation of a renumbered font must hold the new codes in order, so no
+page is read a second time.
 Annotations are selected where a viewer draws them, from their resolved `/Rect`,
 flags, page rotation and appearance; they are removed with their popups and
 replies. A widget a region touches is deleted, appearance, icon, caption and
@@ -293,7 +297,7 @@ Every `rect` a result carries is `[x0, y0, x1, y1]` in points on the page's crop
 
 `get images` preserves stored compression where possible: `.jpg` for DCT, `.jp2` for JPX, `.tif` for CCITT, `.tiff` for CMYK rasters, and `.png` otherwise. A stencil mask is written with the PDF's sample values, not its painted appearance. Other supported streams are decoded and re-encoded by the native codecs; an unsupported encoding returns an error.
 
-`split`, `extract`, `delete`, `reorder`, `render`, `compare visual`, `security sign`, `convert ocr` and `convert from-office` write through a new `.pdf-goat.PID.N.part` file beside the destination, recorded in the same journal, and rename it over the destination. A failed run leaves neither file; one killed outright leaves the temporary file for the next write to remove. An existing read-only destination is replaced, because the rename needs write access to the directory, not the file. `compress` and `optimize reduce` write the destination directly.
+Every command that writes a file writes it the same way: through a new `.pdf-goat.PID.N.part` file beside the destination, recorded in the same journal, then given the destination's name only if nothing has it. An existing destination is refused, the command's own input among them, so no command writes over its input or another file. `convert audio`'s temporary file ends in the destination's extension (`.pdf-goat.PID.N.part.aiff`), because `say` picks the format from the name it writes; `convert from-office` has `office2pdf` write into its temporary file, and the `office` jobs copy LibreOffice's file whole into theirs. A command that writes several files into a directory (`split`, `render`, `get images`, `get attachments`, `compare visual`, `convert tables`) refuses a file there that has a name it writes. A failed run leaves neither file; one killed outright leaves the temporary file for the next write to remove.
 
 `reorder --order` accepts a full permutation or a partial, ordered subset of a document's pages. Named pages come first, in the requested order; every page the caller does not name follows once, in its original relative order. A full permutation keeps its existing result: the output page order is exactly `--order`. `--order` may not name a page outside the range 1 to the document's page count, may not name the same page twice, and must name at least one page: an empty list is an error rather than a copy of the input. The empty list is an error in `reorder` alone. `delete --pages ""` writes a resaved file with every page kept, and `extract --pages ""` writes a page-less file that most readers refuse. A repeated page also means something different in those two verbs, and neither rejects it: `delete --pages 2,2` drops page 2 once, and `extract --pages 1,1` writes page 1 twice. A page list part whose number cannot be read, such as `x` or `2-`, fails with that part quoted.
 
@@ -688,7 +692,7 @@ Worker-produced text first returns as a file-backed artifact with a digest and s
 | `run` | `command`, `args?` | the words of `command`, then `args`, one token per item | destructive, not idempotent, open world |
 | `render` | `file`, `page?` (1), `dpi?` (96), `clip?`, `marks?` | `render FILE --pages PAGE --dpi DPI [--clip=CLIP] [--mark=MARK]... -o SESSION/render-N` | read-only, idempotent, closed world |
 
-`run` is destructive because a command replaces an existing `-o` file and `office run` executes scripts, and open world because results carry timestamps and `setup` downloads. `clip` and each of `marks` are `"x0,y0,x1,y1"` strings or `[x0, y0, x1, y1]` arrays, so a `search` `rect` or an edit's `bbox` passes as given, in the frames given under [Rectangle coordinates](#rectangle-coordinates).
+`run` is destructive because `office run` executes scripts, and open world because results carry timestamps and `setup` downloads. `clip` and each of `marks` are `"x0,y0,x1,y1"` strings or `[x0, y0, x1, y1]` arrays, so a `search` `rect` or an edit's `bbox` passes as given, in the frames given under [Rectangle coordinates](#rectangle-coordinates).
 
 The resource `pdf-goat://capabilities` and the template `pdf-goat://capabilities/{selector}` return the same JSON as the `capabilities` tool, typed `application/json`. A selector `pdf-goat` rejects returns a resource-not-found error carrying its message.
 

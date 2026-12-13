@@ -532,7 +532,7 @@ impl Font {
         match &self.inner {
             Inner::TrueType(f) | Inner::OpenTypeCff(f, _, _) => match f.unicode_cmap {
                 Some(i) => f.cmaps[i]
-                    .mappings(&self.data, 0x11_0000)
+                    .mappings(&self.data)
                     .into_iter()
                     .filter_map(|(c, g)| char::from_u32(c).map(|c| (c, g)))
                     .collect(),
@@ -566,7 +566,7 @@ impl Font {
     /// Every (code, glyph) pair of the first cmap subtable with the given platform and encoding.
     pub fn cmap_mappings(&self, platform: u16, encoding: u16) -> Vec<(u32, u16)> {
         self.find_cmap(platform, encoding)
-            .map(|t| t.mappings(&self.data, 0x11_0000))
+            .map(|t| t.mappings(&self.data))
             .unwrap_or_default()
     }
 

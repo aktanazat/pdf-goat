@@ -258,9 +258,18 @@ impl Invocation<'_> {
         self.traits.ledger
     }
 
-    /// Runs the handler.
+    /// Runs the handler, adding to its receipt's `warnings` those its published files carry.
     pub fn run(&self, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
-        (self.traits.handler)(&self.matches, ctx)
+        let mut result = (self.traits.handler)(&self.matches, ctx)?;
+        let notes = ctx.take_notes();
+        if !notes.is_empty()
+            && let Value::Array(warnings) = result
+                .entry("warnings")
+                .or_insert_with(|| Value::Array(Vec::new()))
+        {
+            warnings.extend(notes.into_iter().map(Value::from));
+        }
+        Ok(result)
     }
 }
 

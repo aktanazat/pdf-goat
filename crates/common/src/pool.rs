@@ -159,8 +159,12 @@ fn map_in_pool<T: PageTask, S: Store<T::Value>>(
         chunks.iter().map(|_| None).collect();
     thread::scope(|scope| {
         let mut running = Vec::with_capacity(workers);
+        // Workers get the stack of the thread that started them, so a document nests as deep on
+        // any of them as it does on that thread.
+        let stack = pdf_host::stack::size();
         for _ in 0..workers {
             let spawned = thread::Builder::new()
+                .stack_size(stack)
                 .spawn_scoped(scope, || work(task, store, &chunks, &next, &stop));
             // A thread the host cannot start leaves its chunks to the others.
             if let Ok(worker) = spawned {

@@ -143,22 +143,20 @@ fn read_text(path: &Path) -> Result<String, GoatError> {
     Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
-fn write_output(out: &Path, data: &[u8]) -> Result<(), GoatError> {
-    std::fs::write(out, data).map_err(|error| GoatError::os(&error, out))
+fn write_output(ctx: &Ctx, out: &Path, data: &[u8]) -> Result<(), GoatError> {
+    paths::write_new(ctx, out, paths::Access::Default, data)
 }
 
-fn from_images(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn from_images(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let mut sources = Vec::new();
     for image in many::<String>(matches, "images")? {
         sources.push(paths::resolve(image)?);
     }
-    let out = paths::ensure_parent(output_arg(matches, "images.pdf")?)?;
+    let out = paths::new_output(output_arg(matches, "images.pdf")?)?;
     let refs: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
     let normalized = images::normalize_all(&refs)?;
-    // Python opens the output before img2pdf runs, so an img2pdf error leaves it empty.
-    std::fs::File::create(&out).map_err(|error| GoatError::os(&error, &out))?;
     let pdf = images::convert(normalized)?;
-    write_output(&out, &pdf)?;
+    write_output(ctx, &out, &pdf)?;
     let mut result = Map::new();
     result.insert("verb".into(), "from-images".into());
     result.insert(
@@ -179,22 +177,22 @@ fn rendered(verb: &str, src: &Path, out: &Path, bytes: usize) -> Map<String, Val
     result
 }
 
-fn from_html(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn from_html(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let src = paths::resolve(required::<String>(matches, "file")?)?;
     let default_out = with_pdf_suffix(&src);
-    let out = paths::ensure_parent(output_arg(matches, &default_out)?)?;
+    let out = paths::new_output(output_arg(matches, &default_out)?)?;
     let bytes = std::fs::read(&src).map_err(|error| GoatError::os(&error, &src))?;
     let text = String::from_utf8_lossy(&bytes);
     let base = src.parent().unwrap_or(Path::new("/"));
     let pdf = html::render(&text, base)?;
-    write_output(&out, &pdf)?;
+    write_output(ctx, &out, &pdf)?;
     Ok(rendered("from-html", &src, &out, pdf.len()))
 }
 
-fn from_md(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn from_md(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let src = paths::resolve(required::<String>(matches, "file")?)?;
     let default_out = with_pdf_suffix(&src);
-    let out = paths::ensure_parent(output_arg(matches, &default_out)?)?;
+    let out = paths::new_output(output_arg(matches, &default_out)?)?;
     let body = markdown::to_html(&read_text(&src)?);
     let css = match optional::<String>(matches, "css")?.filter(|css| !css.is_empty()) {
         Some(css) => read_text(&paths::expanduser(css))?,
@@ -208,6 +206,6 @@ fn from_md(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatE
     );
     let base = src.parent().unwrap_or(Path::new("/"));
     let pdf = html::render(&html, base)?;
-    write_output(&out, &pdf)?;
+    write_output(ctx, &out, &pdf)?;
     Ok(rendered("from-md", &src, &out, pdf.len()))
 }

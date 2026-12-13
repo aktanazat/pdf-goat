@@ -9,7 +9,9 @@ use crate::geom::{IntRect, Point, Rect, Transform};
 use crate::image::{Filter, Image, ImageShader, MaskImage, Pixels, Shader, reduce, sample_mask};
 use crate::mask::{Mask, scale_all};
 use crate::path::Path;
-use crate::pixmap::{Color, Pixmap, RasterError, color_byte, mul255, to_u8, unit, zeroed_bytes};
+use crate::pixmap::{
+    Color, Pixmap, RasterError, claim_memory, color_byte, mul255, to_u8, unit, zeroed_bytes,
+};
 use crate::raster::{Edges, FillRule, Rasterizer};
 use crate::stroke::{Stroke, stroke_edges};
 
@@ -148,11 +150,7 @@ fn overlap(p: f64, lo: f64, hi: f64) -> f64 {
     ((p + 1.0).min(hi) - p.max(lo)).clamp(0.0, 1.0)
 }
 
-/// Maximum bytes held by open group pixel, alpha, and shape buffers.
-pub const MAX_GROUP_BYTES: usize = 1 << 30;
-/// Maximum number of simultaneously open transparency groups.
-pub const MAX_GROUP_DEPTH: usize = 64;
-
+/// A transparency group, its buffers claimed from the memory available while it is open.
 struct Layer {
     pixmap: Pixmap,
     /// Initial backdrop: None = transparent, 0 = base, n = layers[n - 1].
@@ -166,7 +164,8 @@ struct Layer {
     clip_depth: usize,
     entry_clip: Clip,
     dirty: IntRect,
-    bytes: usize,
+    /// The memory its pixel, alpha and shape buffers hold.
+    _claim: pdf_host::memory::Claim,
 }
 
 fn initial_pixmap<'a>(
@@ -281,7 +280,8 @@ pub struct Canvas {
     base: Pixmap,
     bounds: IntRect,
     layers: Vec<Layer>,
-    group_bytes: usize,
+    /// The memory of a base pixmap the canvas allocated; none for one it was given.
+    _claim: Option<pdf_host::memory::Claim>,
     clips: Vec<Clip>,
     raster: Rasterizer,
     edges: Edges,
@@ -292,17 +292,22 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    /// A transparent canvas.
+    /// A transparent canvas, if the memory available holds it.
     pub fn new(width: u32, height: u32) -> Result<Canvas, RasterError> {
-        Ok(Canvas::from_pixmap(Pixmap::new(width, height)?))
+        Self::new_at(IntRect::new(0, 0, width as i32, height as i32))
     }
 
     /// A transparent canvas retaining its absolute device-space origin.
     /// Keeping that origin through edge quantization avoids changing
     /// fractional coverage when a pattern cell is rendered offscreen.
     pub fn new_at(bounds: IntRect) -> Result<Canvas, RasterError> {
-        let pixmap = Pixmap::new(bounds.width(), bounds.height())?;
-        Ok(Self::from_pixmap_in(pixmap, bounds))
+        let (width, height) = (bounds.width(), bounds.height());
+        let pixels = crate::pixmap::check_size(width, height)?;
+        let claim = claim_memory(pixels.saturating_mul(4))?;
+        let pixmap = Pixmap::claimed(width, height)?;
+        let mut canvas = Self::from_pixmap_in(pixmap, bounds);
+        canvas._claim = Some(claim);
+        Ok(canvas)
     }
 
     /// Draws onto an existing pixmap.
@@ -316,7 +321,7 @@ impl Canvas {
             base: pixmap,
             bounds,
             layers: Vec::new(),
-            group_bytes: 0,
+            _claim: None,
             clips: vec![Clip::from_rect(bounds.to_rect(), None, bounds)],
             raster: Rasterizer::default(),
             edges: Edges::default(),
@@ -652,8 +657,8 @@ impl Canvas {
         self.top_clip().bounds
     }
 
-    /// Starts an isolated, non-knockout group. Allocation or limit failure
-    /// leaves pixels, clips, and group depth unchanged.
+    /// Starts an isolated, non-knockout group. Allocation failure, or a group the
+    /// memory available cannot hold, leaves pixels, clips, and group depth unchanged.
     pub fn push_group(&mut self) -> Result<(), RasterError> {
         self.begin_group(true, false)
     }
@@ -664,14 +669,10 @@ impl Canvas {
     ///
     /// Inherited clips apply once, when the group is popped. Clips pushed
     /// inside the group apply to its contents and cannot pop inherited clips.
-    /// Buffer use is bounded by [`MAX_GROUP_BYTES`] and [`MAX_GROUP_DEPTH`].
-    /// On any error the drawing state is unchanged; no group is flattened.
+    /// The group's buffers are claimed from the memory available while it is open, so
+    /// groups nest as deep as memory holds them. On any error the drawing state is
+    /// unchanged; no group is flattened.
     pub fn begin_group(&mut self, isolated: bool, knockout: bool) -> Result<(), RasterError> {
-        if self.layers.len() >= MAX_GROUP_DEPTH {
-            return Err(RasterError::GroupDepthLimit {
-                limit: MAX_GROUP_DEPTH,
-            });
-        }
         let parent = self.layers.last();
         let initial = if isolated {
             None
@@ -683,14 +684,8 @@ impl Canvas {
         let track_shape = parent.is_some_and(|p| p.knockout || !p.shape.is_empty());
         let pixels = self.base.data().len() / 4;
         let bytes = pixels * (4 + usize::from(initial.is_some()) + usize::from(track_shape));
-        let requested = self.group_bytes.saturating_add(bytes);
-        if requested > MAX_GROUP_BYTES {
-            return Err(RasterError::GroupMemoryLimit {
-                requested,
-                limit: MAX_GROUP_BYTES,
-            });
-        }
-        let mut pixmap = Pixmap::new(self.width(), self.height())?;
+        let claim = claim_memory(bytes)?;
+        let mut pixmap = Pixmap::claimed(self.width(), self.height())?;
         if let Some(backdrop) = initial_pixmap(&self.base, &self.layers, initial) {
             pixmap.data_mut().copy_from_slice(backdrop.data());
         }
@@ -713,10 +708,9 @@ impl Canvas {
             clip_depth,
             entry_clip,
             dirty: IntRect::EMPTY,
-            bytes,
+            _claim: claim,
         });
         self.clips[clip_depth - 1] = local_clip;
-        self.group_bytes = requested;
         Ok(())
     }
 
@@ -729,7 +723,6 @@ impl Canvas {
         let Some(layer) = self.layers.pop() else {
             return false;
         };
-        self.group_bytes -= layer.bytes;
         self.clips.truncate(layer.clip_depth);
         self.clips[layer.clip_depth - 1] = layer.entry_clip;
         let Canvas {

@@ -7,9 +7,6 @@ use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::object::{Dict, Object, PdfString};
 
-/// Deepest tree accepted.
-const MAX_TREE_DEPTH: usize = 64;
-
 /// A name tree holding `entries` in one node: `<< /Names [key value ...] >>`
 /// sorted by key bytes. A repeated key keeps its last value.
 pub fn build_name_tree(entries: impl IntoIterator<Item = (Vec<u8>, Object)>) -> Dict {
@@ -46,7 +43,7 @@ impl Document {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let mut visited = HashSet::new();
-        self.walk_tree(root, b"Names", &mut visited, 0, &mut |key, value| {
+        self.walk_tree(root, b"Names", &mut visited, &mut |key, value| {
             let key = match key {
                 Object::String(s) => s.bytes.clone(),
                 Object::Name(n) => n.as_bytes().to_vec(),
@@ -64,7 +61,7 @@ impl Document {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let mut visited = HashSet::new();
-        self.walk_tree(root, b"Nums", &mut visited, 0, &mut |key, value| {
+        self.walk_tree(root, b"Nums", &mut visited, &mut |key, value| {
             if let Some(key) = key.as_i64()
                 && seen.insert(key)
             {
@@ -74,19 +71,15 @@ impl Document {
         Ok(out)
     }
 
+    /// Visits the leaves under `node`; a kid already visited, a cycle included, is skipped.
     fn walk_tree(
         &self,
         node: &Object,
         leaf_key: &[u8],
         visited: &mut HashSet<u32>,
-        depth: usize,
         visit: &mut dyn FnMut(&Object, &Object),
     ) -> Result<()> {
-        if depth > MAX_TREE_DEPTH {
-            return Err(Error::LimitExceeded(format!(
-                "name or number tree deeper than {MAX_TREE_DEPTH} levels"
-            )));
-        }
+        pdf_host::stack::check().map_err(|_| Error::nesting("name or number tree"))?;
         if let Object::Reference(id) = node
             && !visited.insert(id.num)
         {
@@ -104,7 +97,7 @@ impl Document {
         }
         if let Some(kids) = dict.get(b"Kids") {
             for kid in self.resolve_array(kids)?.unwrap_or_default() {
-                self.walk_tree(&kid, leaf_key, visited, depth + 1, visit)?;
+                self.walk_tree(&kid, leaf_key, visited, visit)?;
             }
         }
         Ok(())

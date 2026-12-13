@@ -160,7 +160,7 @@ fn parse_pam_header(data: &[u8]) -> Result<Header> {
 /// up to full range.
 pub(crate) fn decode_pnm(data: &[u8]) -> Result<DecodedImage> {
     let h = parse_header(data)?;
-    check_dimensions(CODEC, h.width, h.height)?;
+    check_dimensions(CODEC, h.width, h.height, 64)?;
     let (w, ht) = (h.width as usize, h.height as usize);
     let layout = match h.channels {
         1 => PixelLayout::Gray,

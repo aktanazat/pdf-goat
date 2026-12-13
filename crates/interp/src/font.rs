@@ -149,6 +149,31 @@ pub struct PdfFont {
 }
 
 impl PdfFont {
+    /// The font dictionary `object` names, loaded as a page's text uses it.
+    pub fn load(doc: &Document, object: &Object) -> Result<PdfFont, InterpError> {
+        load(doc, object, &Dict::new(), 0)
+    }
+    /// The code at the start of `bytes` of a shown string and its length in bytes.
+    pub fn next_code(&self, bytes: &[u8]) -> Option<(u32, u8)> {
+        self.decode(bytes).map(|code| (code.code, code.len))
+    }
+    /// What code `code`, `len` bytes long, shows: its CID, the glyph it draws (a Type 3
+    /// font's procedure number), and how far it moves the pen along the writing direction,
+    /// in thousandths of the font size. `None` when the code shows nothing.
+    pub fn code_glyph(&self, code: u32, len: u8) -> Option<(u32, u32, f32)> {
+        let cid = self.cid(CharCode { code, len })?;
+        let width = if self.wmode == 0 {
+            self.horizontal(cid)
+        } else {
+            self.vertical(cid).2 as f32 * 0.001
+        };
+        Some((cid, self.gid(cid), width))
+    }
+    /// The object of the procedure Type 3 glyph `gid` runs.
+    pub fn type3_procedure(&self, gid: u32) -> Option<ObjRef> {
+        let procs = &self.type3.as_ref()?.procs;
+        procs.get(gid as usize)?.as_ref().map(|proc| proc.object)
+    }
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -508,20 +533,42 @@ impl PdfFont {
         lookup(&format!("uni{u:04X}"))
     }
 
-    fn make_widths(&mut self) -> Result<(), InterpError> {
+    fn make_widths(&mut self) {
         if !self.stretch {
-            return Ok(());
+            return;
         }
-        let mut count = 0u64;
-        let mut widths = Vec::<i16>::new();
+        // Each two-byte code is looked up once, at the widest width the ranges covering it
+        // give, however many ranges overlap: a sweep over where ranges start and end.
+        let mut edges: Vec<(u32, bool, i32)> = Vec::with_capacity(self.hmtx.len() * 2);
         for range in &self.hmtx {
-            count += u64::from(range.hi.saturating_sub(range.lo)) + 1;
-            if count > 4_000_000 {
-                return Err(InterpError::Limit(
-                    "font width table exceeds work bound".into(),
-                ));
+            let hi = range.hi.min(0xFFFF);
+            if range.lo <= hi {
+                edges.push((range.lo, true, range.w));
+                edges.push((hi + 1, false, range.w));
             }
-            for c in range.lo..=range.hi {
+        }
+        edges.sort_unstable_by_key(|&(code, ..)| code);
+        let mut open: std::collections::BTreeMap<i32, usize> = std::collections::BTreeMap::new();
+        let mut widths = Vec::<i16>::new();
+        let mut at = 0;
+        while let Some(&(code, ..)) = edges.get(at) {
+            while let Some(&(edge, starts, w)) = edges.get(at)
+                && edge == code
+            {
+                if starts {
+                    *open.entry(w).or_default() += 1;
+                } else if let Some(count) = open.get_mut(&w) {
+                    *count -= 1;
+                    if *count == 0 {
+                        open.remove(&w);
+                    }
+                }
+                at += 1;
+            }
+            let (Some((&w, _)), Some(&(next, ..))) = (open.last_key_value(), edges.get(at)) else {
+                continue;
+            };
+            for c in code..next {
                 let Some(cid) = self.cid(CharCode { code: c, len: 2 }) else {
                     continue;
                 };
@@ -532,7 +579,7 @@ impl PdfFont {
                 if widths.len() <= gid {
                     widths.resize(gid + 1, -1);
                 }
-                widths[gid] = i32::from(widths[gid]).max(range.w) as i16;
+                widths[gid] = i32::from(widths[gid]).max(w) as i16;
             }
         }
         for w in &mut widths {
@@ -541,7 +588,6 @@ impl PdfFont {
             }
         }
         self.widths = widths;
-        Ok(())
     }
 }
 
@@ -569,7 +615,7 @@ pub(crate) fn load(
     }
     font.hmtx.sort_by_key(|m| m.lo);
     font.vmtx.sort_by_key(|m| m.lo);
-    font.make_widths()?;
+    font.make_widths();
     Ok(font)
 }
 
@@ -750,7 +796,7 @@ fn load_type0(doc: &Document, dict: &Dict, font: &mut PdfFont) -> Result<(), Int
     let encoding = dict
         .get(b"Encoding")
         .ok_or_else(|| InterpError::Limit("font missing encoding".into()))?;
-    let cmap = load_cmap(doc, encoding, 0)?;
+    let cmap = load_cmap(doc, encoding, &mut Vec::new())?;
     font.wmode = u8::from(cmap.is_vertical());
     let identity = cmap.name().is_some_and(|n| n.contains("Identity-"));
     font.encoding = Some(cmap);
@@ -1331,10 +1377,21 @@ fn load_unicode(doc: &Document, object: Option<&Object>) -> Option<UnicodeMap> {
 fn collection_map(name: &str) -> Option<UnicodeMap> {
     CidCollection::from_ordering(name.strip_prefix("Adobe-")?).map(UnicodeMap::Collection)
 }
-fn load_cmap(doc: &Document, object: &Object, depth: usize) -> Result<CMap, InterpError> {
-    if depth >= 32 {
+/// `chain` holds the CMaps loading now, outermost first: one that uses itself is invalid.
+fn load_cmap(
+    doc: &Document,
+    object: &Object,
+    chain: &mut Vec<pdf_core::ObjRef>,
+) -> Result<CMap, InterpError> {
+    let id = match object {
+        Object::Reference(id) => Some(*id),
+        _ => None,
+    };
+    if id.is_some_and(|id| chain.contains(&id)) {
         return Err(InterpError::Limit("recursive CMap".into()));
     }
+    pdf_host::stack::check()
+        .map_err(|_| InterpError::Limit("CMaps used deeper than the stack holds".into()))?;
     let object = doc.resolve(object)?;
     match object {
         Object::Name(n) => CMap::predefined(&String::from_utf8_lossy(n.as_bytes()))
@@ -1343,7 +1400,12 @@ fn load_cmap(doc: &Document, object: &Object, depth: usize) -> Result<CMap, Inte
             let mut cmap = CMap::parse(&doc.decode_stream(&s)?.data)
                 .map_err(|e| InterpError::Limit(e.to_string()))?;
             if let Some(base) = s.dict.get(b"UseCMap") {
-                cmap = cmap.with_base(&load_cmap(doc, base, depth + 1)?);
+                chain.extend(id);
+                let base = load_cmap(doc, base, chain);
+                if id.is_some() {
+                    chain.pop();
+                }
+                cmap = cmap.with_base(&base?);
             }
             Ok(cmap)
         }

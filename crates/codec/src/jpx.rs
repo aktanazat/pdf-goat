@@ -80,7 +80,7 @@ fn map_error(err: hayro_jpeg2000::DecodeError) -> CodecError {
 fn info_from(image: &Image<'_>, data: &[u8]) -> Result<JpxInfo> {
     let width = image.width();
     let height = image.height();
-    check_dimensions(CODEC, width, height)?;
+    check_dimensions(CODEC, width, height, 64)?;
     let color_space = match image.color_space() {
         ColorSpace::Gray => JpxColorSpace::Gray,
         ColorSpace::RGB => JpxColorSpace::Rgb,

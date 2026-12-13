@@ -1,4 +1,4 @@
-//! HTML/CSS print layout with bounded local/network assets and no browser.
+//! HTML/CSS print layout with local/network assets and no browser.
 
 mod assets;
 mod boxes;
@@ -20,9 +20,6 @@ use goat_common::GoatError;
 use std::path::Path;
 
 pub fn render(html: &str, base: &Path) -> Result<Vec<u8>, GoatError> {
-    if html.len() > 32 * 1024 * 1024 {
-        return Err(GoatError::message("HTML input exceeds the 32 MiB limit"));
-    }
     let dom = dom::Dom::parse(html);
     let mut base = url::Url::from_directory_path(base)
         .map_err(|()| GoatError::message("invalid document base directory"))?;

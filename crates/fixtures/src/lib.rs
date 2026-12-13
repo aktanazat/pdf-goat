@@ -28,7 +28,6 @@ pub const A4: (f64, f64) = (595.0, 842.0);
 pub const LETTER: (f64, f64) = (612.0, 792.0);
 
 const FILE_ID: &[u8; 16] = b"goat-fixtures-id";
-const MAX_DEPTH: usize = 64;
 /// `/Ff` bit 18: a choice field that is a combo box.
 const COMBO_FLAG: i64 = 1 << 17;
 /// Every permission (bits 1 and 2 are reserved as zero).
@@ -241,7 +240,7 @@ impl PdfBuilder {
             catalog.insert("OCProperties", self.oc_properties(&layers));
         }
         for (key, value) in &self.catalog {
-            let value = lift_streams(&mut doc, value.clone(), 0);
+            let value = lift_streams(&mut doc, value.clone());
             catalog.insert(key.as_str(), value);
         }
         doc.set(catalog_ref, catalog);
@@ -720,7 +719,7 @@ impl PageBuilder {
             );
         }
         for (key, value) in &self.entries {
-            let value = lift_streams(doc, value.clone(), 0);
+            let value = lift_streams(doc, value.clone());
             dict.insert(key.as_str(), value);
         }
         dict
@@ -738,7 +737,7 @@ impl PageBuilder {
         if !self.images.is_empty() {
             let mut xobjects = Dict::new();
             for (n, image) in self.images.iter().enumerate() {
-                let image = lift_streams(doc, Object::Stream(image.clone()), 0);
+                let image = lift_streams(doc, Object::Stream(image.clone()));
                 xobjects.insert(format!("Im{n}"), image);
             }
             resources.insert("XObject", xobjects);
@@ -751,7 +750,7 @@ impl PageBuilder {
             resources.insert("Properties", properties);
         }
         for (category, name, value) in &self.resources {
-            let value = lift_streams(doc, value.clone(), 0);
+            let value = lift_streams(doc, value.clone());
             match resources
                 .get_mut(category.as_bytes())
                 .and_then(Object::as_dict_mut)
@@ -791,7 +790,7 @@ impl PageBuilder {
                 Annot::Widget { name, rect, kind } => {
                     self.build_widget(doc, ctx, page_ref, name, *rect, kind)
                 }
-                Annot::Raw(dict) => match lift_streams(doc, Object::Dict(dict.clone()), 0) {
+                Annot::Raw(dict) => match lift_streams(doc, Object::Dict(dict.clone())) {
                     Object::Dict(dict) => doc.add(dict),
                     other => doc.add(other),
                 },
@@ -1136,31 +1135,28 @@ fn font_resource_name(font: Standard14) -> &'static str {
 }
 
 /// Replace every stream inside `object` (and `object` itself, when it is
-/// one) with a reference to a new object: PDF streams must be indirect.
-fn lift_streams(doc: &mut Document, object: Object, depth: usize) -> Object {
-    assert!(
-        depth < MAX_DEPTH,
-        "fixture objects nest deeper than {MAX_DEPTH} levels"
-    );
+/// one) with a reference to a new object: PDF streams must be indirect. Fixtures are
+/// direct objects the tests build, so they cannot contain themselves.
+fn lift_streams(doc: &mut Document, object: Object) -> Object {
     match object {
         Object::Stream(mut stream) => {
-            stream.dict = lift_dict(doc, std::mem::take(&mut stream.dict), depth);
+            stream.dict = lift_dict(doc, std::mem::take(&mut stream.dict));
             Object::Reference(doc.add(stream))
         }
-        Object::Dict(dict) => Object::Dict(lift_dict(doc, dict, depth)),
+        Object::Dict(dict) => Object::Dict(lift_dict(doc, dict)),
         Object::Array(items) => Object::Array(
             items
                 .into_iter()
-                .map(|item| lift_streams(doc, item, depth + 1))
+                .map(|item| lift_streams(doc, item))
                 .collect(),
         ),
         other => other,
     }
 }
 
-fn lift_dict(doc: &mut Document, dict: Dict, depth: usize) -> Dict {
+fn lift_dict(doc: &mut Document, dict: Dict) -> Dict {
     dict.into_iter()
-        .map(|(key, value)| (key, lift_streams(doc, value, depth + 1)))
+        .map(|(key, value)| (key, lift_streams(doc, value)))
         .collect()
 }
 

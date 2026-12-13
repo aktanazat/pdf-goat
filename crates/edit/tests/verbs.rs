@@ -2782,12 +2782,12 @@ fn a_page_that_cannot_be_read_fails_a_redaction_only_when_it_can_show_the_pruned
             "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Helvetica \
              /Encoding /WinAnsiEncoding /ToUnicode {unicode} 0 R >>"
         ));
-        // Forms nested deeper than the interpreter follows: the page cannot be read.
+        // Forms nested deeper than any thread's stack holds: the page cannot be read.
         let mut inner = pdf.stream(
             "/Type /XObject /Subtype /Form /BBox [0 0 1 1]",
             b"0 0 1 1 re f",
         );
-        for _ in 0..70 {
+        for _ in 0..20_000 {
             inner = pdf.stream(
                 &format!(
                     "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << /XObject << /Fm {inner} 0 R >> >>"
@@ -2823,6 +2823,113 @@ fn a_page_that_cannot_be_read_fails_a_redaction_only_when_it_can_show_the_pruned
             assert_eq!(result["removed"]["glyphs"], 3);
         }
     }
+}
+
+#[test]
+fn a_font_without_a_program_that_lost_letters_is_named_in_the_receipt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = Raw::default();
+    for _ in 0..3 {
+        pdf.reserve();
+    }
+    let unicode = pdf.stream("", &letters_to_unicode("XQZkep"));
+    let font = pdf.add(&format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Helvetica \
+         /Encoding /WinAnsiEncoding /ToUnicode {unicode} 0 R >>"
+    ));
+    let content = pdf.stream("", b"BT /F1 12 Tf 72 700 Td (XQZ) Tj 0 -40 Td (keep) Tj ET");
+    pdf.set(
+        3,
+        &format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content} 0 R \
+             /Resources << /Font << /F1 {font} 0 R >> >> >>"
+        ),
+    );
+    let (src, digest) = pdf.finish_pages(&dir.path().join("page.pdf"), &[3], "");
+    let result = redact_regions(dir.path(), &src, &digest, &["1:66,80,110,100"]).expect("redacts");
+    assert_eq!(result["removed"]["glyphs"], 3);
+    let warnings = result["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().filter_map(Value::as_str).any(|warning| warning
+            == "Font ABCDEF+Helvetica has no embedded program, so it keeps its codes, which a reader needs to find its glyphs: what it recorded about the removed text is gone."),
+        "{warnings:?}"
+    );
+}
+
+/// CPU time the calling thread has used.
+fn thread_cpu() -> std::time::Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one timespec into `now`.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) };
+    assert_eq!(status, 0, "thread CPU clock");
+    std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+}
+
+#[test]
+fn a_page_sharing_the_pruned_font_is_read_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pdf = Raw::default();
+    for _ in 0..3 {
+        pdf.reserve();
+    }
+    let unicode = pdf.stream("", &letters_to_unicode("XQZkep"));
+    let font = pdf.add(&format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Helvetica \
+         /Encoding /WinAnsiEncoding /ToUnicode {unicode} 0 R >>"
+    ));
+    // Each form shows the one below twice: page 2 shows the font 2^17 times.
+    let mut form = pdf.stream(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 {font} 0 R >> >>"),
+        b"BT /F1 12 Tf 72 700 Td (keep) Tj ET",
+    );
+    for _ in 0..17 {
+        form = pdf.stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /XObject << /A {form} 0 R >> >>"
+            ),
+            b"/A Do /A Do",
+        );
+    }
+    let first = pdf.stream("", b"BT /F1 12 Tf 72 700 Td (XQZ) Tj 0 -40 Td (keep) Tj ET");
+    let second = pdf.stream("", b"/A Do");
+    pdf.set(
+        3,
+        &format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {first} 0 R \
+             /Resources << /Font << /F1 {font} 0 R >> >> >>"
+        ),
+    );
+    let page = pdf.add(&format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {second} 0 R \
+         /Resources << /XObject << /A {form} 0 R >> /Font << /F1 {font} 0 R >> >> >>"
+    ));
+    let (src, digest) = pdf.finish_pages(&dir.path().join("pages.pdf"), &[3, page], "");
+    // One reading of page 2, for scale.
+    struct Nothing;
+    impl pdf_interp::Device for Nothing {}
+    let doc = Document::open(&src).expect("open");
+    let start = thread_cpu();
+    pdf_interp::run_page_contents(
+        &doc,
+        &doc.page(1).expect("page 2"),
+        &mut Nothing,
+        &pdf_interp::RunOptions::default(),
+    )
+    .expect("page 2 reads");
+    let once = thread_cpu() - start;
+    let start = thread_cpu();
+    let result = redact_regions(dir.path(), &src, &digest, &["1:66,80,110,100"]).expect("redacts");
+    let redacting = thread_cpu() - start;
+    assert_eq!(result["removed"]["glyphs"], 3);
+    // Reading page 2 a second time, to check what it shows after the fonts changed, took
+    // twice the time of one reading.
+    assert!(
+        redacting < once * 3 / 2,
+        "redacting took {redacting:?} of CPU time; one reading of page 2 takes {once:?}"
+    );
 }
 
 #[test]

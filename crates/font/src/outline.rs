@@ -201,9 +201,6 @@ fn cubic_at(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32), t: f
     (f(p0.0, p1.0, p2.0, p3.0), f(p0.1, p1.1, p2.1, p3.1))
 }
 
-/// Largest number of path segments one glyph may produce.
-const MAX_OPS: usize = 1 << 20;
-
 /// Collects path segments from a charstring interpreter or a contour walker.
 pub(crate) struct OutlineBuilder {
     ops: Vec<PathOp>,
@@ -221,9 +218,13 @@ impl OutlineBuilder {
         }
     }
 
+    /// Adds a segment; the segments double while the memory available holds them.
     fn push(&mut self, op: PathOp) -> Result<()> {
-        if self.ops.len() >= MAX_OPS {
-            return Err(FontError::LimitExceeded("glyph outline segments"));
+        if self.ops.len() == self.ops.capacity() {
+            let more = self.ops.capacity().max(4) * size_of::<PathOp>();
+            pdf_host::memory::check(more as u64).map_err(|_| {
+                FontError::LimitExceeded("glyph outline segments beyond the memory available")
+            })?;
         }
         self.ops.push(op);
         Ok(())

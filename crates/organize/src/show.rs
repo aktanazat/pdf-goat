@@ -73,7 +73,7 @@ fn readable(doc: &Document) -> Result<(), GoatError> {
     }
 }
 
-fn scale(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn scale(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let out = out_path(matches, &src, "scaled")?;
     let donor = open::load(&src, Lib::PyMuPdf)?;
@@ -87,13 +87,13 @@ fn scale(matches: &ArgMatches, _ctx: &Ctx) -> Output {
         let target = page_rect(&doc.page(index).map_err(pdf_error)?);
         place(&mut doc, index, target, &donor, index, &mut forms)?;
     }
-    open::save_mupdf(&doc, &out)?;
+    open::save_mupdf(ctx, &doc, &out)?;
     let mut map = result("pages-scale", vec![display(&src)], vec![display(&out)]);
     map.insert("factor".into(), factor.into());
     Ok(map)
 }
 
-fn nup(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn nup(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let n = *required::<i64>(matches, "n")?;
     let out = out_path(matches, &src, &format!("{n}up"))?;
@@ -121,14 +121,14 @@ fn nup(matches: &ArgMatches, _ctx: &Ctx) -> Output {
             )?;
         }
     }
-    open::save_mupdf(&doc, &out)?;
+    open::save_mupdf(ctx, &doc, &out)?;
     let mut map = result("pages-nup", vec![display(&src)], vec![display(&out)]);
     map.insert("n".into(), n.into());
     map.insert("sheets".into(), doc.page_count().map_err(pdf_error)?.into());
     Ok(map)
 }
 
-fn booklet(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn booklet(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let out = out_path(matches, &src, "booklet")?;
     let donor = open::load(&src, Lib::PyMuPdf)?;
@@ -163,14 +163,14 @@ fn booklet(matches: &ArgMatches, _ctx: &Ctx) -> Output {
             }
         }
     }
-    open::save_mupdf(&doc, &out)?;
+    open::save_mupdf(ctx, &doc, &out)?;
     let mut map = result("pages-booklet", vec![display(&src)], vec![display(&out)]);
     map.insert("sheets".into(), doc.page_count().map_err(pdf_error)?.into());
     map.insert("page_order".into(), one_based(&order));
     Ok(map)
 }
 
-fn overlay(matches: &ArgMatches, _ctx: &Ctx) -> Output {
+fn overlay(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let src = source(matches)?;
     let stamp = paths::resolve(required::<String>(matches, "stamp")?)?;
     let out = out_path(matches, &src, "overlay")?;
@@ -185,7 +185,7 @@ fn overlay(matches: &ArgMatches, _ctx: &Ctx) -> Output {
         wrap_contents(&mut doc, index)?;
         place(&mut doc, index, target, &donor, index.min(last), &mut forms)?;
     }
-    open::save_mupdf(&doc, &out)?;
+    open::save_mupdf(ctx, &doc, &out)?;
     Ok(result(
         "overlay",
         vec![display(&src), display(&stamp)],

@@ -18,9 +18,7 @@ mod shade;
 mod stroke;
 
 pub use blend::BlendMode;
-pub use canvas::{
-    Canvas, Composite, ImageOptions, MAX_GROUP_BYTES, MAX_GROUP_DEPTH, Paint, Source,
-};
+pub use canvas::{Canvas, Composite, ImageOptions, Paint, Source};
 pub use geom::{IntRect, Point, Rect, Transform};
 pub use glyph::{
     Glyph, GlyphCache, GlyphPlacement, MAX_GLYPH_SIZE, glyph_placement, rasterize_outline,
@@ -28,7 +26,7 @@ pub use glyph::{
 pub use image::{Filter, FnShader, Image, ImageFormat, MaskImage, PixmapShader, Shader};
 pub use mask::Mask;
 pub use path::{Path, PathBuilder, PathEl};
-pub use pixmap::{Color, MAX_DIMENSION, MAX_PIXELS, Pixmap, RasterError};
+pub use pixmap::{Color, Pixmap, RasterError};
 pub use raster::FillRule;
 pub use shade::{ShadePainter, ShadeSource, ShadeVertex};
 pub use stroke::{Dash, LineCap, LineJoin, Stroke};

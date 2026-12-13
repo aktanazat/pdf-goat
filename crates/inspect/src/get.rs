@@ -1,7 +1,6 @@
 //! `get object|fonts|images|attachments`, `attach`, and `detach`.
 
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command};
@@ -15,7 +14,7 @@ use pdf_codec::{
     encode_png, pixels,
 };
 use pdf_core::filters::filter_chain;
-use pdf_core::{Dict, Document, Name, Object, Page, PdfDate, PdfString, Stream};
+use pdf_core::{Dict, Document, Name, ObjRef, Object, Page, PdfDate, PdfString, Stream};
 use serde_json::{Map, Value, json};
 use unicode_normalization::UnicodeNormalization;
 
@@ -256,13 +255,16 @@ impl Color {
     }
 }
 
-fn color_space(document: &Document, space: Option<&Object>, depth: usize) -> Color {
+/// `chain` holds the spaces being read, outermost first: an Indexed space whose base leads
+/// back to it, or one nested deeper than the stack holds, reads as gray.
+fn color_space(document: &Document, space: Option<&Object>, chain: &mut Vec<ObjRef>) -> Color {
+    let id = space.and_then(Object::as_reference);
+    if id.is_some_and(|id| chain.contains(&id)) || pdf_host::stack::check().is_err() {
+        return Color::Gray;
+    }
     let Some(space) = space.and_then(|space| document.resolve(space).ok()) else {
         return Color::Gray;
     };
-    if depth > 8 {
-        return Color::Gray;
-    }
     match &space {
         Object::Name(name) => match name.as_bytes() {
             b"DeviceGray" | b"G" | b"CalGray" => Color::Gray,
@@ -285,7 +287,11 @@ fn color_space(document: &Document, space: Option<&Object>, depth: usize) -> Col
                 b"CalRGB" | b"Lab" => Color::Rgb,
                 b"CalGray" => Color::Gray,
                 b"Indexed" | b"I" => {
-                    let base = color_space(document, items.get(1), depth + 1);
+                    chain.extend(id);
+                    let base = color_space(document, items.get(1), chain);
+                    if id.is_some() {
+                        chain.pop();
+                    }
                     let palette = match items.get(3).map(|lookup| document.resolve(lookup)) {
                         Some(Ok(Object::String(text))) => text.bytes.clone(),
                         Some(Ok(Object::Stream(stream))) => document
@@ -482,7 +488,7 @@ impl ImageShape {
         let color = if image_mask {
             Color::Gray
         } else {
-            color_space(document, dict.get(b"ColorSpace"), 0)
+            color_space(document, dict.get(b"ColorSpace"), &mut Vec::new())
         };
         Some(ImageShape {
             width,
@@ -743,11 +749,11 @@ fn extract_image(
     }
 }
 
-fn write_file(path: &Path, data: &[u8]) -> Result<(), GoatError> {
-    std::fs::write(path, data).map_err(|error| GoatError::os(&error, path))
+fn write_file(ctx: &Ctx, path: &Path, data: &[u8]) -> Result<(), GoatError> {
+    paths::write_new(ctx, path, paths::Access::Default, data)
 }
 
-fn get_images(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn get_images(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let opened = doc::open_pikepdf(required::<String>(matches, "file")?)?;
     let document = &opened.doc;
     let outdir = paths::out_dir(
@@ -764,7 +770,7 @@ fn get_images(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, Go
             }
             let (ext, data) = extract_image(document, &entry)?;
             let path = outdir.join(format!("img_{}.{ext}", entry.xref));
-            write_file(&path, &data)?;
+            write_file(ctx, &path, &data)?;
             outputs.push(path.to_string_lossy().into_owned());
         }
     }
@@ -782,7 +788,7 @@ enum Payload {
     Annotation(Dict),
 }
 
-fn get_attachments(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn get_attachments(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let opened = doc::open_pymupdf(required::<String>(matches, "file")?)?;
     let document = &opened.doc;
     let requested = optional::<String>(matches, "outdir")?
@@ -827,22 +833,7 @@ fn get_attachments(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value
                 doc::filespec_data(document, filespec)?
             }
         };
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&destination)
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    GoatError::message(format!(
-                        "attachment output already exists: {}",
-                        destination.display()
-                    ))
-                } else {
-                    GoatError::os(&error, &destination)
-                }
-            })?;
-        file.write_all(&data)
-            .map_err(|error| GoatError::os(&error, &destination))?;
+        write_file(ctx, &destination, &data)?;
         outputs.push(destination.to_string_lossy().into_owned());
     }
     let mut result = doc::result("get-attachments", opened.inputs(), outputs.clone());
@@ -890,7 +881,7 @@ fn embfile_add(document: &mut Document, name: &str, data: Vec<u8>) -> Result<(),
         .map_err(doc::pdf_error)
 }
 
-fn attach(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn attach(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let mut opened = doc::open(required::<String>(matches, "file")?, doc::Lib::PyMuPdf)?;
     let attachment = paths::resolve(required::<String>(matches, "attachment")?)?;
     let out = doc::output_path(matches, &opened.display(), "attached")?;
@@ -903,7 +894,7 @@ fn attach(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatEr
         .unwrap_or_default();
     let data = std::fs::read(&attachment).map_err(|error| GoatError::os(&error, &attachment))?;
     embfile_add(&mut opened.doc, &name, data)?;
-    doc::save(&opened.doc, &out, &doc::mupdf_save_options())?;
+    doc::save(ctx, &opened.doc, &out, &doc::mupdf_save_options())?;
     let mut result = doc::result("attach", opened.inputs(), vec![out]);
     result.insert("attached".to_owned(), Value::String(name));
     Ok(result)
@@ -917,7 +908,7 @@ fn dedup(names: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-fn detach(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn detach(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let mut opened = doc::open(required::<String>(matches, "file")?, doc::Lib::PyMuPdf)?;
     let names = dedup(
         many::<String>(matches, "names")?
@@ -994,7 +985,7 @@ fn detach(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatEr
         }
     }
     let out = doc::output_path(matches, &opened.display(), "detached")?;
-    doc::save(&opened.doc, &out, &doc::mupdf_save_options())?;
+    doc::save(ctx, &opened.doc, &out, &doc::mupdf_save_options())?;
     let mut result = doc::result("detach", opened.inputs(), vec![out]);
     result.insert(
         "removed".to_owned(),
