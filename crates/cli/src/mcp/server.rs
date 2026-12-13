@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use goat_common::output::QUOTED_CHARS;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     InitializeResult, JsonObject, ListResourceTemplatesResult, ListResourcesResult,
@@ -44,7 +45,10 @@ top-level command. With `selector`, one family (edit, form, security, ...) or on
 top-level command (info, search, render, ...): the exact arguments of each command in it. \
 Look a command up here before calling `run` with it.";
 
-const RUN: &str = "\
+/// The `run` tool's description; stderr is quoted up to [`QUOTED_CHARS`], as in the reply.
+fn run_description() -> String {
+    format!(
+        "\
 Run one pdf-goat command and return its JSON result. `command` is the command path: \
 `info`, `text`, `search`, `edit add-text`, `form fill`, `security sign`. `args` is the \
 rest of the command line, one token per item, exactly as the CLI takes it, for example \
@@ -52,12 +56,14 @@ rest of the command line, one token per item, exactly as the CLI takes it, for e
 \"-o\", \"/abs/out.pdf\"]. A failed command (nonzero exit or \"ok\": false) comes back \
 as an error carrying pdf-goat's message. PNG and JPEG files in the result's outputs come \
 back as images: the first 4, each at most 5 MiB. A result over 24,000 bytes comes back \
-shortened, with the path of a file that holds all of it; so does stderr over 4,000 \
-characters. A command that writes replaces \
+shortened, with the path of a file that holds all of it; so does stderr over \
+{QUOTED_CHARS} characters. A command that writes replaces \
 an existing -o file, except redact, annotate --quad and security encrypt, decrypt and \
 permissions, which refuse one. Those three security commands read passwords from a private \
 pipe that MCP cannot pass, so they fail here. `office run` executes scripts; `setup` \
-downloads models.";
+downloads models."
+    )
+}
 
 const RENDER: &str = "\
 Render one page to a PNG and return the image, to look at a page or check a change. \
@@ -242,7 +248,7 @@ fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "run",
-            RUN,
+            run_description(),
             object(json!({
                 "type": "object",
                 "properties": {

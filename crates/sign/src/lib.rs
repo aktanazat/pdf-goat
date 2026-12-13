@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::{self, Read, Seek, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command};
 use goat_common::args::{flag, int_value, many, optional, required};
+use goat_common::output::QUOTED_CHARS;
 use goat_common::parse::parse_rect;
 use goat_common::paths::{Access, Output, default_out, new_output, resolve, write_new};
 use goat_common::py::strip;
@@ -465,9 +466,9 @@ fn convert_from_office(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Va
         .map_err(|error| GoatError::os(&error, Path::new(&office2pdf)))?;
     let Some(Converted {
         status,
-        last_line,
+        last,
         warnings,
-    }) = converted(child, output.temporary(), OFFICE_STALL)
+    }) = converted(child, output.temporary(), OFFICE_STALL, ctx.home())
         .map_err(|error| GoatError::os_unnamed(&error))?
     else {
         return Err(GoatError::message(format!(
@@ -478,10 +479,7 @@ fn convert_from_office(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Va
     };
     let written = fs::metadata(output.temporary()).is_ok_and(|meta| meta.len() > 0);
     if !status.success() || !written {
-        return Err(GoatError::message(format!(
-            "office2pdf failed: {}",
-            strip(&last_line)
-        )));
+        return Err(GoatError::message(format!("office2pdf failed: {last}")));
     }
     output.publish(ctx)?;
     let warnings: Vec<Value> = warnings.into_iter().map(Value::from).collect();
@@ -502,26 +500,124 @@ fn convert_from_office(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Va
 /// or stdout when stderr is empty), and each distinct `Warning:` line on stderr in order.
 struct Converted {
     status: ExitStatus,
-    last_line: String,
+    last: Said,
     warnings: Vec<String>,
 }
 
+/// A line a converter wrote: quoted when it is at most [`QUOTED_CHARS`] characters, as MCP
+/// quotes stderr, else named by its length, with the spool that holds it kept whole.
+#[derive(Debug, PartialEq, Eq)]
+enum Said {
+    Quoted(String),
+    Kept {
+        bytes: u64,
+        stream: &'static str,
+        spool: PathBuf,
+    },
+}
+
+impl std::fmt::Display for Said {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Said::Quoted(line) => f.write_str(strip(line)),
+            Said::Kept {
+                bytes,
+                stream,
+                spool,
+            } => write!(
+                f,
+                "its last message is {bytes} bytes long, more than the {QUOTED_CHARS} \
+                 characters an error quotes; all it wrote to {stream} is kept in {}",
+                spool.display()
+            ),
+        }
+    }
+}
+
+/// A converter's spools, each given a name in the state directory `home` the first time a
+/// line in it is too long to quote.
+struct Spools<'a> {
+    home: &'a Path,
+    stdout: fs::File,
+    stderr: fs::File,
+    kept: [Option<PathBuf>; 2],
+}
+
+impl Spools<'_> {
+    const STREAMS: [&'static str; 2] = ["stdout", "stderr"];
+
+    fn file(&self, stream: usize) -> &fs::File {
+        if stream == 0 {
+            &self.stdout
+        } else {
+            &self.stderr
+        }
+    }
+
+    /// The kept spool of `stream`, kept now if it is not yet.
+    fn keep(&mut self, stream: usize) -> io::Result<PathBuf> {
+        if let Some(path) = &self.kept[stream] {
+            return Ok(path.clone());
+        }
+        let path = goat_common::paths::keep_whole(
+            self.file(stream),
+            &self.home.join(CONVERTER_OUTPUT),
+            "office2pdf",
+            &format!("{}.txt", Self::STREAMS[stream]),
+        )?;
+        self.kept[stream] = Some(path.clone());
+        Ok(path)
+    }
+
+    /// What `stream` said last: its last line that is not blank, quoted or kept.
+    fn last(&mut self, stream: usize) -> io::Result<Option<Said>> {
+        let Some((start, end)) = last_line(self.file(stream))? else {
+            return Ok(None);
+        };
+        Ok(Some(match quoted(self.file(stream), start, end)? {
+            Some(line) => Said::Quoted(line),
+            None => Said::Kept {
+                bytes: end - start,
+                stream: Self::STREAMS[stream],
+                spool: self.keep(stream)?,
+            },
+        }))
+    }
+}
+
+/// Where a converter's spools are kept, in the state directory, when a line in one is too long
+/// to quote.
+const CONVERTER_OUTPUT: &str = "converter-output";
+
 /// Waits for `child`, a converter writing `output`, reading its stdout and stderr at once,
 /// so one that fills either stream cannot block. What it writes to them goes to files on disk,
-/// not memory, so a converter that writes without end is stopped by a full disk. Progress is
-/// output: bytes on either stream, or growth of `output`; CPU time alone is not, so a
-/// converter spinning in a loop is stopped too. After `stall` without progress, the child is
-/// killed and `None` returned.
-fn converted(mut child: Child, output: &Path, stall: Duration) -> io::Result<Option<Converted>> {
+/// in the state directory `home`, not memory: files with no name, so nothing is left of them
+/// unless a line too long to quote has them kept. A converter that writes without end is
+/// stopped by a full disk. Progress is output: bytes on either stream, or growth of `output`;
+/// CPU time alone is not, so a converter spinning in a loop is stopped too. After `stall`
+/// without progress, the child is killed and `None` returned.
+fn converted(
+    mut child: Child,
+    output: &Path,
+    stall: Duration,
+    home: &Path,
+) -> io::Result<Option<Converted>> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(home)?;
     let carried = Arc::new(AtomicU64::new(0));
     // Why a stream could not be kept, such as a full disk.
     let failed: Arc<std::sync::Mutex<Option<io::Error>>> = Arc::default();
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         let carried = Arc::clone(&carried);
         let failed = Arc::clone(&failed);
+        let home = home.to_path_buf();
         thread::spawn(move || -> io::Result<fs::File> {
             let kept = (|| -> io::Result<fs::File> {
-                let mut file = tempfile::tempfile()?;
+                let mut file = tempfile::tempfile_in(&home)?;
                 if let Some(mut pipe) = pipe {
                     let mut chunk = [0u8; 8192];
                     while let Ok(n @ 1..) = pipe.read(&mut chunk) {
@@ -580,47 +676,74 @@ fn converted(mut child: Child, output: &Path, stall: Duration) -> io::Result<Opt
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("a converter stream reader stopped")))
     };
-    let stdout = joined(stdout)?;
-    let stderr = joined(stderr)?;
+    let mut spools = Spools {
+        home,
+        stdout: joined(stdout)?,
+        stderr: joined(stderr)?,
+        kept: [None, None],
+    };
     let Some(status) = status else {
         return Ok(None);
     };
-    let warnings = distinct_warnings(&stderr)?;
-    let last_line = match last_line(&stderr)? {
-        Some(line) => line,
-        None => last_line(&stdout)?.unwrap_or_default(),
+    let (mut warnings, long) = distinct_warnings(&spools.stderr)?;
+    if let Some(longest) = long.iter().max() {
+        warnings.push(format!(
+            "office2pdf wrote {} warning{} longer than the {QUOTED_CHARS} characters a result \
+             quotes, the longest {longest} bytes; all it wrote to stderr is kept in {}",
+            long.len(),
+            if long.len() == 1 { "" } else { "s" },
+            spools.keep(1)?.display()
+        ));
+    }
+    let last = match spools.last(1)? {
+        Some(said) => said,
+        None => spools.last(0)?.unwrap_or(Said::Quoted(String::new())),
     };
     Ok(Some(Converted {
         status,
-        last_line,
+        last,
         warnings,
     }))
 }
 
-/// Each distinct `Warning: ` line of the spool `file`, in order, read a chunk at a time: only
-/// the warnings are kept, each as it grows while the memory available holds it.
-fn distinct_warnings(mut file: &fs::File) -> io::Result<Vec<String>> {
+/// The `Warning: ` lines of the spool `file`, read a chunk at a time: each distinct one of at
+/// most [`QUOTED_CHARS`] characters, in order, and the length in bytes of each longer one,
+/// which is never held whole.
+fn distinct_warnings(mut file: &fs::File) -> io::Result<(Vec<String>, Vec<u64>)> {
     const PREFIX: &[u8] = b"Warning: ";
-    let short = |shortfall| io::Error::other(format!("office2pdf's warnings {shortfall}"));
+    // A character takes at most four bytes, so a longer text has more characters than are
+    // quoted.
+    let most = 4 * QUOTED_CHARS;
     file.seek(io::SeekFrom::Start(0))?;
     let mut warnings = Vec::new();
+    let mut long = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    // The line's first bytes, until they tell whether it is a warning, and the warning's text.
+    // The line's first bytes, until they tell whether it is a warning; the warning's text, and
+    // its length in bytes.
     let mut head = Vec::with_capacity(PREFIX.len());
-    let mut text: Option<Vec<u8>> = None;
-    let mut finish = |text: Option<Vec<u8>>| -> io::Result<()> {
-        let Some(text) = text else { return Ok(()) };
-        let warning = String::from_utf8(text)
-            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-        if seen.contains(&warning) {
+    let mut text: Option<(Vec<u8>, u64)> = None;
+    let mut finish = |text: Option<(Vec<u8>, u64)>| -> io::Result<()> {
+        let Some((text, bytes)) = text else {
             return Ok(());
+        };
+        let warning = (bytes as usize <= most).then(|| {
+            String::from_utf8(text)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+        });
+        match warning.filter(|warning| warning.chars().count() <= QUOTED_CHARS) {
+            Some(warning) if seen.contains(&warning) => {}
+            Some(warning) => {
+                if (seen.len() + 1).is_power_of_two() {
+                    pdf_host::memory::check_items(seen.len() as u64 + 1, (2 * most) as u64)
+                        .map_err(|shortfall| {
+                            io::Error::other(format!("office2pdf's warnings {shortfall}"))
+                        })?;
+                }
+                seen.insert(warning.clone());
+                warnings.push(warning);
+            }
+            None => long.push(bytes),
         }
-        if (seen.len() + 1).is_power_of_two() {
-            pdf_host::memory::check_items(seen.len() as u64 + 1, (2 * warning.len()) as u64)
-                .map_err(short)?;
-        }
-        seen.insert(warning.clone());
-        warnings.push(warning);
         Ok(())
     };
     let mut chunk = vec![0u8; 64 * 1024];
@@ -635,18 +758,18 @@ fn distinct_warnings(mut file: &fs::File) -> io::Result<Vec<String>> {
                 _ => (piece, false),
             };
             match &mut text {
-                Some(text) => {
-                    let grown = (text.len() + body.len()) as u64;
-                    if grown.ilog2() != (text.len() as u64).max(1).ilog2() {
-                        pdf_host::memory::check(grown).map_err(short)?;
+                Some((text, bytes)) => {
+                    *bytes += body.len() as u64;
+                    if *bytes as usize <= most {
+                        text.extend_from_slice(body);
                     }
-                    text.extend_from_slice(body);
                 }
                 None if head.len() < PREFIX.len() => {
                     let take = body.len().min(PREFIX.len() - head.len());
                     head.extend_from_slice(&body[..take]);
                     if head == PREFIX {
-                        text = Some(body[take..].to_vec());
+                        let rest = &body[take..];
+                        text = Some((rest[..rest.len().min(most + 1)].to_vec(), rest.len() as u64));
                     }
                 }
                 None => {}
@@ -658,12 +781,12 @@ fn distinct_warnings(mut file: &fs::File) -> io::Result<Vec<String>> {
         }
     }
     finish(text)?;
-    Ok(warnings)
+    Ok((warnings, long))
 }
 
-/// The last line of the spool `file` that is not blank, found by reading back from its end and
-/// read whole when the memory available holds it, or `None`.
-fn last_line(mut file: &fs::File) -> io::Result<Option<String>> {
+/// Where the last line of the spool `file` that is not blank starts and ends, found by reading
+/// back from the end, or `None`.
+fn last_line(mut file: &fs::File) -> io::Result<Option<(u64, u64)>> {
     let mut end = file.seek(io::SeekFrom::End(0))?;
     let mut chunk = vec![0u8; 64 * 1024];
     // Back from the end: past blank lines to the last line with something on it, then to the
@@ -692,17 +815,21 @@ fn last_line(mut file: &fs::File) -> io::Result<Option<String>> {
         }
         end = from;
     }
-    let Some(line_end) = line_end else {
+    Ok(line_end.map(|line_end| (start, line_end)))
+}
+
+/// The line from `start` to `end` of `file` when it is at most [`QUOTED_CHARS`] characters.
+fn quoted(mut file: &fs::File, start: u64, end: u64) -> io::Result<Option<String>> {
+    // A character takes at most four bytes.
+    if end - start > 4 * QUOTED_CHARS as u64 {
         return Ok(None);
-    };
-    pdf_host::memory::check(line_end - start)
-        .map_err(|shortfall| io::Error::other(format!("office2pdf's last message {shortfall}")))?;
-    let mut line = vec![0u8; (line_end - start) as usize];
+    }
+    let mut line = vec![0u8; (end - start) as usize];
     file.seek(io::SeekFrom::Start(start))?;
     file.read_exact(&mut line)?;
-    Ok(Some(String::from_utf8(line).unwrap_or_else(|error| {
-        String::from_utf8_lossy(error.as_bytes()).into_owned()
-    })))
+    let line = String::from_utf8(line)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    Ok((line.chars().count() <= QUOTED_CHARS).then_some(line))
 }
 
 /// Where the line holding byte `at` of `file` ends: at its line break, or the end of the file.
@@ -724,7 +851,7 @@ fn next_break(mut file: &fs::File, at: u64) -> io::Result<u64> {
 
 /// The first of `path`'s siblings `<stem>-2.<ext>`, `<stem>-3.<ext>`, … that nothing has the
 /// name of yet; a stem already ending in `-<n>` counts on from `n`.
-fn unused_sibling(path: &Path) -> std::path::PathBuf {
+fn unused_sibling(path: &Path) -> PathBuf {
     let stem = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -765,7 +892,7 @@ fn shell_word(word: &str) -> String {
 }
 
 /// `shutil.which(name)`: the first executable named `name` on `PATH`.
-fn find_on_path(name: &str) -> Option<std::path::PathBuf> {
+fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .map(|dir| dir.join(name))
@@ -783,7 +910,7 @@ mod tests {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use super::{Converted, converted};
+    use super::{CONVERTER_OUTPUT, Converted, QUOTED_CHARS, Said, converted};
 
     /// `script` run by `sh`, its streams piped as office2pdf's are.
     fn shell(script: &str) -> std::process::Child {
@@ -796,8 +923,14 @@ mod tests {
             .expect("sh")
     }
 
+    /// The converter's run, with the state directory `home` beside `output`.
     fn finished(script: &str, output: &Path, stall: Duration) -> Option<Converted> {
-        converted(shell(script), output, stall).expect("waits")
+        let home = output.parent().expect("directory").join("home");
+        converted(shell(script), output, stall, &home).expect("waits")
+    }
+
+    fn quoted(line: &str) -> Said {
+        Said::Quoted(line.to_owned())
     }
 
     #[test]
@@ -842,7 +975,7 @@ mod tests {
         )
         .expect("finishes");
         assert!(done.status.success());
-        assert_eq!(done.last_line, "working");
+        assert_eq!(done.last, quoted("working"));
     }
 
     #[test]
@@ -878,7 +1011,7 @@ mod tests {
         )
         .expect("finishes");
         assert_eq!(done.warnings, ["font substituted", "image skipped"]);
-        assert_eq!(done.last_line, "Warning: image skipped");
+        assert_eq!(done.last, quoted("Warning: image skipped"));
     }
 
     #[test]
@@ -897,7 +1030,7 @@ mod tests {
         )
         .expect("finishes");
         assert_eq!(done.warnings, ["font substituted"]);
-        assert_eq!(done.last_line, "last words\r");
+        assert_eq!(done.last, quoted("last words\r"));
         assert!(!done.status.success());
     }
 
@@ -911,7 +1044,104 @@ mod tests {
         )
         .expect("finishes");
         assert!(done.warnings.is_empty());
-        assert_eq!(done.last_line, "converted 3 pages");
+        assert_eq!(done.last, quoted("converted 3 pages"));
+    }
+
+    #[test]
+    fn a_last_line_too_long_to_quote_is_named_by_its_length_and_kept_whole() {
+        // 200,000 bytes with no line break: the error names its length and a file in the state
+        // directory holding all the converter wrote to stderr, which the next command keeps.
+        let directory = tempfile::tempdir().expect("directory");
+        let done = finished(
+            "echo 'Warning: font substituted' >&2; head -c 200000 /dev/zero | tr '\\0' x >&2; \
+             exit 1",
+            &directory.path().join("out.pdf"),
+            Duration::from_secs(30),
+        )
+        .expect("finishes");
+        let Said::Kept {
+            bytes,
+            stream,
+            spool,
+        } = done.last
+        else {
+            panic!("{:?}", done.last);
+        };
+        assert_eq!((bytes, stream), (200_000, "stderr"));
+        let home = directory.path().join("home");
+        assert_eq!(spool.parent(), Some(home.join(CONVERTER_OUTPUT).as_path()));
+        let mut whole = b"Warning: font substituted\n".to_vec();
+        whole.extend(std::iter::repeat_n(b'x', 200_000));
+        assert_eq!(std::fs::read(&spool).expect("kept spool"), whole);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&spool)
+                .expect("kept")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(done.warnings, ["font substituted"]);
+        // No journal records it: a later write leaves it.
+        let ctx = goat_common::Ctx::new(&home);
+        goat_common::paths::write_new(
+            &ctx,
+            &directory.path().join("next.pdf"),
+            goat_common::paths::Access::Owner,
+            b"next",
+        )
+        .expect("the next command");
+        assert!(spool.exists(), "the kept spool was removed");
+    }
+
+    #[test]
+    fn a_last_line_is_quoted_up_to_the_characters_a_result_quotes() {
+        // Characters, not bytes: 4,000 two-byte characters are quoted whole, one more is not.
+        for (count, kept) in [(QUOTED_CHARS, false), (QUOTED_CHARS + 1, true)] {
+            let directory = tempfile::tempdir().expect("directory");
+            let done = finished(
+                &format!(
+                    "awk 'BEGIN {{ for (i = 0; i < {count}; i++) printf \"é\" }}' >&2; exit 1"
+                ),
+                &directory.path().join("out.pdf"),
+                Duration::from_secs(30),
+            )
+            .expect("finishes");
+            match done.last {
+                Said::Quoted(line) if !kept => assert_eq!(line, "é".repeat(count)),
+                Said::Kept { bytes, .. } if kept => assert_eq!(bytes, 2 * count as u64),
+                other => panic!("{count}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_warning_too_long_to_quote_is_counted_and_kept_whole() {
+        let directory = tempfile::tempdir().expect("directory");
+        let done = finished(
+            "printf 'Warning: ' >&2; head -c 20000 /dev/zero | tr '\\0' y >&2; echo >&2; \
+             echo 'Warning: image skipped' >&2",
+            &directory.path().join("out.pdf"),
+            Duration::from_secs(30),
+        )
+        .expect("finishes");
+        assert_eq!(done.warnings.len(), 2, "{:?}", done.warnings);
+        assert_eq!(done.warnings[0], "image skipped");
+        let (note, spool) = done.warnings[1]
+            .rsplit_once(" kept in ")
+            .expect("names the kept spool");
+        assert!(
+            note.starts_with(&format!(
+                "office2pdf wrote 1 warning longer than the {QUOTED_CHARS} characters"
+            )) && note.contains("the longest 20000 bytes"),
+            "{note}"
+        );
+        let kept = std::fs::read(spool).expect("kept spool");
+        assert_eq!(
+            kept.len(),
+            "Warning: ".len() + 20_000 + 1 + "Warning: image skipped\n".len()
+        );
+        assert_eq!(done.last, quoted("Warning: image skipped"));
     }
 
     #[test]

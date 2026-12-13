@@ -30,10 +30,13 @@ OCR uses Apple's Vision framework and requires macOS. Speech conversion uses
 the macOS speech tools. `convert from-office` needs `office2pdf` on `PATH`; it is
 stopped after 180 seconds without progress, meaning nothing written to its output
 or its messages: a converter that only spins in a loop is stopped, one that keeps
-writing runs as long as it writes. Its messages go to a temporary file on disk,
-not memory, so one that writes without end is stopped by a full disk; the result
-keeps each distinct `Warning:` line once, and a failure shows the last line it
-wrote.
+writing runs as long as it writes. Its messages go to files with no name in the
+state directory, not memory, so one that writes without end is stopped by a full
+disk; the result keeps each distinct `Warning:` line once, and a failure shows the
+last line it wrote. A line longer than the 4,000 characters MCP quotes of stderr
+is named by its length instead, and all the converter wrote to that stream is
+kept, owner-only, in `PDF_GOAT_HOME/converter-output/`, which the result names;
+nothing removes it but you.
 The `office` family uses LibreOffice for macOS, installed with
 `brew install --cask libreoffice` in `/Applications/LibreOffice.app`.
 Ordinary PDF commands need neither Python, Ghostscript, qpdf, nor Tesseract.

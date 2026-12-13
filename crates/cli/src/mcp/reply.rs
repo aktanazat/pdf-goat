@@ -10,6 +10,8 @@ use base64::engine::general_purpose::STANDARD;
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::Value;
 
+use goat_common::output::QUOTED_CHARS;
+
 use crate::child::Finished;
 use crate::server::Session;
 
@@ -21,8 +23,6 @@ const VALUE_BYTES: usize = 1_000;
 const MAX_IMAGES: usize = 4;
 /// An image file larger than this stays on disk only.
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
-/// How much of stderr comes back inline, from its end; a longer stderr is also saved whole.
-const STDERR_CHARS: usize = 4_000;
 
 /// pdf-goat's JSON result when stdout holds one, and whether the run failed: a
 /// nonzero exit or `"ok": false`.
@@ -103,12 +103,12 @@ pub async fn tool_result(finished: &Finished, session: &Session) -> CallToolResu
             let path = session.fresh("stderr", ".txt");
             notes.push(match tokio::fs::write(&path, &finished.stderr).await {
                 Ok(()) => format!(
-                    "stderr is longer than {STDERR_CHARS} characters, so only its end comes \
+                    "stderr is longer than {QUOTED_CHARS} characters, so only its end comes \
                      back below. all of it is kept until the server exits: {}",
                     path.display()
                 ),
                 Err(error) => format!(
-                    "stderr is longer than {STDERR_CHARS} characters, so only its end comes \
+                    "stderr is longer than {QUOTED_CHARS} characters, so only its end comes \
                      back below; saving all of it to {} failed: {error}",
                     path.display()
                 ),
@@ -215,7 +215,7 @@ fn compact_len(value: &Value) -> usize {
     count.0
 }
 
-/// The last [`STDERR_CHARS`] characters of stderr, labelled, and whether that cut it short;
+/// The last [`QUOTED_CHARS`] characters of stderr, labelled, and whether that cut it short;
 /// `None` when it is blank.
 fn stderr_tail(stderr: &[u8]) -> Option<(String, bool)> {
     let text = String::from_utf8_lossy(stderr);
@@ -223,10 +223,10 @@ fn stderr_tail(stderr: &[u8]) -> Option<(String, bool)> {
     if text.trim_start().is_empty() {
         return None;
     }
-    match text.char_indices().rev().nth(STDERR_CHARS - 1) {
+    match text.char_indices().rev().nth(QUOTED_CHARS - 1) {
         Some((start, _)) if start > 0 => Some((
             format!(
-                "pdf-goat stderr (last {STDERR_CHARS} characters):\n{}",
+                "pdf-goat stderr (last {QUOTED_CHARS} characters):\n{}",
                 &text[start..]
             ),
             true,

@@ -20,6 +20,11 @@ pub fn human_size(bytes: i64) -> String {
 /// What masked text reads in place of each match.
 pub const MASK: &str = "[REDACTED]";
 
+/// How many characters of another program's message a result quotes. MCP quotes this much of
+/// the end of pdf-goat's stderr, and a converter's last message or warning longer than this is
+/// named by its length; either way the whole of it is kept in a file the result names.
+pub const QUOTED_CHARS: usize = 4_000;
+
 /// `_mask_text(value, pattern)`: every string inside `value`, through lists and object
 /// values, passed through `mask`; object keys and other values stay as they are.
 ///
