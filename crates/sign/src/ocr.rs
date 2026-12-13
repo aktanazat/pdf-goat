@@ -41,6 +41,10 @@ pub struct OcrOutput {
     /// and the plain OCR result was kept.
     pub standard: Option<&'static str>,
     pub warnings: Vec<String>,
+    /// Recognizer models macOS compiled wrongly while the pages were read: lines may be
+    /// missing, and a second run, which moves them aside first, reads with models compiled
+    /// anew (see [`reread_warning`]).
+    pub recompiled: Vec<std::path::PathBuf>,
 }
 
 pub fn ocr_document(data: Vec<u8>, force: bool) -> Result<OcrOutput, String> {
@@ -85,9 +89,15 @@ pub fn ocr_document(data: Vec<u8>, force: bool) -> Result<OcrOutput, String> {
         progress.page_done();
     }
     drop(progress);
-    let mut warnings = match repair.flatten() {
-        Some(repair) => model_warnings(&repair, &pdf_ocr::damaged_models()),
-        None => Vec::new(),
+    let (mut warnings, recompiled) = match repair.flatten() {
+        Some(repair) => {
+            let recompiled = pdf_ocr::damaged_models()
+                .into_iter()
+                .filter(|model| !repair.stuck.iter().any(|(stuck, _)| stuck == model))
+                .collect();
+            (model_warnings(&repair), recompiled)
+        }
+        None => (Vec::new(), Vec::new()),
     };
     let plain = doc
         .save_to_bytes(&SaveOptions {
@@ -101,6 +111,7 @@ pub fn ocr_document(data: Vec<u8>, force: bool) -> Result<OcrOutput, String> {
             data,
             standard: Some(standard),
             warnings,
+            recompiled,
         },
         Err(warning) => {
             warnings.push(warning);
@@ -108,15 +119,15 @@ pub fn ocr_document(data: Vec<u8>, force: bool) -> Result<OcrOutput, String> {
                 data: plain,
                 standard: None,
                 warnings,
+                recompiled,
             }
         }
     })
 }
 
 /// One warning per recognizer model [`pdf_ocr::repair_model_cache`] found
-/// compiled wrongly before the pages were read, and one per model of
-/// `damaged` it could not have seen, compiled wrongly while they were read.
-fn model_warnings(repair: &pdf_ocr::ModelRepair, damaged: &[std::path::PathBuf]) -> Vec<String> {
+/// compiled wrongly before the pages were read.
+fn model_warnings(repair: &pdf_ocr::ModelRepair) -> Vec<String> {
     let moved = repair.moved.iter().map(|(model, to)| {
         format!(
             "macOS had compiled part of the text recognizer wrongly, which skips or misreads \
@@ -133,18 +144,22 @@ fn model_warnings(repair: &pdf_ocr::ModelRepair, damaged: &[std::path::PathBuf])
             model.display()
         )
     });
-    let compiled = damaged
+    moved.chain(stuck).collect()
+}
+
+/// The warning for models macOS compiled wrongly while a file was read, ending in `command`,
+/// which reads it again into a new file: its output stays, and pdf-goat writes over nothing.
+pub fn reread_warning(models: &[std::path::PathBuf], command: &str) -> String {
+    let models: Vec<String> = models
         .iter()
-        .filter(|model| !repair.stuck.iter().any(|(stuck, _)| stuck == *model))
-        .map(|model| {
-            format!(
-                "macOS compiled part of the text recognizer wrongly while this file was read, \
-                 so long lines may be skipped or misread; running OCR again moves {} aside so \
-                 macOS compiles it again",
-                model.display()
-            )
-        });
-    moved.chain(stuck).chain(compiled).collect()
+        .map(|model| model.display().to_string())
+        .collect();
+    format!(
+        "macOS compiled part of the text recognizer wrongly while this file was read, so long \
+         lines may be skipped or misread; running OCR again moves {} aside so macOS compiles \
+         it again. Read it into a new file and use that one: `{command}`",
+        models.join(" and ")
+    )
 }
 
 /// The OCR result as a PDF/A-2 candidate and the standard it meets, or a

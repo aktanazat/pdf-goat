@@ -415,8 +415,18 @@ fn convert_ocr(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, Go
         None => new_output(&default_out(&src_text, "ocr", "pdf")?)?,
     };
     let force = flag(matches, "force")?;
-    let ocr = ocr::ocr_document(read_source(&src)?, force).map_err(GoatError::message)?;
+    let mut ocr = ocr::ocr_document(read_source(&src)?, force).map_err(GoatError::message)?;
     write_new(ctx, &out, Access::Default, &ocr.data)?;
+    if !ocr.recompiled.is_empty() {
+        let command = format!(
+            "pdf-goat --agent convert ocr {}{} -o {}",
+            shell_word(&src_text),
+            if force { " --force" } else { "" },
+            shell_word(&unused_sibling(&out).to_string_lossy())
+        );
+        ocr.warnings
+            .push(ocr::reread_warning(&ocr.recompiled, &command));
+    }
     let mut result = Map::new();
     result.insert("verb".into(), "convert-ocr".into());
     result.insert("inputs".into(), Value::Array(vec![path_text(&src)]));
@@ -615,6 +625,48 @@ fn converted(mut child: Child, output: &Path, stall: Duration) -> io::Result<Opt
     }))
 }
 
+/// The first of `path`'s siblings `<stem>-2.<ext>`, `<stem>-3.<ext>`, … that nothing has the
+/// name of yet; a stem already ending in `-<n>` counts on from `n`.
+fn unused_sibling(path: &Path) -> std::path::PathBuf {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (base, first) = match stem.rsplit_once('-') {
+        Some((base, n)) if !base.is_empty() => match n.parse::<u64>() {
+            Ok(n) => (base.to_owned(), n.saturating_add(1)),
+            Err(_) => (stem.clone(), 2),
+        },
+        _ => (stem.clone(), 2),
+    };
+    let extension = path
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    let mut n = first;
+    loop {
+        let candidate = path.with_file_name(format!("{base}-{n}{extension}"));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// `word` as one word of a POSIX shell command: as it is when the shell reads it unchanged,
+/// else in single quotes.
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
 /// `shutil.which(name)`: the first executable named `name` on `PATH`.
 fn find_on_path(name: &str) -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PATH")?;
@@ -730,5 +782,49 @@ mod tests {
         .expect("finishes");
         assert_eq!(done.warnings, ["font substituted", "image skipped"]);
         assert_eq!(done.last_line, "Warning: image skipped");
+    }
+
+    #[test]
+    fn a_rerun_writes_to_a_name_nothing_has_yet() {
+        // The first run's output exists, and so does a file of the user's at the next name.
+        let directory = tempfile::tempdir().expect("directory");
+        let out = directory.path().join("searchable.pdf");
+        std::fs::write(&out, b"first run").expect("first run");
+        std::fs::write(directory.path().join("searchable-2.pdf"), b"the user's").expect("user");
+        assert_eq!(
+            super::unused_sibling(&out),
+            directory.path().join("searchable-3.pdf")
+        );
+        // A rerun's own output counts on from its number.
+        assert_eq!(
+            super::unused_sibling(&directory.path().join("scan-4.pdf")),
+            directory.path().join("scan-5.pdf")
+        );
+        let warning = super::ocr::reread_warning(
+            std::slice::from_ref(&out),
+            "pdf-goat --agent convert ocr a.pdf -o b.pdf",
+        );
+        assert!(
+            warning.ends_with("`pdf-goat --agent convert ocr a.pdf -o b.pdf`"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn a_rerun_command_reads_back_as_the_words_it_was_given() {
+        for word in [
+            "/tmp/plain.pdf",
+            "/tmp/with space.pdf",
+            "/tmp/it's here.pdf",
+            "/tmp/$HOME `id` \\x.pdf",
+            "",
+        ] {
+            let printed = Command::new("sh")
+                .arg("-c")
+                .arg(format!("printf %s {}", super::shell_word(word)))
+                .output()
+                .expect("sh");
+            assert_eq!(String::from_utf8(printed.stdout).expect("UTF-8"), word);
+        }
     }
 }

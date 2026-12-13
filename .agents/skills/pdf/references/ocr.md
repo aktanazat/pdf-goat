@@ -17,7 +17,7 @@ pdf-goat --agent convert ocr "$IN" -o "$W/searchable.pdf"
 ```
 
 - `standard` `PDF/A-2u` (or `2b`, or null with a warning), not validated: say so.
-- A warning that says running OCR again moves a file aside: lines may be missing; rerun the same command while the warning recurs and the output changes. When two runs in a row give the same missing lines, report those pages. A warning that a file was moved aside alone is a repair; that run's text is good.
+- A warning that ends in a command (`pdf-goat --agent convert ocr … -o …-2.pdf`): macOS compiled the recognizer wrongly while it read, so lines may be missing. Run exactly that command: it reads the scan again into a new file, since pdf-goat never writes over one, and its output is the one to check below. Repeat with the command each new warning names while the text changes; when two runs in a row miss the same lines, report those pages. A warning that a file was moved aside alone is a repair; that run's text is good.
 
 ## 3. Check the text layer
 

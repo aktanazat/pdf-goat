@@ -13,8 +13,12 @@ builds synthetic inputs with pdf-goat itself, then runs:
 
 ```json $W/name and ```python $W/name blocks are written to that path first. A
 command passes when it exits 0 with "ok": true and every path in "outputs" exists.
-A command whose warnings say to run OCR again is run again, as ocr.md tells agents to,
-up to 3 more times. Without --keep the work directory is a fresh one under the system
+A command whose warnings name a command to run again (OCR does, when macOS compiled its
+recognizer wrongly while it read) has that command run, as ocr.md tells agents to, up to
+3 more times; the named command must write to a file that does not exist yet. The rerun
+path is also forced once on a fresh state directory: a fresh user home, so macOS compiles
+the recognizer anew, where the compiled model is damaged the way macOS damages it while
+the scan is read. Without --keep the work directory is a fresh one under the system
 temp dir, removed when the run passes and kept, with its path printed, when it fails.
 On top of that it asserts the result fields and values the skill quotes (EXPECT),
 checks that the SKILL.md command map names every command `capabilities` reports,
@@ -226,8 +230,9 @@ DOC_VARS = {
 
 REMOVED = ["javascript", "embedded_files", "attached_files", "xml_metadata", "thumbnails"]
 
-# ocr.md: a warning that says to run OCR again means the text may be wrong, so the command runs
-# again (at most OCR_RERUNS more times); a warning that a file was moved aside is a repair note.
+# ocr.md: a warning that names a command means the text may be wrong, so that command runs (at
+# most OCR_RERUNS more times); a warning that a file was moved aside is a repair note.
+RERUN = re.compile(r"`(pdf-goat [^`]+)`$")
 OCR_RERUN = "running OCR again"
 OCR_RERUNS = 3
 OCR_REPAIRED = r"^macOS had compiled part of the text recognizer wrongly, .* so macOS compiles it again, "
@@ -684,6 +689,101 @@ def runs_pdf_goat(line):
     return tokens[last:last + 1] == ["pdf-goat"]
 
 
+def named_rerun(result):
+    """The command a result's warnings name to run again, and why it cannot run, if it cannot:
+    a warning that says to run OCR again must name the command, and that command must write
+    to a file that does not exist yet."""
+    for warning in result.get("warnings") or []:
+        found = RERUN.search(warning)
+        if found is None:
+            if OCR_RERUN in warning:
+                return None, f"a warning says to run OCR again but names no command: {warning}"
+            continue
+        words = shlex.split(found.group(1))
+        target = words[words.index("-o") + 1] if "-o" in words[:-1] else None
+        if target is None:
+            return None, f"the command a warning names has no -o: {found.group(1)}"
+        if os.path.lexists(target):
+            return None, f"the command a warning names writes to {target}, which exists"
+        return found.group(1), None
+    return None, None
+
+
+def corrupt_compiled_model(cache):
+    """Damages one model macOS compiled into `cache` the way its compiler does: one function's
+    name loses its last digit, so `main_ane_2560` reads `main_ane_256`. The path, or None while
+    nothing is compiled."""
+    for root, _, files in os.walk(cache):
+        for name in files:
+            if not name.endswith(".e5"):
+                continue
+            path = os.path.join(root, name)
+            with open(path, "rb") as handle:
+                data = bytearray(handle.read())
+            at = data.find(b"main_ane_2560")
+            if at < 0:
+                continue
+            data[at + len(b"main_ane_256")] = 0
+            with open(path, "wb") as handle:
+                handle.write(data)
+            return path
+    return None
+
+
+def forced_rerun(text, fx, work, env):
+    """ocr.md's OCR command on a fresh state directory: a new PDF_GOAT_HOME and a new user home,
+    so macOS compiles the recognizer anew. The model it compiles is damaged while the scan is
+    read, so the run warns and names the command to run again, which must write a new file and
+    give a repaired, warning-free result. Returns [(label, status, detail)]."""
+    line = next(raw.strip() for lang, _, body in blocks(text) if lang == "bash"
+                for raw in body if "convert ocr" in raw)
+    fresh = f"{work}/fresh-ocr"
+    for folder in ("user", "home", "recipe"):
+        os.makedirs(f"{fresh}/{folder}")
+    scan = f"{fresh}/scan3.pdf"
+    status, result = run_cmd(shlex.join(["pdf-goat", "--agent", "merge", f"{fx}/scan.pdf",
+                                         f"{fx}/scan.pdf", f"{fx}/scan.pdf", "-o", scan]), env)
+    if status != "PASS":
+        return [("three-page scan", "FAIL", result)]
+    fenv = dict(env, CFFIXED_USER_HOME=f"{fresh}/user", PDF_GOAT_HOME=f"{fresh}/home",
+                IN=scan, W=f"{fresh}/recipe")
+    cache = f"{fresh}/user/Library/Caches/pdf-goat/com.apple.e5rt.e5bundlecache"
+    proc = subprocess.Popen(["bash", "-c", line], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, env=fenv)
+    damaged = None
+    while damaged is None and proc.poll() is None:
+        damaged = corrupt_compiled_model(cache)
+        time.sleep(0.05)
+    stdout = proc.communicate()[0]
+    rows = []
+    try:
+        first = json.loads(stdout)
+    except json.JSONDecodeError:
+        return [(line, "FAIL", f"exit {proc.returncode}, no JSON: {stdout}")]
+    if proc.returncode != 0 or first.get("ok") is not True:
+        return [(line, "FAIL", f"exit {proc.returncode}: {first.get('error')}")]
+    if damaged is None:
+        return [(line, "FAIL", "the run ended before macOS compiled the recognizer")]
+    command, problem = named_rerun(first)
+    if problem or command is None:
+        return [(line, "FAIL", problem or f"no warning names a command: {first.get('warnings')}")]
+    rows.append((line, "PASS", first))
+    status, rerun = run_cmd(command, fenv)
+    if status == "PASS":
+        repairs = [w for w in rerun.get("warnings") or [] if re.search(OCR_REPAIRED, w)]
+        others = [w for w in rerun.get("warnings") or [] if not re.search(OCR_REPAIRED, w)]
+        for warning in repairs:
+            moved = re.search(r" to (\S+) so macOS compiles it again", warning)
+            if moved and os.path.isdir(moved.group(1)):
+                shutil.rmtree(moved.group(1))
+        if not repairs or others:
+            status, rerun = "FAIL", f"the rerun should only repair the model: {rerun.get('warnings')}"
+        elif not all(os.path.exists(path) for path in first.get("outputs", [])):
+            status, rerun = "FAIL", "the first run's output is gone"
+    rows.append((command, status, rerun))
+    return rows
+
+
 def run_cmd(line, env):
     """Run one command line as shown; return (status, result or detail)."""
     # No stdin, as in an agent's shell: a recipe that needs a password must bring its own pipe.
@@ -870,11 +970,16 @@ def doc_commands(name, text, env, reasons, skipped, reruns, mcp, mcp_reason):
             return
         status, result = runner(line)
         for _ in range(OCR_RERUNS):
-            warnings = (result.get("warnings") or []) if status == "PASS" else []
-            if not any(OCR_RERUN in warning for warning in warnings):
+            if status != "PASS":
                 break
-            reruns.append(f"{name}: {line}")
-            status, result = runner(line)
+            command, problem = named_rerun(result)
+            if problem:
+                status, result = "FAIL", problem
+                break
+            if command is None:
+                break
+            reruns.append(f"{name}: {line} -> {command}")
+            status, result = run_cmd(command, env)
         commands.append((line, status, result))
 
     for lang, target, body in blocks(text):
@@ -995,6 +1100,20 @@ def main():
                     tally["checks"]["PASS" if ok else "FAIL"] += 1
                     if not ok:
                         failures.append(f"{name}: {line}\n        check {detail}")
+            if name == "ocr":
+                ocr_reason = next((why for marker, why in reasons.items()
+                                   if marker == "convert ocr"), None)
+                rows = ([("rerun on a fresh state directory", "NOT RUN", ocr_reason)] if ocr_reason
+                        else forced_rerun(text, fx, work, env))
+                for line, status, detail in rows:
+                    tally["commands"][status] += 1
+                    print(f"{status:7} ocr (fresh state): {line}")
+                    if status == "FAIL":
+                        failures.append(f"ocr (fresh state): {line}\n        {detail}")
+                    elif status == "NOT RUN":
+                        not_run.append(f"ocr (fresh state): {line} ({detail})")
+                    elif line != rows[0][0]:
+                        reruns.append(f"ocr (fresh state): {rows[0][0]} -> {line}")
             if name == "document-properties" and pw_item:
                 ok, detail = opens_with_raw_password(binary, f"{recipe}/locked.pdf",
                                                      f"{recipe}/raw-password-check.pdf", denv)
@@ -1025,7 +1144,7 @@ def main():
         print(f"  {item}")
     print("\nRAN AGAIN" if reruns else "\nRAN AGAIN none")
     for item in reruns:
-        print(f"  {item} (its warnings said to run OCR again)")
+        print(f"  {item} (its warnings named the command)")
     print("\nFAILURES" if failures else "\nFAILURES none")
     for item in failures:
         print(f"  {item}")
