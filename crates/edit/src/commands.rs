@@ -419,23 +419,47 @@ pub(crate) fn tables(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
     Ok(result)
 }
 
+/// The most characters an Excel cell holds (Excel specifications and limits).
+const EXCEL_CELL_CHARS: usize = 32_767;
+
+/// The sheet that holds, in parts of at most [`EXCEL_CELL_CHARS`], each table cell too long
+/// for its own cell.
+const FULL_TEXT_SHEET: &str = "full text";
+
+/// A table cell cut to fit Excel: where it is and all it held.
+struct Cut {
+    sheet: String,
+    cell: String,
+    text: String,
+}
+
 pub(crate) fn xlsx(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let src = source(matches)?;
     let out = output(matches, &src, "from-pdf", "xlsx")?;
     let doc = open(&src)?;
     let mut sheets = Vec::new();
+    let mut cuts = Vec::new();
     for index in 0..doc.page_count().map_err(EditError::from)? {
         let page = doc.page(index).map_err(EditError::from)?;
         let tables = plumber::plumber_page(&doc, &page)?.extract_tables();
         if !tables.is_empty() {
+            let title = format!("page{}", index + 1);
             let mut rows = Vec::new();
             for table in tables {
                 for row in table {
-                    let cells = row.into_iter().map(|cell| {
+                    let row_number = rows.len() + 1;
+                    let cells = row.into_iter().enumerate().map(|(column, cell)| {
                         let mut value = cell.unwrap_or_default();
-                        if let Some((offset, _)) = value.char_indices().nth(32767) { value.truncate(offset); }
                         if value.chars().any(|c| matches!(c, '\u{0}'..='\u{8}' | '\u{b}'..='\u{c}' | '\u{e}'..='\u{1f}')) {
                             return Err(GoatError::exception("IllegalCharacterError", format!("{value} cannot be used in worksheets.")));
+                        }
+                        if let Some((offset, _)) = value.char_indices().nth(EXCEL_CELL_CHARS) {
+                            cuts.push(Cut {
+                                sheet: title.clone(),
+                                cell: format!("{}{row_number}", ooxml::column_name(column + 1)),
+                                text: value.clone(),
+                            });
+                            value.truncate(offset);
                         }
                         Ok(value)
                     }).collect::<Result<Vec<_>, GoatError>>()?;
@@ -443,17 +467,80 @@ pub(crate) fn xlsx(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>
                 }
                 rows.push(None);
             }
-            sheets.push((format!("page{}", index + 1), rows));
+            sheets.push(ooxml::Sheet {
+                title,
+                rows,
+                literal: false,
+            });
         }
     }
     let count = sheets.len();
     if sheets.is_empty() {
-        sheets.push(("empty".into(), Vec::new()));
+        sheets.push(ooxml::Sheet {
+            title: "empty".into(),
+            rows: Vec::new(),
+            literal: false,
+        });
+    }
+    if !cuts.is_empty() {
+        sheets.push(full_text(&cuts));
     }
     write(ctx, &out, &ooxml::xlsx(&sheets))?;
     let mut result = receipt("convert-xlsx", &src, &[out]);
     result.insert("sheets".into(), count.into());
+    if !cuts.is_empty() {
+        let warnings: Vec<String> = cuts
+            .iter()
+            .map(|cut| {
+                format!(
+                    "{}!{} holds {} characters, more than the {EXCEL_CELL_CHARS} an Excel cell holds: the cell keeps the first {EXCEL_CELL_CHARS}, and the sheet \"{FULL_TEXT_SHEET}\" holds all of it.",
+                    cut.sheet,
+                    cut.cell,
+                    cut.text.chars().count()
+                )
+            })
+            .collect();
+        result.insert("warnings".into(), serde_json::json!(warnings));
+    }
     Ok(result)
+}
+
+/// The [`FULL_TEXT_SHEET`]: a header row, then one row for each part of each cut cell, in
+/// order, every value kept as written.
+fn full_text(cuts: &[Cut]) -> ooxml::Sheet {
+    let mut rows = vec![Some(
+        ["sheet", "cell", "characters", "part", "text"]
+            .map(str::to_owned)
+            .to_vec(),
+    )];
+    for cut in cuts {
+        let characters = cut.text.chars().count();
+        let mut parts = Vec::new();
+        let mut rest = cut.text.as_str();
+        while !rest.is_empty() {
+            let end = rest
+                .char_indices()
+                .nth(EXCEL_CELL_CHARS)
+                .map_or(rest.len(), |(offset, _)| offset);
+            parts.push(&rest[..end]);
+            rest = &rest[end..];
+        }
+        let total = parts.len();
+        for (number, part) in parts.into_iter().enumerate() {
+            rows.push(Some(vec![
+                cut.sheet.clone(),
+                cut.cell.clone(),
+                characters.to_string(),
+                format!("{} of {total}", number + 1),
+                part.to_owned(),
+            ]));
+        }
+    }
+    ooxml::Sheet {
+        title: FULL_TEXT_SHEET.to_owned(),
+        rows,
+        literal: true,
+    }
 }
 
 pub(crate) fn docx(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {

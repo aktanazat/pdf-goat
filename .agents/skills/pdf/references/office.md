@@ -12,6 +12,7 @@ pdf-goat --agent convert audio "$IN" -o "$W/report.aiff"
 ```
 
 - `convert tables` writes `p<page>_t<n>.csv` per ruled table; unruled tables are missed. Open outputs to check.
+- `convert xlsx` writes one sheet per page with tables. A cell longer than Excel's 32,767 characters keeps its first 32,767; `warnings` names it (`page2!B4 holds 40039 characters, ...`), and the sheet `full text` holds all of it in parts of 32,767, one row each.
 
 ```bash
 pdf-goat --agent convert from-office "$W/report.docx" -o "$W/report-back.pdf"

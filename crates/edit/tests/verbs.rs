@@ -3110,3 +3110,85 @@ fn a_page_whose_parent_chain_runs_long_is_redacted() {
     }
     assert_eq!(nodes, 201);
 }
+
+/// The inline-string values of each row of worksheet `path` in the workbook `xlsx`.
+fn sheet_rows(xlsx: &Path, path: &str) -> Vec<Vec<String>> {
+    let mut archive = zip::ZipArchive::new(fs::File::open(xlsx).expect("workbook")).expect("zip");
+    let mut xml = String::new();
+    std::io::Read::read_to_string(&mut archive.by_name(path).expect("sheet"), &mut xml)
+        .expect("sheet text");
+    let parsed = roxmltree::Document::parse(&xml).expect("sheet XML");
+    parsed
+        .descendants()
+        .filter(|node| node.has_tag_name("row"))
+        .map(|row| {
+            row.children()
+                .filter(|cell| cell.has_tag_name("c"))
+                .map(|cell| {
+                    cell.descendants()
+                        .filter(|node| node.has_tag_name("t"))
+                        .filter_map(|node| node.text())
+                        .collect()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_table_cell_longer_than_excel_holds_is_named_and_kept_whole() {
+    // One cell of forty lines of a thousand letters, 40,039 characters with the line
+    // breaks: more than the 32,767 an Excel cell holds. The cell keeps the first 32,767,
+    // the receipt names it and its length, and the sheet "full text" holds all of it in
+    // parts. The cut used to be silent, and the rest was lost.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut builder = PdfBuilder::new();
+    let page = builder.page(612.0, 792.0);
+    for x in [36.0, 540.0, 576.0] {
+        page.line((x, 36.0), (x, 230.0), Paint::stroke([0.0; 3], 1.0));
+    }
+    for y in [36.0, 210.0, 230.0] {
+        page.line((36.0, y), (576.0, y), Paint::stroke([0.0; 3], 1.0));
+    }
+    let style = goat_fixtures::TextStyle::new(goat_fixtures::Standard14::Courier, 0.8);
+    for line in 0..40_u8 {
+        let letter = char::from(b'a' + line % 26);
+        page.styled_text(
+            40.0,
+            42.0 + f64::from(line) * 4.0,
+            &letter.to_string().repeat(1000),
+            style,
+        );
+    }
+    let src = builder
+        .save(dir.path().join("long-cell.pdf"))
+        .to_string_lossy()
+        .into_owned();
+    let out = dir.path().join("long-cell.xlsx");
+    let result = run(
+        dir.path(),
+        &["convert", "xlsx", &src, "-o", out.to_str().expect("path")],
+    )
+    .expect("xlsx");
+    let warnings: Vec<&str> = result
+        .get("warnings")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    assert_eq!(warnings.len(), 1, "{result:?}");
+    assert!(
+        warnings[0].starts_with("page1!A1 holds 40039 characters"),
+        "{}",
+        warnings[0]
+    );
+    let cell = &sheet_rows(&out, "xl/worksheets/sheet1.xml")[0][0];
+    assert_eq!(cell.chars().count(), 32_767);
+    let full = sheet_rows(&out, "xl/worksheets/sheet2.xml");
+    assert_eq!(full[0], ["sheet", "cell", "characters", "part", "text"]);
+    assert_eq!(full[1][..4], ["page1", "A1", "40039", "1 of 2"]);
+    assert_eq!(full[2][..4], ["page1", "A1", "40039", "2 of 2"]);
+    let whole: String = full[1..].iter().map(|row| row[4].as_str()).collect();
+    assert_eq!(whole.chars().count(), 40_039);
+    assert!(whole.starts_with(cell.as_str()));
+    assert!(whole.ends_with(&"n".repeat(1000)));
+}

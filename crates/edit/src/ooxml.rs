@@ -90,7 +90,7 @@ pub fn xml_escape(text: &str) -> String {
 const XML_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
 
 /// The column letters of a 1-based column index.
-fn column_name(mut index: usize) -> String {
+pub fn column_name(mut index: usize) -> String {
     let mut name = Vec::new();
     while index > 0 {
         let rem = (index - 1) % 26;
@@ -101,9 +101,18 @@ fn column_name(mut index: usize) -> String {
     String::from_utf8(name).unwrap_or_default()
 }
 
-/// An openpyxl-style workbook: one sheet per `(title, rows)`; a row of
-/// `None` is an appended empty row.
-pub fn xlsx(sheets: &[(String, Vec<Option<Vec<String>>>)]) -> Vec<u8> {
+/// One worksheet of [`xlsx`].
+pub struct Sheet {
+    pub title: String,
+    /// The rows in order; `None` is an empty row.
+    pub rows: Vec<Option<Vec<String>>>,
+    /// Every value is text as written. Otherwise values follow openpyxl: one starting with
+    /// `=` is a formula and an error literal such as `#N/A` an error.
+    pub literal: bool,
+}
+
+/// An openpyxl-style workbook of `sheets`.
+pub fn xlsx(sheets: &[Sheet]) -> Vec<u8> {
     let mut zip = Zip::default();
     let mut types = String::from(XML_HEAD);
     types
@@ -130,7 +139,12 @@ pub fn xlsx(sheets: &[(String, Vec<Option<Vec<String>>>)]) -> Vec<u8> {
     let mut rels = format!(
         "{XML_HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
     );
-    for (i, (title, rows)) in sheets.iter().enumerate() {
+    for (i, page) in sheets.iter().enumerate() {
+        let Sheet {
+            title,
+            rows,
+            literal,
+        } = page;
         let n = i + 1;
         let _ = write!(
             workbook,
@@ -151,16 +165,21 @@ pub fn xlsx(sheets: &[(String, Vec<Option<Vec<String>>>)]) -> Vec<u8> {
                 let cell = format!("{}{}", column_name(c + 1), r + 1);
                 if value.is_empty() {
                     let _ = write!(sheet, "<c r=\"{cell}\" t=\"inlineStr\"/>");
-                } else if let Some(formula) = value.strip_prefix('=').filter(|f| !f.is_empty()) {
+                } else if let Some(formula) = value
+                    .strip_prefix('=')
+                    .filter(|f| !literal && !f.is_empty())
+                {
                     let _ = write!(
                         sheet,
                         "<c r=\"{cell}\"><f>{}</f><v/></c>",
                         xml_escape(formula)
                     );
-                } else if matches!(
-                    value.as_str(),
-                    "#NULL!" | "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#NUM!" | "#N/A"
-                ) {
+                } else if !literal
+                    && matches!(
+                        value.as_str(),
+                        "#NULL!" | "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#NUM!" | "#N/A"
+                    )
+                {
                     let _ = write!(
                         sheet,
                         "<c r=\"{cell}\" t=\"e\"><v>{}</v></c>",
