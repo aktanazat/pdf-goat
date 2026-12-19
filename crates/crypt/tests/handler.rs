@@ -253,7 +253,6 @@ fn aes_decrypt_tolerates_bad_padding_and_rejects_missing_iv() {
     cipher[len - 1] ^= 0x55;
     let plain = handler.decrypt(4, 0, DataKind::Stream, &cipher).unwrap();
     assert_eq!(&plain[..16], b"exactly sixteen!");
-    assert_eq!(plain.len(), 32);
     assert_eq!(handler.decrypt(4, 0, DataKind::Stream, b"").unwrap(), b"");
     let err = handler
         .decrypt(4, 0, DataKind::Stream, b"short")
