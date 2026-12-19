@@ -607,10 +607,14 @@ fn image_outputs_come_back_inline_up_to_four_of_at_most_5_mib() {
             small[..inline],
             "{fixture}: the first small images, in order"
         );
-        let noted = result.texts().len() == 2;
+        let notes = result
+            .texts()
+            .into_iter()
+            .filter(|text| text.starts_with("showing "))
+            .count();
         assert_eq!(
-            noted,
-            inline < rendered,
+            notes,
+            usize::from(inline < rendered),
             "{fixture}: a note says images were left out"
         );
     }
