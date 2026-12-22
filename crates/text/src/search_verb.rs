@@ -7,6 +7,7 @@ use goat_common::textcache::{Cache, Form, PageEntry, WordColumns, document_key};
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use serde_json::{Map, Value, json};
 
+use crate::hits::exact_pattern;
 use crate::hits::{round, rounded, union};
 use crate::verbs::{cached, file, no_cache, object, open, path_value, toggle};
 use crate::{HitPattern, Rect, hit_pattern, page_hits, pyre};
@@ -16,6 +17,9 @@ pub fn register(registry: &mut Registry) {
         .arg(toggle("first").overrides_with("limit").help("stop at the first hit"))
         .arg(Arg::new("limit").long("limit").value_parser(int_value).overrides_with("first").help("stop after this many hits"))
         .arg(Arg::new("pages").long("pages").help("default: all pages")).arg(no_cache())
+        .arg(toggle("regex").conflicts_with("meaning").help("read the query as a regular expression; words on a page are joined by whitespace"))
+        .arg(toggle("word").conflicts_with("meaning").help("match whole words only"))
+        .arg(toggle("case").conflicts_with("meaning").help("tell upper from lower case"))
         .arg(toggle("meaning").help("rank passages by meaning instead of matching characters (needs: pdf-goat setup meaning)")),search)
         .schema_name("first","limit").schema_without_default("first"));
 }
@@ -47,16 +51,31 @@ fn search(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatErr
     if flag(matches, "meaning")? {
         return meaning(&source, query, spec, limit, skip_cache, ctx);
     }
-    let tokens: Vec<String> = query
-        .split(goat_common::py::is_space)
-        .filter(|s| !s.is_empty())
-        .map(pyre::escape)
-        .collect();
-    let pattern = if tokens.is_empty() {
-        None
+    let regex = flag(matches, "regex")?;
+    let pattern = if regex {
+        Some(query.clone()).filter(|query| !query.is_empty())
     } else {
-        Some(hit_pattern(&tokens.join("\\s+"))?)
+        let tokens: Vec<String> = query
+            .split(goat_common::py::is_space)
+            .filter(|s| !s.is_empty())
+            .map(pyre::escape)
+            .collect();
+        (!tokens.is_empty()).then(|| tokens.join("\\s+"))
     };
+    let pattern = pattern
+        .map(|pattern| {
+            let whole = if flag(matches, "word")? {
+                format!(r"(?<!\w)(?:{pattern})(?!\w)")
+            } else {
+                pattern
+            };
+            if flag(matches, "case")? {
+                exact_pattern(&whole)
+            } else {
+                hit_pattern(&whole)
+            }
+        })
+        .transpose()?;
     let (hits, truncated) = if let Some(limit) = limit {
         limited(&source, spec, pattern.as_ref(), limit, skip_cache, ctx)?
     } else {
@@ -68,7 +87,7 @@ fn search(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatErr
         (hits, false)
     };
     object(
-        json!({"verb":"search","inputs":[path_value(&source)],"outputs":[],"query":query,"mode":"literal","count":hits.len(),"hits":hits,"truncated":truncated}),
+        json!({"verb":"search","inputs":[path_value(&source)],"outputs":[],"query":query,"mode":if regex {"regex"} else {"literal"},"count":hits.len(),"hits":hits,"truncated":truncated}),
     )
 }
 
@@ -79,8 +98,14 @@ fn append_hits(
     pattern: Option<&HitPattern>,
 ) -> Result<(), GoatError> {
     if let (PageEntry::Words(words), Some(pattern)) = (entry, pattern) {
-        for rect in page_hits(words, pattern)? {
-            hits.push(json!({"page":index+1,"rect":rounded(rect)}));
+        let found = page_hits(words, pattern)?;
+        if found.is_empty() {
+            return Ok(());
+        }
+        let texts: Vec<&str> = words.text.split('\n').collect();
+        for hit in found {
+            let text = hit.line(words, &texts);
+            hits.push(json!({"page":index+1,"rect":rounded(hit.rect),"text":text}));
         }
     }
     Ok(())

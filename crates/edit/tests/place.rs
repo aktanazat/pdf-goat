@@ -44,6 +44,7 @@ fn rounded(values: [f64; 4]) -> Value {
 fn search(doc: &Document, query: &str) -> Vec<Value> {
     let words = pdf_text::TextReader::new(doc).words(0).expect("page words");
     pdf_text::page_hits(&words, &pdf_text::hit_pattern(query).expect("pattern"))
+        .map(|hits| hits.into_iter().map(|hit| hit.rect).collect::<Vec<_>>())
         .expect("hits")
         .into_iter()
         .map(|r| rounded([r.x0, r.y0, r.x1, r.y1]))

@@ -156,7 +156,7 @@ fn search_rectangles_ignore_rotation_and_use_the_offset_crop_origin() {
         let value = run(dir, &["search", &source, "needle", "--no-cache"]).expect("cropped search");
         assert_eq!(
             value["hits"],
-            json!([{"page":1,"rect":[20.0,28.2,53.0,43.3]}])
+            json!([{"page":1,"rect":[20.0,28.2,53.0,43.3],"text":"needle"}])
         );
         if let Some(reference) = &reference {
             assert_eq!(&value["hits"], reference);
@@ -583,4 +583,36 @@ fn text_blocks_come_back_past_a_thousand_when_asked() {
     assert_eq!(blocks["count"], 1001);
     assert_eq!(blocks["block_truncated"], false);
     assert_eq!(blocks["blocks"][1000]["text"], "block 1000");
+}
+
+#[test]
+fn a_search_hit_carries_its_line_and_the_query_can_be_narrowed() {
+    let work = work();
+    let dir = work.path();
+    let source = document(
+        dir,
+        "bills.pdf",
+        &[&["Net total due 45.10", "NET totals 1,200.00", "internet"]],
+    );
+    let hits = |extra: &[&str]| -> Vec<Value> {
+        let args = [&["search", &source][..], extra, &["--no-cache"]].concat();
+        let value = run(dir, &args).expect("search");
+        value["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .map(|hit| hit["text"].clone())
+            .collect()
+    };
+    let (first, second) = ("Net total due 45.10", "NET totals 1,200.00");
+    assert_eq!(hits(&["net"]), [first, second, "internet"]);
+    assert_eq!(hits(&["net", "--word"]), [first, second]);
+    assert_eq!(hits(&["Net", "--case"]), [first]);
+    assert_eq!(
+        hits(&[r"totals?\s+(due\s+)?[\d,]+\.\d\d", "--regex"]),
+        [first, second]
+    );
+    assert_eq!(hits(&["total", "--word"]), [first]);
+    // Without --regex the marks of one are plain characters.
+    assert_eq!(hits(&["4..10"]), Vec::<Value>::new());
 }

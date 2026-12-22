@@ -46,7 +46,7 @@ use goat_common::textcache::WordColumns;
 use pdf_core::{Document, Page};
 use pdf_interp::{InterpError, Interpreter, RunOptions};
 
-pub use hits::{HitPattern, hit_pattern, mask_text, page_hits};
+pub use hits::{Hit, HitPattern, hit_pattern, mask_text, page_hits};
 pub use output::{BlockEntry, Span, Word};
 pub use pdf_core::{Matrix, Point, Rect};
 pub use verbs::register;

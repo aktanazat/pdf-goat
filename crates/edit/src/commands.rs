@@ -137,7 +137,10 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
             &pages,
             &ctx.pool()?,
             || TextReader::new(&doc),
-            |reader, index| pdf_text::page_hits(&reader.every_word(index)?, pattern),
+            |reader, index| {
+                let hits = pdf_text::page_hits(&reader.every_word(index)?, pattern)?;
+                Ok(hits.into_iter().map(|hit| hit.rect).collect())
+            },
         )?;
     }
     // Find mode clears the field values the pattern matches. Region mode deletes the widgets a

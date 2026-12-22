@@ -21,6 +21,7 @@ pub fn render(result: &Map<String, Value>) -> Result<String, GoatError> {
         "preflight" => preflight(result, &mut out)?,
         "info" => info(result, &mut out)?,
         "text" => text(result, &mut out)?,
+        "search" => search(result, &mut out)?,
         "form-list" => form_list(result, &mut out)?,
         "compare-text" => compare_text(result, &mut out)?,
         "jobs" => {
@@ -214,6 +215,23 @@ fn text(result: &Map<String, Value>, out: &mut Out) -> Result<(), GoatError> {
         let page = object(page)?;
         out.line(format_args!("----- page {} -----", field(page, "page")?));
         out.line(format_args!("{}", rstrip(&field(page, "text")?)));
+    }
+    Ok(())
+}
+
+fn search(result: &Map<String, Value>, out: &mut Out) -> Result<(), GoatError> {
+    out.line(format_args!("{} hit(s)", field(result, "count")?));
+    for hit in list(result, "hits")? {
+        let hit = object(hit)?;
+        out.line(format_args!(
+            "  p{}  {}  {}",
+            field(hit, "page")?,
+            field(hit, "rect")?,
+            field(hit, "text")?.replace('\n', " ")
+        ));
+    }
+    if truthy(get(result, "truncated")?) {
+        out.line(format_args!("  more hits were not read; raise --limit"));
     }
     Ok(())
 }

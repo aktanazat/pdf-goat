@@ -25,6 +25,15 @@ impl HitPattern {
 /// lines as well. Escaped spaces, spaces in a character class or lookbehind, and
 /// patterns that turn on verbose mode inline keep Python's meaning.
 pub fn hit_pattern(pattern: &str) -> Result<HitPattern, GoatError> {
+    pattern_with(pattern, pyre::IGNORECASE | pyre::MULTILINE)
+}
+
+/// [`hit_pattern`] that tells upper from lower case.
+pub(crate) fn exact_pattern(pattern: &str) -> Result<HitPattern, GoatError> {
+    pattern_with(pattern, pyre::MULTILINE)
+}
+
+fn pattern_with(pattern: &str, flags: u32) -> Result<HitPattern, GoatError> {
     let mut expanded = String::with_capacity(pattern.len());
     for c in pattern.chars() {
         match c {
@@ -37,7 +46,6 @@ pub fn hit_pattern(pattern: &str) -> Result<HitPattern, GoatError> {
             _ => expanded.push(c),
         }
     }
-    let flags = pyre::IGNORECASE | pyre::MULTILINE;
     match spaces_as_whitespace(&expanded) {
         Some(widened) => pyre::compile(&widened, flags)
             // Report a malformed pattern at the positions the caller typed.
@@ -147,8 +155,33 @@ fn spaces_as_whitespace(pattern: &str) -> Option<String> {
     rewrote.then_some(out)
 }
 
+/// A match on one source line: its box, and the first word it takes in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    pub rect: Rect,
+    word: usize,
+}
+
+impl Hit {
+    /// The words of the line the hit is on, `texts` being `columns`' words.
+    pub(crate) fn line(&self, columns: &WordColumns, texts: &[&str]) -> String {
+        let key = |word: usize| columns.lines.get(word * 2..word * 2 + 2);
+        let own = key(self.word);
+        let first = (0..self.word)
+            .rev()
+            .take_while(|&word| key(word) == own)
+            .last()
+            .unwrap_or(self.word);
+        let words: Vec<&str> = (first..texts.len())
+            .take_while(|&word| key(word) == own)
+            .map(|word| texts[word])
+            .collect();
+        words.join(" ")
+    }
+}
+
 /// `_page_hits`: matching word spans, coalesced once per source line.
-pub fn page_hits(words: &WordColumns, pattern: &HitPattern) -> Result<Vec<Rect>, GoatError> {
+pub fn page_hits(words: &WordColumns, pattern: &HitPattern) -> Result<Vec<Hit>, GoatError> {
     if words.text.is_empty() {
         return Ok(Vec::new());
     }
@@ -183,22 +216,21 @@ pub fn page_hits(words: &WordColumns, pattern: &HitPattern) -> Result<Vec<Rect>,
         }
         prior = Some((first, last));
         let mut line = None;
-        let mut bbox: Option<Rect> = None;
+        let mut hit: Option<Hit> = None;
         for i in first..last.min(count) {
             let key = (words.lines[i * 2], words.lines[i * 2 + 1]);
             let r = &words.rects[i * 4..i * 4 + 4];
             let rect = Rect::new(r[0], r[1], r[2], r[3]);
             if line != Some(key) {
-                if let Some(rect) = bbox.take() {
-                    out.push(rect);
-                }
+                out.extend(hit.take());
                 line = Some(key);
             }
-            bbox = Some(bbox.map_or(rect, |prior| union(prior, rect)));
+            hit = Some(hit.map_or(Hit { rect, word: i }, |hit| Hit {
+                rect: union(hit.rect, rect),
+                ..hit
+            }));
         }
-        if let Some(rect) = bbox {
-            out.push(rect);
-        }
+        out.extend(hit);
     }
     Ok(out)
 }
