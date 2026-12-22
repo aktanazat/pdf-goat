@@ -171,7 +171,7 @@ pub(crate) fn page(
     let (doc, interpreter) = (reader.document(), reader.interpreter());
     let mut page = doc.page(index).map_err(EditError::from)?;
     page.dict.insert("Rotate", 0);
-    let text = reader.page(index, TextFlags::DICT)?;
+    let text = reader.page(index, TextFlags::DICT.without(TextFlags::PRESERVE_IMAGES))?;
 
     // Word, unlike pdfplumber's public table exports, uses unrotated crop-space
     // points. Keep that conversion here rather than changing the CSV contract.

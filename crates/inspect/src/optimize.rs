@@ -6,6 +6,7 @@ use std::path::Path;
 use clap::{Arg, ArgMatches, Command};
 use goat_common::args::required;
 use goat_common::paths;
+use goat_common::pool::{PoolTuning, map_open};
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use pdf_codec::{JpegColor, encode_jpeg, pixels};
 use pdf_core::{Dict, Document, Encryption, Error as PdfError, Object, SaveOptions, Stream};
@@ -106,7 +107,11 @@ fn ratio(new: u64, orig: u64) -> Value {
 /// Re-encodes every 8-bit gray or RGB raster image as a JPEG at the preset's quality,
 /// downsampled so an image drawn across a full page stays under the preset's resolution.
 /// A result that is not smaller than the original stream is left alone.
-fn recompress_images(document: &mut Document, preset: Preset) -> Result<(), GoatError> {
+fn recompress_images(
+    document: &mut Document,
+    preset: Preset,
+    tuning: &PoolTuning,
+) -> Result<(), GoatError> {
     let pages = doc::pages(document)?;
     let mut widest_page = 0.0f64;
     for page in &pages {
@@ -118,103 +123,134 @@ fn recompress_images(document: &mut Document, preset: Preset) -> Result<(), Goat
     } else {
         8.5
     };
-    for id in document.object_ids() {
-        let Ok(Object::Stream(stream)) = document.get(id) else {
-            continue;
+    let ids = document.object_ids();
+    let every: Vec<usize> = (0..ids.len()).collect();
+    let recompress = |document: &&Document, index: usize| {
+        let Ok(Object::Stream(stream)) = document.get(ids[index]) else {
+            return Ok(None);
         };
-        if stream.dict.get_name(b"Subtype") != Some(b"Image") {
-            continue;
+        Ok(recompressed(document, &stream, preset, page_inches))
+    };
+    let smaller = map_open(&every, tuning, || &*document, recompress)?;
+    for (id, stream) in ids.into_iter().zip(smaller) {
+        if let Some(stream) = stream {
+            document.set(id, stream);
         }
-        let Some(shape) = ImageShape::of(document, &stream.dict) else {
-            continue;
-        };
-        if shape.image_mask || shape.width == 0 || shape.height == 0 {
-            continue;
-        }
-        if !matches!(
-            shape.color,
-            Color::Gray | Color::Rgb | Color::Indexed { .. }
-        ) {
-            continue;
-        }
-        let has_mask = stream.dict.contains_key(b"SMask") || stream.dict.contains_key(b"Mask");
-        let Ok(samples) = decode_samples(document, &stream, &shape) else {
-            continue;
-        };
-        let (color, data) = match samples.color {
-            Color::Indexed { base, palette } => {
-                let indices: Vec<u16> = samples.data.iter().map(|&i| u16::from(i)).collect();
-                let channels = base.channels();
-                (*base, pixels::expand_palette(&indices, &palette, channels))
-            }
-            other => (other, samples.data),
-        };
-        let (jpeg_color, channels, space) = match color {
-            Color::Gray => (JpegColor::Gray, 1, "DeviceGray"),
-            Color::Rgb => (JpegColor::Rgb, 3, "DeviceRGB"),
-            _ => continue,
-        };
-        if data.len() != (shape.width as usize) * (shape.height as usize) * channels {
-            continue;
-        }
-        let effective_dpi = f64::from(shape.width) / page_inches;
-        let scale = if !has_mask && effective_dpi > preset.dpi {
-            preset.dpi / effective_dpi
-        } else {
-            1.0
-        };
-        let new_width = ((f64::from(shape.width) * scale).round() as u32).max(1);
-        let new_height = ((f64::from(shape.height) * scale).round() as u32).max(1);
-        let resized = if scale < 1.0 {
-            match pixels::resize_bilinear(
-                &data,
-                shape.width,
-                shape.height,
-                channels,
-                new_width,
-                new_height,
-            ) {
-                Ok(resized) => resized,
-                Err(_) => continue,
-            }
-        } else {
-            data
-        };
-        let Ok(encoded) = encode_jpeg(
-            &resized,
-            new_width,
-            new_height,
-            jpeg_color,
-            preset.quality,
-            None,
-        ) else {
-            continue;
-        };
-        if encoded.len() >= stream.raw().len() {
-            continue;
-        }
-        let mut dict = stream.dict.clone();
-        dict.insert("Width", Object::from(new_width));
-        dict.insert("Height", Object::from(new_height));
-        dict.insert("BitsPerComponent", Object::Integer(8));
-        dict.insert("ColorSpace", Object::name(space));
-        dict.insert("Filter", Object::name("DCTDecode"));
-        dict.remove(b"DecodeParms");
-        dict.remove(b"Decode");
-        dict.remove(b"DL");
-        dict.remove(b"Length");
-        document.set(id, Stream::new(dict, encoded));
     }
     Ok(())
 }
 
+/// The image `stream` as a smaller JPEG, `None` when it is not an image that can be one.
+fn recompressed(
+    document: &Document,
+    stream: &Stream,
+    preset: Preset,
+    page_inches: f64,
+) -> Option<Stream> {
+    if stream.dict.get_name(b"Subtype") != Some(b"Image") {
+        return None;
+    }
+    let shape = ImageShape::of(document, &stream.dict)?;
+    if shape.image_mask || shape.width == 0 || shape.height == 0 || is_bilevel(document, stream) {
+        return None;
+    }
+    if !matches!(
+        shape.color,
+        Color::Gray | Color::Rgb | Color::Indexed { .. }
+    ) {
+        return None;
+    }
+    let has_mask = stream.dict.contains_key(b"SMask") || stream.dict.contains_key(b"Mask");
+    let samples = decode_samples(document, stream, &shape).ok()?;
+    let (color, data) = match samples.color {
+        Color::Indexed { base, palette } => {
+            let indices: Vec<u16> = samples.data.iter().map(|&i| u16::from(i)).collect();
+            let channels = base.channels();
+            (*base, pixels::expand_palette(&indices, &palette, channels))
+        }
+        other => (other, samples.data),
+    };
+    let (jpeg_color, channels, space) = match color {
+        Color::Gray => (JpegColor::Gray, 1, "DeviceGray"),
+        Color::Rgb => (JpegColor::Rgb, 3, "DeviceRGB"),
+        _ => return None,
+    };
+    if data.len() != (shape.width as usize) * (shape.height as usize) * channels {
+        return None;
+    }
+    let effective_dpi = f64::from(shape.width) / page_inches;
+    let scale = if !has_mask && effective_dpi > preset.dpi {
+        preset.dpi / effective_dpi
+    } else {
+        1.0
+    };
+    let new_width = ((f64::from(shape.width) * scale).round() as u32).max(1);
+    let new_height = ((f64::from(shape.height) * scale).round() as u32).max(1);
+    let resized = if scale < 1.0 {
+        match pixels::resize_bilinear(
+            &data,
+            shape.width,
+            shape.height,
+            channels,
+            new_width,
+            new_height,
+        ) {
+            Ok(resized) => resized,
+            Err(_) => return None,
+        }
+    } else {
+        data
+    };
+    let Ok(encoded) = encode_jpeg(
+        &resized,
+        new_width,
+        new_height,
+        jpeg_color,
+        preset.quality,
+        None,
+    ) else {
+        return None;
+    };
+    if encoded.len() >= stream.raw().len() {
+        return None;
+    }
+    let mut dict = stream.dict.clone();
+    dict.insert("Width", Object::from(new_width));
+    dict.insert("Height", Object::from(new_height));
+    dict.insert("BitsPerComponent", Object::Integer(8));
+    dict.insert("ColorSpace", Object::name(space));
+    dict.insert("Filter", Object::name("DCTDecode"));
+    dict.remove(b"DecodeParms");
+    dict.remove(b"Decode");
+    dict.remove(b"DL");
+    dict.remove(b"Length");
+    Some(Stream::new(dict, encoded))
+}
+
+/// Whether an encoding made for black and white packs `stream`: no JPEG is smaller, and
+/// reading a book of scans to find that out takes longer than all the rest.
+fn is_bilevel(document: &Document, stream: &Stream) -> bool {
+    let Ok(filter) = document.resolve_key(&stream.dict, b"Filter") else {
+        return false;
+    };
+    let filters = filter.as_array().unwrap_or(std::slice::from_ref(&filter));
+    filters
+        .iter()
+        .filter_map(Object::as_name)
+        .any(|name| matches!(name, b"JBIG2Decode" | b"CCITTFaxDecode"))
+}
+
 /// The document rewritten with its images recompressed at `preset`, linearized with object
 /// streams, or `None` when it is locked (the reference tools then leave the input as it is).
-fn shrink(opened: &mut doc::Opened, preset: Preset) -> Result<Option<Vec<u8>>, GoatError> {
+fn shrink(
+    opened: &mut doc::Opened,
+    preset: Preset,
+    ctx: &Ctx,
+) -> Result<Option<Vec<u8>>, GoatError> {
     if opened.doc.needs_password() {
         return Ok(None);
     }
-    recompress_images(&mut opened.doc, preset)?;
+    recompress_images(&mut opened.doc, preset, &ctx.pool()?)?;
     let options = SaveOptions {
         compress_streams: true,
         object_streams: true,
@@ -252,7 +288,7 @@ fn compress(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatE
     let out = doc::output_path(matches, &opened.display(), "compressed")?;
     let level = required::<String>(matches, "level")?;
     let orig = opened.doc.source_bytes().len() as u64;
-    let smaller = shrink(&mut opened, preset(level))?;
+    let smaller = shrink(&mut opened, preset(level), ctx)?;
     let (new, kept_original) = publish_smaller(ctx, &opened, &out, smaller)?;
     let mut result = doc::result("compress", opened.inputs(), vec![out]);
     result.insert("original_bytes".to_owned(), json!(orig));
@@ -280,7 +316,7 @@ fn reduce(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatErr
     let out = doc::output_path(matches, &opened.display(), "reduced")?;
     let name = required::<String>(matches, "preset")?.clone();
     let orig = opened.doc.source_bytes().len() as u64;
-    let smaller = shrink(&mut opened, preset(&name))?;
+    let smaller = shrink(&mut opened, preset(&name), ctx)?;
     let (new, _) = publish_smaller(ctx, &opened, &out, smaller)?;
     let mut result = doc::result("optimize-reduce", opened.inputs(), vec![out]);
     result.insert("preset".to_owned(), Value::String(name));

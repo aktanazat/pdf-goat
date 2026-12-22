@@ -3599,3 +3599,45 @@ fn a_font_sharing_a_pruned_program_loses_the_records_of_the_glyphs_it_lost() {
         assert_eq!(width, 0.0, "{gone}'s width stays");
     }
 }
+
+/// A page image under text that is replaced stays as it is, whether or not it can be read: the
+/// white box covers it. Cutting every scan behind a common word made a book's file fifty times
+/// as large.
+#[test]
+fn editing_text_over_an_image_leaves_the_image_alone() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let mut image = pdf_core::Dict::new();
+    image.insert("Subtype", Object::name("Image"));
+    image.insert("Width", 4);
+    image.insert("Height", 4);
+    image.insert("BitsPerComponent", 8);
+    image.insert("ColorSpace", Object::name("DeviceRGB"));
+    image.insert("Filter", Object::name("DCTDecode"));
+    let bytes = b"not a JPEG, kept to the byte".to_vec();
+    let mut builder = PdfBuilder::new();
+    builder
+        .page(200.0, 200.0)
+        .image_xobject(
+            [0.0, 0.0, 200.0, 200.0],
+            pdf_core::Stream::new(image, bytes.clone()),
+        )
+        .text(40.0, 100.0, "old word");
+    let source = builder.save(home.path().join("scan.pdf"));
+    let args = [
+        "edit",
+        "text",
+        &source.to_string_lossy(),
+        "--find",
+        "old",
+        "--replace",
+        "new",
+    ];
+    let result = run(home.path(), &args).expect("edit over an image");
+    assert_eq!(result["replacements"], 1);
+    let doc = Document::open(output(&result)).expect("open output");
+    assert!(words(&doc).contains(&"new".to_owned()));
+    let kept = doc.object_ids().into_iter().any(
+        |id| matches!(doc.get(id), Ok(Object::Stream(stream)) if stream.raw() == bytes.as_slice()),
+    );
+    assert!(kept, "the image is still there");
+}

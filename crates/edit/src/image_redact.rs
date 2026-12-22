@@ -86,9 +86,9 @@ pub(crate) fn redact(
         )?;
         let mut mask = dictionary(alpha.width, alpha.height);
         mask.insert("ColorSpace", Object::name("DeviceGray"));
-        dict.insert("SMask", Stream::new(mask, alpha.data));
+        dict.insert("SMask", packed(mask, alpha.width, 1, &alpha.data));
     }
-    Ok(Some(Stream::new(dict, pixels.rgb)))
+    Ok(Some(packed(dict, pixels.width, 3, &pixels.rgb)))
 }
 
 /// Whether `image`, drawn through `ctm`, still paints a sample that
@@ -178,6 +178,19 @@ pub(crate) fn intersects(ctm: Matrix, rect: Rect) -> bool {
         let (b0, b1) = interval(&area);
         a0 <= b1 && b0 <= a1
     })
+}
+
+/// An image of `data`, 8-bit samples `channels` to a pixel, packed as it is made: a scanned
+/// book cut on every page would hold gigabytes of samples until it is saved.
+fn packed(mut dict: Dict, width: u32, channels: usize, data: &[u8]) -> Stream {
+    let mut parms = Dict::new();
+    parms.insert("Predictor", 15);
+    parms.insert("Colors", channels as i64);
+    parms.insert("BitsPerComponent", 8);
+    parms.insert("Columns", i64::from(width));
+    dict.insert("Filter", Object::name("FlateDecode"));
+    dict.insert("DecodeParms", parms);
+    Stream::new(dict, pdf_codec::encode_predicted(data, width, channels))
 }
 
 fn dictionary(width: u32, height: u32) -> Dict {

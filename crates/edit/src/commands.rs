@@ -88,6 +88,23 @@ fn save(ctx: &Ctx, doc: &Document, path: &Path) -> Result<(), GoatError> {
     write(ctx, path, &bytes)
 }
 
+/// Runs `read` for one page of a redaction, failing it when a guard refused it memory or stack
+/// even where the reader went on without what it was reading.
+fn read_whole<T>(read: impl FnOnce() -> Result<T, GoatError>) -> Result<T, GoatError> {
+    let mark = pdf_host::exhaustion::mark();
+    let value = read()?;
+    match mark.since() {
+        Some(what) => Err(unread(what)),
+        None => Ok(value),
+    }
+}
+
+fn unread(what: impl std::fmt::Display) -> GoatError {
+    GoatError::message(format!(
+        "cannot redact: part of the document could not be read whole ({what}); nothing was written"
+    ))
+}
+
 pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     // Anything a guard refused, wherever the code that met the refusal went on without it,
     // is something this redaction did not read: it cannot vouch for the result.
@@ -138,8 +155,10 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
             &ctx.pool()?,
             || TextReader::new(&doc),
             |reader, index| {
-                let hits = pdf_text::page_hits(&reader.every_word(index)?, pattern)?;
-                Ok(hits.into_iter().map(|hit| hit.rect).collect())
+                read_whole(|| {
+                    let hits = pdf_text::page_hits(&reader.every_word(index)?, pattern)?;
+                    Ok(hits.into_iter().map(|hit| hit.rect).collect())
+                })
             },
         )?;
     }
@@ -202,13 +221,24 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
         widgets: pattern.is_none().then_some(&deleted),
         strict: true,
     };
+    let touched: Vec<usize> = (0..page_count)
+        .filter(|&index| !hits[index].is_empty())
+        .collect();
+    let look = |interpreter: &Interpreter, index: usize| {
+        read_whole(|| {
+            Ok(redact::find(
+                &doc,
+                interpreter,
+                index,
+                &hits[index],
+                policy.strict,
+            )?)
+        })
+    };
+    let found = map_open(&touched, &ctx.pool()?, Interpreter::new, look)?;
     let mut reports = Vec::new();
-    let interpreter = Interpreter::new();
-    for (index, rects) in hits.iter().enumerate() {
-        if !rects.is_empty() {
-            let report = redact::apply(&mut doc, &interpreter, index, rects, &policy)?;
-            reports.push((index, report));
-        }
+    for (&index, found) in touched.iter().zip(found) {
+        reports.push((index, redact::apply(&mut doc, found, &policy)?));
     }
     // No font keeps a record of glyphs only the removed text used.
     let mut fonts: HashMap<ObjRef, font_redact::Glyphs> = HashMap::new();
@@ -257,24 +287,20 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
             }
         }
     }
-    let touched: Vec<usize> = (0..page_count)
-        .filter(|&index| !hits[index].is_empty())
-        .collect();
-    map_open(
-        &touched,
-        &ctx.pool()?,
-        Interpreter::new,
-        |interpreter, index| {
-            let whole = pattern.is_none();
+    let widgets_go = pattern.is_none();
+    let verify = |interpreter: &Interpreter, index: usize| {
+        let rects = &hits[index];
+        read_whole(|| {
             Ok(redact::verify(
                 &reopened,
                 interpreter,
                 index,
-                &hits[index],
-                whole,
+                rects,
+                widgets_go,
             )?)
-        },
-    )?;
+        })
+    };
+    map_open(&touched, &ctx.pool()?, Interpreter::new, verify)?;
     let mut removed = redact::Removed::default();
     let mut regions = Vec::new();
     let mut annotations = Vec::new();
@@ -343,9 +369,7 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
     warnings.extend(font_warnings);
     warnings.push("This is region removal, not document sanitization. Unselected content, metadata, bookmarks and attachments need separate review.".to_owned());
     if let Some(what) = mark.since() {
-        return Err(GoatError::message(format!(
-            "cannot redact: part of the document could not be read whole ({what}); nothing was written"
-        )));
+        return Err(unread(what));
     }
     let requested = requested(matches, &src, "redacted", "pdf")?;
     if matches.get_flag("dry_run") {
@@ -378,8 +402,9 @@ pub(crate) fn edit_text(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, V
     let replace = required::<String>(matches, "replace")?;
     let mut doc = open(&src)?;
     let pages: Vec<usize> = (0..doc.page_count().map_err(EditError::from)?).collect();
+    let flags = TextFlags::DICT.without(TextFlags::PRESERVE_IMAGES);
     let read = |reader: &TextReader<&Document>, index| {
-        let text = reader.page(index, TextFlags::DICT)?;
+        let text = reader.page(index, flags)?;
         let mut edits = Vec::new();
         for block in &text.blocks {
             if let Block::Text(block) = block {
@@ -400,31 +425,36 @@ pub(crate) fn edit_text(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, V
         }
         Ok(edits)
     };
-    let found = map_open(&pages, &ctx.pool()?, || TextReader::new(&doc), read)?;
+    let edits = map_open(&pages, &ctx.pool()?, || TextReader::new(&doc), read)?;
+    let edited: Vec<usize> = (0..edits.len())
+        .filter(|&index| !edits[index].is_empty())
+        .collect();
+    if !edited.is_empty() {
+        redact::materialize_resources(&mut doc)?;
+    }
+    let policy = redact::Policy {
+        fill: [1.0; 3],
+        widgets: None,
+        strict: false,
+    };
+    let find_old = |interpreter: &Interpreter, index: usize| {
+        let rects: Vec<Rect> = edits[index].iter().map(|edit| edit.rect).collect();
+        Ok(redact::find(
+            &doc,
+            interpreter,
+            index,
+            &rects,
+            policy.strict,
+        )?)
+    };
+    let old = map_open(&edited, &ctx.pool()?, Interpreter::new, find_old)?;
     let mut count = 0;
-    let interpreter = Interpreter::new();
-    for (index, edits) in found.into_iter().enumerate() {
-        if !edits.is_empty() {
-            let rects = edits.iter().map(|edit| edit.rect).collect::<Vec<_>>();
-            if count == 0 {
-                redact::materialize_resources(&mut doc)?;
-            }
-            redact::apply(
-                &mut doc,
-                &interpreter,
-                index,
-                &rects,
-                &redact::Policy {
-                    fill: [1.0; 3],
-                    widgets: None,
-                    strict: false,
-                },
-            )?;
-            for edit in &edits {
-                edit_text::insert(&mut doc, index, edit)?;
-            }
-            count += edits.len();
+    for (&index, old) in edited.iter().zip(old) {
+        redact::apply(&mut doc, old, &policy)?;
+        for edit in &edits[index] {
+            edit_text::insert(&mut doc, index, edit)?;
         }
+        count += edits[index].len();
     }
     save(ctx, &doc, &out)?;
     let mut result = receipt("edit-text", &src, &[out]);

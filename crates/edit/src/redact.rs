@@ -83,7 +83,8 @@ pub(crate) struct Policy<'a> {
     pub widgets: Option<&'a HashSet<ObjRef>>,
     /// Fail rather than keep content that lies partly inside a rectangle and
     /// cannot be cut at its edge: a tiling pattern that draws text or images,
-    /// or a function-based or mesh shading.
+    /// or a function-based or mesh shading. Else the box painted over a
+    /// rectangle hides that, and what an image shows there.
     pub strict: bool,
 }
 
@@ -512,6 +513,9 @@ impl Device for Collector<'_> {
             self.glyph_paints(|rect| image_redact::intersects(placement.ctm, rect));
             return ImageNeed::Nothing;
         }
+        if !self.strict {
+            return ImageNeed::Nothing;
+        }
         image_need(placement.ctm, self.rects)
     }
 
@@ -660,15 +664,25 @@ impl Collector<'_> {
     }
 }
 
-/// Rewrites page `index` without what `rects` cover. It only adds objects a reader of other
-/// pages could have seen and changes none, so `interpreter` serves every page of `doc`.
-pub(crate) fn apply(
-    doc: &mut Document,
+/// What page `index` draws inside `rects` (in the `search` frame), for [`apply`] to take out.
+pub(crate) struct Found {
+    page: Page,
+    /// In the page's user space.
+    rects: Vec<Rect>,
+    shows: HashMap<Provenance, Show>,
+    images: HashMap<Provenance, (Option<Stream>, Vec<usize>)>,
+    shadings: HashMap<Provenance, Vec<usize>>,
+    masks: HashSet<Provenance>,
+}
+
+/// Reads what page `index` draws inside `rects`; `strict` is [`Policy::strict`].
+pub(crate) fn find(
+    doc: &Document,
     interpreter: &Interpreter,
     index: usize,
     rects: &[Rect],
-    policy: &Policy<'_>,
-) -> Result<Report, EditError> {
+    strict: bool,
+) -> Result<Found, EditError> {
     let page = doc.page(index)?;
     let inverse = unrotated_transform(&page)
         .invert()
@@ -679,7 +693,7 @@ pub(crate) fn apply(
         .collect::<Vec<_>>();
     let mut collector = Collector {
         rects: &rects,
-        strict: policy.strict,
+        strict,
         shows: HashMap::new(),
         images: HashMap::new(),
         shadings: HashMap::new(),
@@ -708,6 +722,38 @@ pub(crate) fn apply(
     if let Some(error) = collector.error {
         return Err(error);
     }
+    let Collector {
+        shows,
+        images,
+        shadings,
+        masks,
+        ..
+    } = collector;
+    Ok(Found {
+        page,
+        rects,
+        shows,
+        images,
+        shadings,
+        masks,
+    })
+}
+
+/// Rewrites a page without what [`find`] found on it. It only adds objects a reader of other
+/// pages could have seen and changes none, so what was found on the others stays true.
+pub(crate) fn apply(
+    doc: &mut Document,
+    found: Found,
+    policy: &Policy<'_>,
+) -> Result<Report, EditError> {
+    let Found {
+        page,
+        rects,
+        shows,
+        images,
+        shadings,
+        masks,
+    } = found;
     let contents = doc.resolve_key(&page.dict, b"Contents")?;
     let streams = match contents {
         Object::Array(parts) => parts
@@ -721,10 +767,11 @@ pub(crate) fn apply(
     let mut context = Context {
         doc,
         rects: &rects,
-        shows: &collector.shows,
-        images: collector.images,
-        shadings: &collector.shadings,
-        masks: &collector.masks,
+        strict: policy.strict,
+        shows: &shows,
+        images,
+        shadings: &shadings,
+        masks: &masks,
         report: Report {
             regions: vec![Removed::default(); rects.len()],
             ..Report::default()
@@ -777,7 +824,7 @@ pub(crate) fn apply(
     context.remove_annotations(&page, &mut dict, policy.widgets)?;
     context.doc.set(page.id, dict);
     let mut report = context.report;
-    for show in collector.shows.values() {
+    for show in shows.values() {
         let Some(font) = show.font else {
             continue;
         };
@@ -828,6 +875,8 @@ pub(crate) fn touched_widgets(
 struct Context<'a> {
     doc: &'a mut Document,
     rects: &'a [Rect],
+    /// [`Policy::strict`].
+    strict: bool,
     shows: &'a HashMap<Provenance, Show>,
     images: HashMap<Provenance, (Option<Stream>, Vec<usize>)>,
     shadings: &'a HashMap<Provenance, Vec<usize>>,
@@ -846,6 +895,15 @@ struct Context<'a> {
 const TEXT_KEYS: [&[u8]; 3] = [b"ActualText", b"Alt", b"E"];
 
 impl Context<'_> {
+    /// Whether an image drawn by `ctm` shows inside a rectangle that may keep nothing.
+    fn must_cut_image(&self, ctm: Matrix) -> bool {
+        self.strict
+            && self
+                .rects
+                .iter()
+                .any(|rect| image_redact::intersects(ctm, *rect))
+    }
+
     fn count_glyphs(&mut self, show: &Show) {
         for glyph in show.glyphs.iter().filter(|glyph| glyph.removed()) {
             self.report.total.glyphs += 1;
@@ -1724,10 +1782,7 @@ impl<'a> Filter<'a> {
                         Object::Reference(add_image(context.doc, image))
                     } else {
                         if stream.dict.get_name(b"Subtype") == Some(b"Image")
-                            && context
-                                .rects
-                                .iter()
-                                .any(|rect| image_redact::intersects(self.state.ctm, *rect))
+                            && context.must_cut_image(self.state.ctm)
                         {
                             return Err(EditError::Message(
                                 "cannot safely redact image without decoded samples".into(),
@@ -1750,11 +1805,7 @@ impl<'a> Filter<'a> {
                         let reference = add_image(context.doc, image);
                         let name = self.add_xobject(Object::Reference(reference), false);
                         operation = op("Do", vec![Object::name(name)]);
-                    } else if context
-                        .rects
-                        .iter()
-                        .any(|rect| image_redact::intersects(self.state.ctm, *rect))
-                    {
+                    } else if context.must_cut_image(self.state.ctm) {
                         return Err(EditError::Message(
                             "cannot safely redact inline image without decoded samples".into(),
                         ));
