@@ -138,6 +138,24 @@ for regions and checked against the bytes loaded by this invocation. Coordinates
 use the unrotated crop-local frame below, including `/UserUnit`. Invalid, reversed,
 empty, nonfinite, or out-of-page regions fail rather than being clipped.
 
+On a scan, `redact --find` covers the printed word, not only where the scan's text says
+it is. Where the text of a match is invisible, or an image that lets nothing through lies
+over it, the page is rendered and the box grows to the letters printed about it: by up to
+0.6 of the line's height above and below, 0.3 before and after. `rect` in `regions` is
+the grown box, and images and paths are cut by it; text and annotations are cut by the
+box of the matched text, so the lines beside keep their words, and other text under the
+grown part stays in the file. The box never shrinks. Where the text stands on two printed
+lines, the one with a space where the text starts and ends is taken. The box can cover
+part of the lines beside, most where letters, a frame or a pen stroke join them.
+
+`warnings` lists the boxes, as `--region` takes them, that may miss their word: no print
+is there, it is too faint or much taller than the text, it goes on past what a box grows,
+the text is squeezed to less than its letters take, another line fits about as well, or
+the page could not be rendered. Look at each. Three cases go unnoticed: text half a line or
+more away from its print, which stands on another line; a word on a dirty scan too faint
+to tell from the paper, under a dark line the text also stands on; and text over a scan
+that is not invisible but white.
+
 `redact --dry-run` runs the whole rewrite and its checks in memory and returns
 what the run would write, without writing a candidate, and refuses a destination
 the run would refuse: every selected

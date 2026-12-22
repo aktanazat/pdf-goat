@@ -4,7 +4,7 @@
 
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
-use pdf_core::Page;
+use pdf_core::{Page, Rect};
 
 /// Bytes one pixel costs while its page renders and saves: the RGBA pixmap (4) with its
 /// RGB copy (3), then, once the pixmap is dropped, the RGB copy with the filtered PNG rows
@@ -79,7 +79,12 @@ impl Budget {
 
     /// Waits until rendering and saving all of `page` at `dpi` fits.
     pub fn reserve_page(&self, page: &Page, dpi: f64) -> Reservation<'_> {
-        let (width, height) = crate::area_size(page, dpi, None);
+        self.reserve_area(page, dpi, None)
+    }
+
+    /// [`Budget::reserve_page`] for its part inside `clip`.
+    pub fn reserve_area(&self, page: &Page, dpi: f64, clip: Option<Rect>) -> Reservation<'_> {
+        let (width, height) = crate::area_size(page, dpi, clip);
         self.reserve(width.saturating_mul(height).saturating_mul(BYTES_PER_PIXEL))
     }
 

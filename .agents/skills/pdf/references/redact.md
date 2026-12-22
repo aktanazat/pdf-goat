@@ -53,4 +53,4 @@ pdf-goat --agent search "$W/scan-redacted.pdf" "Revenue grew"
 pdf-goat --agent get images "$W/scan-redacted.pdf" -o "$W/scan-images"
 ```
 
-- Open the extracted image: the words must be blank in it, tops and tails of letters too: a text layer that sits low or high leaves them outside the box. Then cut the printed word with `--region`, a little larger than the word: a scan blurs its ink a few pixels past its edge. An OCR misread escapes the pattern: compare `text` with a render.
+- `--find` grows each box to the ink of the printed word it finds. Open the extracted image all the same: the words must be blank in it, tops and tails of letters too. Look at every box `warnings` lists, and at a few others: text far from its print can stand on another line. Cut what still shows with `--region`, a little larger than the word: a scan blurs its ink a few pixels past its edge. An OCR misread escapes the pattern: compare `text` with a render.

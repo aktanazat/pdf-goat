@@ -123,6 +123,41 @@ struct Show {
     font: Option<ObjRef>,
 }
 
+/// What one redaction covers, in the `search` frame of the page or in its user space.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Region {
+    /// The box painted: no picture or path stays in it.
+    pub shown: Rect,
+    /// The box of the text selected, which `shown` holds. Text and annotations are judged by
+    /// it, so that what stands beside a word whose box grew to its ink stays.
+    pub text: Rect,
+    /// The text is a scan's, and it is not sure which printed word it stands for.
+    pub lost: bool,
+}
+
+impl From<Rect> for Region {
+    fn from(rect: Rect) -> Region {
+        Region {
+            shown: rect,
+            text: rect,
+            lost: false,
+        }
+    }
+}
+
+/// The boxes painted and the boxes of the text, each through `matrix`.
+fn boxes(regions: &[Region], matrix: &Matrix) -> (Vec<Rect>, Vec<Rect>) {
+    regions
+        .iter()
+        .map(|region| {
+            (
+                region.shown.transform(matrix),
+                region.text.transform(matrix),
+            )
+        })
+        .unzip()
+}
+
 /// Whether two rectangles meet, edges included.
 fn meets(area: Rect, rect: Rect) -> bool {
     let overlap = area.intersect(&rect);
@@ -138,7 +173,7 @@ fn regions_meeting(area: Rect, rects: &[Rect]) -> Vec<usize> {
 /// The box a glyph is tested with: its advance by the font's ascender and
 /// descender, inset by a tenth on every side so a neighbour that only touches
 /// a region keeps its glyphs.
-fn glyph_area(run: &TextRun<'_>, glyph: &Glyph) -> Rect {
+pub(crate) fn glyph_area(run: &TextRun<'_>, glyph: &Glyph) -> Rect {
     let bbox = if run.wmode == 0 {
         Rect::new(
             0.0,
@@ -374,7 +409,10 @@ impl Clips {
 }
 
 struct Collector<'a> {
+    /// [`Region::shown`].
     rects: &'a [Rect],
+    /// [`Region::text`].
+    texts: &'a [Rect],
     strict: bool,
     shows: HashMap<Provenance, Show>,
     images: HashMap<Provenance, (Option<Stream>, Vec<usize>)>,
@@ -452,7 +490,7 @@ impl Device for Collector<'_> {
                 let along = thousandths(glyph.width) / 1000.0 * run.size + spacing;
                 GlyphEdit {
                     pos: glyph.pos,
-                    regions: regions_meeting(glyph_area(run, glyph), self.rects),
+                    regions: regions_meeting(glyph_area(run, glyph), self.texts),
                     advance: if vertical {
                         along
                     } else {
@@ -564,8 +602,8 @@ impl Collector<'_> {
     /// Removes the glyph whose Type 3 procedure is running when what the
     /// procedure paints meets a rectangle.
     fn glyph_paints(&mut self, meets: impl Fn(Rect) -> bool) {
-        let regions: Vec<usize> = (0..self.rects.len())
-            .filter(|&index| meets(self.rects[index]))
+        let regions: Vec<usize> = (0..self.texts.len())
+            .filter(|&index| meets(self.texts[index]))
             .collect();
         let Some((show, pos)) = self.type3.first() else {
             return;
@@ -664,35 +702,35 @@ impl Collector<'_> {
     }
 }
 
-/// What page `index` draws inside `rects` (in the `search` frame), for [`apply`] to take out.
+/// What page `index` draws inside its regions (in the `search` frame), for [`apply`] to take
+/// out.
 pub(crate) struct Found {
     page: Page,
-    /// In the page's user space.
+    /// [`Region::shown`] and [`Region::text`], in the page's user space.
     rects: Vec<Rect>,
+    texts: Vec<Rect>,
     shows: HashMap<Provenance, Show>,
     images: HashMap<Provenance, (Option<Stream>, Vec<usize>)>,
     shadings: HashMap<Provenance, Vec<usize>>,
     masks: HashSet<Provenance>,
 }
 
-/// Reads what page `index` draws inside `rects`; `strict` is [`Policy::strict`].
+/// Reads what page `index` draws inside `regions`; `strict` is [`Policy::strict`].
 pub(crate) fn find(
     doc: &Document,
     interpreter: &Interpreter,
     index: usize,
-    rects: &[Rect],
+    regions: &[Region],
     strict: bool,
 ) -> Result<Found, EditError> {
     let page = doc.page(index)?;
     let inverse = unrotated_transform(&page)
         .invert()
         .ok_or_else(|| EditError::Message("page has a singular transform".into()))?;
-    let rects = rects
-        .iter()
-        .map(|r| r.transform(&inverse))
-        .collect::<Vec<_>>();
+    let (rects, texts) = boxes(regions, &inverse);
     let mut collector = Collector {
         rects: &rects,
+        texts: &texts,
         strict,
         shows: HashMap::new(),
         images: HashMap::new(),
@@ -732,6 +770,7 @@ pub(crate) fn find(
     Ok(Found {
         page,
         rects,
+        texts,
         shows,
         images,
         shadings,
@@ -749,6 +788,7 @@ pub(crate) fn apply(
     let Found {
         page,
         rects,
+        texts,
         shows,
         images,
         shadings,
@@ -821,7 +861,7 @@ pub(crate) fn apply(
     );
     // A thumbnail is a picture of the page before the rewrite.
     dict.remove(b"Thumb");
-    context.remove_annotations(&page, &mut dict, policy.widgets)?;
+    context.remove_annotations(&page, &mut dict, policy.widgets, &texts)?;
     context.doc.set(page.id, dict);
     let mut report = context.report;
     for show in shows.values() {
@@ -1018,6 +1058,7 @@ impl Context<'_> {
         page: &Page,
         dict: &mut Dict,
         widgets: Option<&HashSet<ObjRef>>,
+        texts: &[Rect],
     ) -> Result<(), EditError> {
         let value = self.doc.resolve_key(dict, b"Annots")?;
         let Some(annots) = value.as_array() else {
@@ -1036,8 +1077,7 @@ impl Context<'_> {
         let mut owners = HashMap::new();
         for (index, (annot, entry)) in annots.iter().zip(&entries).enumerate() {
             let widget = entry.get_name(b"Subtype") == Some(b"Widget");
-            let regions =
-                areas[index].map_or_else(Vec::new, |area| regions_meeting(area, self.rects));
+            let regions = areas[index].map_or_else(Vec::new, |area| regions_meeting(area, texts));
             let selected = match (widget, widgets, annot.as_reference()) {
                 (false, _, _) => !regions.is_empty(),
                 (true, None, _) => false,
@@ -2452,7 +2492,7 @@ const CUT_MARGIN: f64 = 0.01;
 
 /// Reads a reopened candidate's page the way a reader shows it, annotations
 /// and hidden content included, and fails when anything but the redaction
-/// fill still shows inside one of `rects` (in the `search` frame): a glyph,
+/// fill is still inside one of `regions` (in the `search` frame): a glyph,
 /// a filled, stroked or clipping path, a Type 3 glyph's procedure, image
 /// samples that were not blanked, an annotation (a widget too when
 /// `widgets`), or pattern or shading content that cannot be cut.
@@ -2460,17 +2500,14 @@ pub(crate) fn verify(
     doc: &Document,
     interpreter: &Interpreter,
     index: usize,
-    rects: &[Rect],
+    regions: &[Region],
     widgets: bool,
 ) -> Result<(), EditError> {
     let page = doc.page(index)?;
     let inverse = unrotated_transform(&page)
         .invert()
         .ok_or_else(|| EditError::Message("page has a singular transform".into()))?;
-    let rects = rects
-        .iter()
-        .map(|r| r.transform(&inverse))
-        .collect::<Vec<_>>();
+    let (rects, texts) = boxes(regions, &inverse);
     let annots = doc.resolve_key(&page.dict, b"Annots")?;
     for annot in annots.as_array().unwrap_or(&[]) {
         let Some(dict) = doc.resolve_dict(annot)? else {
@@ -2478,13 +2515,14 @@ pub(crate) fn verify(
         };
         if (widgets || dict.get_name(b"Subtype") != Some(b"Widget"))
             && pdf_interp::annotation_area(doc, &page, &dict)?
-                .is_some_and(|area| rects.iter().any(|rect| meets(area, *rect)))
+                .is_some_and(|area| texts.iter().any(|rect| meets(area, *rect)))
         {
             return Err(left("an annotation"));
         }
     }
     let mut checker = Checker {
         rects: &rects,
+        texts: &texts,
         widgets,
         clips: Clips::new(page.crop_box()),
         replayed: HashSet::new(),
@@ -2518,7 +2556,10 @@ fn left(what: &str) -> EditError {
 }
 
 struct Checker<'a> {
+    /// [`Region::shown`].
     rects: &'a [Rect],
+    /// [`Region::text`].
+    texts: &'a [Rect],
     widgets: bool,
     clips: Clips,
     replayed: HashSet<u64>,
@@ -2537,8 +2578,17 @@ impl Checker<'_> {
         self.problem.get_or_insert(problem);
     }
 
+    /// What is painted now is judged by: a Type 3 glyph is text.
+    fn judges(&self) -> &[Rect] {
+        if self.glyphs > 0 {
+            self.texts
+        } else {
+            self.rects
+        }
+    }
+
     fn hit(&self, area: Rect) -> bool {
-        self.rects.iter().any(|rect| meets(area, *rect))
+        self.judges().iter().any(|rect| meets(area, *rect))
     }
 
     /// The boxes `apply` painted over the regions.
@@ -2566,7 +2616,7 @@ impl Checker<'_> {
     fn paint(&mut self, area: Option<Rect>, brush: &Brush<'_>) {
         self.mask(brush.soft_mask);
         if let Some(area) = area {
-            match uncut(area, &brush.paint, self.rects) {
+            match uncut(area, &brush.paint, self.judges()) {
                 Ok(Some(what)) => self.report(left(what)),
                 Ok(None) => {}
                 Err(error) => self.report(error.into()),
@@ -2575,7 +2625,7 @@ impl Checker<'_> {
     }
 
     fn image(&mut self, image: &PdfImage, ctm: Matrix) {
-        match image_redact::residue(image, ctm, self.rects) {
+        match image_redact::residue(image, ctm, self.judges()) {
             Ok(true) => self.report(left("image content")),
             Ok(false) => {}
             Err(error) => self.report(error),
@@ -2588,7 +2638,7 @@ impl Device for Checker<'_> {
         self.paint(path.bounds(&event.ctm), &event.brush);
         if self.annotations == 0
             && !self.overlay(event.source)
-            && self.rects.iter().any(|rect| {
+            && self.judges().iter().any(|rect| {
                 path_redact::fill_meets(path, &event.ctm, event.rule, *rect, CUT_MARGIN)
             })
         {
@@ -2602,7 +2652,7 @@ impl Device for Checker<'_> {
         if self.annotations == 0
             && !self.overlay(event.source)
             && self
-                .rects
+                .judges()
                 .iter()
                 .any(|rect| path_redact::stroke_meets(path, &event.ctm, &pen, *rect, CUT_MARGIN))
         {
@@ -2636,7 +2686,7 @@ impl Device for Checker<'_> {
         if run
             .glyphs
             .iter()
-            .any(|glyph| self.hit(glyph_area(run, glyph)))
+            .any(|glyph| !regions_meeting(glyph_area(run, glyph), self.texts).is_empty())
         {
             self.report(left("text"));
         }
@@ -2645,7 +2695,7 @@ impl Device for Checker<'_> {
     fn fill_shading(&mut self, event: &ShadingEvent<'_>) {
         self.mask(event.soft_mask);
         let area = shading_area(event, self.clips.current());
-        if self.hit(area) && (covered(area, self.rects).is_some() || image_like(event.shading)) {
+        if self.hit(area) && (covered(area, self.judges()).is_some() || image_like(event.shading)) {
             self.report(left("a shading"));
         }
     }
@@ -2669,7 +2719,9 @@ impl Device for Checker<'_> {
 
     fn begin_annotation(&mut self, event: &AnnotationEvent<'_>) {
         self.annotations += 1;
-        if (self.widgets || event.subtype.as_bytes() != b"Widget") && self.hit(event.rect) {
+        if (self.widgets || event.subtype.as_bytes() != b"Widget")
+            && self.texts.iter().any(|rect| meets(event.rect, *rect))
+        {
             self.report(left("an annotation"));
         }
     }

@@ -14,10 +14,14 @@ use goat_common::{Ctx, GoatError};
 use pdf_core::{Document, ObjRef, Point, Rect, SaveOptions};
 use pdf_forms::WidgetType;
 use pdf_interp::Interpreter;
+use pdf_render::Budget;
 use pdf_text::{Block, TextFlags, TextReader};
 use serde_json::{Map, Value};
 
-use crate::{EditError, edit_text, font_redact, markdown, ooxml, place, plumber, pyfmt, redact};
+use crate::redact::Region;
+use crate::{
+    EditError, edit_text, font_redact, ink_redact, markdown, ooxml, place, plumber, pyfmt, redact,
+};
 
 fn source(matches: &ArgMatches) -> Result<PathBuf, GoatError> {
     resolve(required::<String>(matches, "file")?)
@@ -129,7 +133,7 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
         ));
     }
     let page_count = doc.page_count().map_err(EditError::from)?;
-    let mut hits = vec![Vec::new(); page_count];
+    let mut hits: Vec<Vec<Region>> = vec![Vec::new(); page_count];
     if let Some(regions) = matches.get_many::<String>("region") {
         for region in regions {
             let (index, [x0, y0, x1, y1]) = goat_common::selection::coordinates::<4>(region)?;
@@ -146,10 +150,11 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
                     "selected region is outside the unrotated crop box or has no area",
                 ));
             }
-            hits[index].push(Rect::new(x0, y0, x1, y1));
+            hits[index].push(Region::from(Rect::new(x0, y0, x1, y1)));
         }
     } else if let Some(pattern) = &pattern {
         let pages: Vec<usize> = (0..page_count).collect();
+        let budget = Budget::of_available_memory();
         hits = map_open(
             &pages,
             &ctx.pool()?,
@@ -157,7 +162,12 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
             |reader, index| {
                 read_whole(|| {
                     let hits = pdf_text::page_hits(&reader.every_word(index)?, pattern)?;
-                    Ok(hits.into_iter().map(|hit| hit.rect).collect())
+                    let texts: Vec<Rect> = hits.into_iter().map(|hit| hit.rect).collect();
+                    if texts.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let (doc, interpreter) = (reader.document(), reader.interpreter());
+                    Ok(ink_redact::place(doc, interpreter, &budget, index, &texts)?)
                 })
             },
         )?;
@@ -167,9 +177,10 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
     let mut widgets = Vec::new();
     let mut names = HashSet::new();
     let mut deleted = HashSet::new();
-    for (index, rects) in hits.iter().enumerate() {
-        let touched: HashSet<ObjRef> = if pattern.is_none() && !rects.is_empty() {
-            redact::touched_widgets(&doc, index, rects)?
+    for (index, regions) in hits.iter().enumerate() {
+        let touched: HashSet<ObjRef> = if pattern.is_none() && !regions.is_empty() {
+            let rects: Vec<Rect> = regions.iter().map(|region| region.shown).collect();
+            redact::touched_widgets(&doc, index, &rects)?
                 .into_iter()
                 .collect()
         } else {
@@ -289,13 +300,12 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
     }
     let widgets_go = pattern.is_none();
     let verify = |interpreter: &Interpreter, index: usize| {
-        let rects = &hits[index];
         read_whole(|| {
             Ok(redact::verify(
                 &reopened,
                 interpreter,
                 index,
-                rects,
+                &hits[index],
                 widgets_go,
             )?)
         })
@@ -305,11 +315,23 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
     let mut regions = Vec::new();
     let mut annotations = Vec::new();
     let mut idle = Vec::new();
+    let mut lost = Vec::new();
     for (index, report) in &reports {
         removed.add(&report.total);
         let page = doc.page(*index).map_err(EditError::from)?;
         let frame = pdf_interp::unrotated_transform(&page);
-        for (rect, counts) in hits[*index].iter().zip(&report.regions) {
+        for (region, counts) in hits[*index].iter().zip(&report.regions) {
+            let rect = region.shown;
+            if region.lost {
+                lost.push(format!(
+                    "{}:{:.1},{:.1},{:.1},{:.1}",
+                    index + 1,
+                    rect.x0,
+                    rect.y0,
+                    rect.x1,
+                    rect.y1
+                ));
+            }
             if *counts == redact::Removed::default() {
                 idle.push(format!(
                     "{}:{},{},{},{}",
@@ -365,6 +387,12 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
             idle.iter()
                 .map(|region| format!("Region {region} removed nothing.")),
         );
+    }
+    if !lost.is_empty() {
+        warnings.push(format!(
+            "It is not certain that these boxes cover the printed word: the text of the scan is off its print, or the print is faint, unusual or close to another line: {}. Look at each, and cut what still shows with --region.",
+            lost.join("; ")
+        ));
     }
     warnings.extend(font_warnings);
     warnings.push("This is region removal, not document sanitization. Unselected content, metadata, bookmarks and attachments need separate review.".to_owned());
@@ -438,12 +466,15 @@ pub(crate) fn edit_text(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, V
         strict: false,
     };
     let find_old = |interpreter: &Interpreter, index: usize| {
-        let rects: Vec<Rect> = edits[index].iter().map(|edit| edit.rect).collect();
+        let regions: Vec<Region> = edits[index]
+            .iter()
+            .map(|edit| Region::from(edit.rect))
+            .collect();
         Ok(redact::find(
             &doc,
             interpreter,
             index,
-            &rects,
+            &regions,
             policy.strict,
         )?)
     };

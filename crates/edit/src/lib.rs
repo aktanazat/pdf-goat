@@ -9,6 +9,9 @@
 //! rich text and every shared widget appearance. This intentionally fixes the Python
 //! path's appearance-only field clearing. A document with XFA form data is refused.
 //!
+//! The text of a scan is a reading laid over its picture: a match there is boxed by the ink of
+//! the printed word as well as by its text.
+//!
 //! The matcher searches page words and field values, not arbitrary metadata or
 //! attachments. Table exports follow pdfplumber's default ruled-table extraction.
 //! DOCX output groups nearby lines into editable, page-positioned paragraphs
@@ -21,6 +24,7 @@ mod commands;
 mod edit_text;
 mod font_redact;
 mod image_redact;
+mod ink_redact;
 mod kern;
 mod markdown;
 mod ooxml;

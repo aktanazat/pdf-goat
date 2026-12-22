@@ -89,6 +89,18 @@ pub fn render_page_graphics(
     render_area(doc, interpreter, page, options, None, false).map(|(pixmap, _)| pixmap)
 }
 
+/// The part of the page inside `clip`, in points on the page as displayed, with the matrix that
+/// maps those points to the pixmap's pixels.
+pub fn render_clip(
+    doc: &Document,
+    interpreter: &Interpreter,
+    page: &Page,
+    options: &RenderOptions,
+    clip: Rect,
+) -> Result<(Pixmap, Matrix), RenderError> {
+    render_area(doc, interpreter, page, options, Some(clip), true)
+}
+
 /// The page, or its part inside `clip`, with the matrix that maps points on the page as
 /// displayed (the frame of `clip` and of `pdf_interp::page_bounds`) to the pixmap's pixels.
 fn render_area(

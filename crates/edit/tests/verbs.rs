@@ -3933,3 +3933,210 @@ fn a_scan_in_other_colours_is_not_rounded_as_coarsely_twice() {
     }
     assert!(sum < count * 4.0, "off by {} on average", sum / count);
 }
+
+/// A scan of three printed lines, one word each, as wide as its letters, at 2 samples a point
+/// on a page 200 points square. Its hidden text sits `low` points low. In `joined` the i of the
+/// middle word, whose dot is all that rises above it, touches the i below.
+fn low_text_scan(
+    dir: &Path,
+    low: f64,
+    [joined, upright, large]: [bool; 3],
+    words: [&str; 3],
+) -> (String, Vec<u8>) {
+    let mut gray = vec![230u8; 400 * 400];
+    let mut ink = |x: std::ops::Range<usize>, y: std::ops::Range<usize>| {
+        for y in y {
+            for x in x.clone() {
+                gray[if upright {
+                    x * 400 + 399 - y
+                } else {
+                    y * 400 + x
+                }] = 40;
+            }
+        }
+    };
+    for line in 0..3 {
+        let top = 100 + line * 32;
+        // Letters 16 samples tall, the first 24 but in a word that is `joined`, and an i with
+        // its dot.
+        let short = if joined && line == 1 { 8 } else { 0 };
+        ink(100..108, top + short..top + 24);
+        for letter in 1..4 {
+            ink(100 + letter * 14..108 + letter * 14, top + 8..top + 24);
+        }
+        ink(158..163, top + 11..top + 24);
+        ink(158..163, top + 1..top + 6);
+    }
+    if joined {
+        ink(159..162, 150..176);
+    }
+    let mut content = String::from("q 200 0 0 200 0 0 cm /Im1 Do Q BT 3 Tr /F1 12 Tf ");
+    for (line, word) in words.iter().enumerate() {
+        let down = 50.0 + line as f64 * 16.0 + 12.0 + low;
+        let matrix = if upright {
+            format!("0 -1 1 0 {} 150", 200.0 - down)
+        } else {
+            format!("1 0 0 1 50 {}", 200.0 - down)
+        };
+        content += &format!("{matrix} Tm ({word}) Tj ");
+    }
+    content += "ET";
+    let mut pdf = one_page();
+    let image = pdf.stream(
+        "/Subtype /Image /Width 400 /Height 400 /BitsPerComponent 8 /ColorSpace /DeviceGray",
+        &gray,
+    );
+    let stream = pdf.stream("", content.as_bytes());
+    let (source, _) = pdf.finish(
+        &dir.join("scan.pdf"),
+        &format!(
+            "/MediaBox [0 0 200 200] /UserUnit {} /Contents {stream} 0 R /Resources << \
+             /Font << /F1 4 0 R >> /XObject << /Im1 {image} 0 R >> >>",
+            if large { 2 } else { 1 }
+        ),
+        "",
+    );
+    (source, gray)
+}
+
+/// The text of a scan sits beside what is printed: the box covers the printed word, its dot
+/// too, and leaves the lines beside it and what they say.
+#[test]
+fn a_match_on_a_scan_covers_the_printed_word() {
+    for how in [
+        [false, false, false],
+        [true, false, false],
+        [false, true, false],
+        [false, false, true],
+    ] {
+        let [_, upright, _] = how;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (source, gray) = low_text_scan(dir.path(), 3.0, how, ["above", "secret", "below"]);
+        let result = run(dir.path(), &["redact", &source, "--find", "secret"]).expect("redact");
+        let doc = Document::open(output(&result)).expect("open");
+        assert_eq!(words(&doc), ["above", "below"], "{how:?}");
+        let image = doc
+            .object_ids()
+            .into_iter()
+            .filter_map(|id| doc.get(id).ok()?.as_stream().cloned())
+            .find(|stream| stream.dict.get_name(b"Subtype") == Some(b"Image"))
+            .expect("the image");
+        let left = doc.decode_stream(&image).expect("samples").data;
+        let at = |data: &[u8], x: usize, y: usize| {
+            data[if upright {
+                x * 400 + 399 - y
+            } else {
+                y * 400 + x
+            }]
+        };
+        for y in 100..190 {
+            for x in 95..170 {
+                let (now, before) = (at(&left, x, y), at(&gray, x, y));
+                if (132..156).contains(&y) && before == 40 {
+                    assert_eq!(now, 255, "{how:?}: {x}, {y} still shows");
+                } else if y < 125 {
+                    assert_eq!(now, before, "{how:?}: {x}, {y} of the line above");
+                }
+            }
+        }
+        // Most of the line below stays: the text of the match reached 3 points into it.
+        let kept = (172..188).filter(|&y| at(&left, 102, y) == 40).count();
+        assert!(kept >= 12, "{how:?}: {kept} rows of the line below");
+        let warnings = result["warnings"].to_string();
+        assert!(!warnings.contains("not certain"), "{warnings}");
+    }
+}
+
+/// Text said to be where nothing is printed, or squeezed to less than its letters take, is
+/// named, for its word may show elsewhere.
+#[test]
+fn a_match_that_does_not_fit_the_print_of_a_scan_is_reported() {
+    for (gray, squeeze) in [([230; 4], 100), ([230, 40, 230, 230], 20)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut pdf = one_page();
+        let image = pdf.stream(
+            "/Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceGray",
+            &gray,
+        );
+        let stream = pdf.stream(
+        "",
+        format!("q 200 0 0 200 0 0 cm /Im1 Do Q BT 3 Tr {squeeze} Tz /F1 12 Tf 95 95 Td (secret) Tj ET").as_bytes(),
+    );
+        let (source, _) = pdf.finish(
+            &dir.path().join("blank.pdf"),
+            &format!(
+                "/MediaBox [0 0 200 200] /Contents {stream} 0 R /Resources << \
+             /Font << /F1 4 0 R >> /XObject << /Im1 {image} 0 R >> >>"
+            ),
+            "",
+        );
+        let result = run(dir.path(), &["redact", &source, "--find", "secret"]).expect("redact");
+        let warning = result["warnings"][0].as_str().expect("a warning");
+        assert!(warning.starts_with("It is not certain"), "{warning}");
+    }
+}
+
+/// A signature or a watermark over text a reader sees hides none of it: the box stays that of
+/// the text, and so do the words beside it.
+#[test]
+fn an_image_that_lets_text_through_does_not_grow_its_box() {
+    let redacted = |over: &str| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut pdf = one_page();
+        // One stroke that rises across the page.
+        let stroke: Vec<u8> = (0..60u32 * 60)
+            .map(|at| {
+                if (at / 60 + at % 60 / 2).abs_diff(40) < 2 {
+                    255
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let mask = pdf.stream(
+            "/Subtype /Image /Width 60 /Height 60 /BitsPerComponent 8 /ColorSpace /DeviceGray",
+            &stroke,
+        );
+        let image = pdf.stream(
+            &format!(
+                "/Subtype /Image /Width 60 /Height 60 /BitsPerComponent 8 \
+                 /ColorSpace /DeviceGray /SMask {mask} 0 R"
+            ),
+            &[20; 60 * 60],
+        );
+        let content = format!(
+            "BT /F1 12 Tf 50 120 Td (line above) Tj 0 -20 Td (the secret word) Tj \
+             0 -20 Td (line below) Tj ET {over}"
+        );
+        let stream = pdf.stream("", content.as_bytes());
+        let (source, _) = pdf.finish(
+            &dir.path().join("signed.pdf"),
+            &format!(
+                "/MediaBox [0 0 200 200] /Contents {stream} 0 R /Resources << \
+                 /Font << /F1 4 0 R >> /XObject << /Im1 {image} 0 R >> >>"
+            ),
+            "",
+        );
+        let result = run(dir.path(), &["redact", &source, "--find", "secret"]).expect("redact");
+        let doc = Document::open(output(&result)).expect("open");
+        (
+            result["regions"][0]["rect"].clone(),
+            words(&doc),
+            result["warnings"].clone(),
+        )
+    };
+    let plain = redacted("");
+    assert_eq!(plain.1, ["line", "above", "the", "word", "line", "below"]);
+    assert_eq!(redacted("q 110 0 0 60 45 80 cm /Im1 Do Q"), plain);
+}
+
+/// Text halfway between two printed lines may stand for a word on either: its box is named.
+#[test]
+fn a_match_between_two_lines_of_a_scan_is_reported() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let how = [false; 3];
+    let (source, _) = low_text_scan(dir.path(), 7.5, how, ["above", "secret", "below"]);
+    let result = run(dir.path(), &["redact", &source, "--find", "secret"]).expect("redact");
+    let warning = result["warnings"][0].as_str().expect("a warning");
+    assert!(warning.starts_with("It is not certain"), "{warning}");
+}
