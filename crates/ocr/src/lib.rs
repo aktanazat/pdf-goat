@@ -20,6 +20,10 @@ mod model_cache;
 #[cfg(target_os = "macos")]
 mod vision;
 
+mod reader;
+
+pub use reader::{Reader, serve};
+
 /// Whether this process has loaded the recognizer models, or decided to
 /// leave them be: set by the first [`repair_model_cache`], which holds it
 /// while it moves models, and by every [`recognize`].
@@ -235,7 +239,11 @@ pub fn repair_model_cache() -> Option<ModelRepair> {
         if std::mem::replace(&mut *in_use, true) {
             return None;
         }
-        Some(model_cache::repair_own())
+        let repair = model_cache::repair_own();
+        if !repair.moved.is_empty() {
+            reader::unsettle();
+        }
+        Some(repair)
     }
     #[cfg(not(target_os = "macos"))]
     {

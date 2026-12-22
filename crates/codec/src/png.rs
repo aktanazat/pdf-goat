@@ -559,7 +559,39 @@ pub fn encode_png(
     let stride = row_stride(width, channels, bit_depth);
     let bpp = if bit_depth == 1 { 1 } else { channels };
 
-    let mut raw = Vec::with_capacity((stride + 1) * height as usize);
+    let compressed = deflate_zlib(&filtered(data, stride, bpp, bit_depth));
+
+    let mut out = Vec::with_capacity(compressed.len() + 128);
+    out.extend_from_slice(&SIGNATURE);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[bit_depth, color.color_type(), 0, 0, 0]);
+    write_chunk(&mut out, b"IHDR", &ihdr);
+    if let Some((x, y)) = dpi {
+        let to_ppm = |v: f64| (v / 0.0254).round().clamp(0.0, f64::from(u32::MAX)) as u32;
+        let mut phys = Vec::with_capacity(9);
+        phys.extend_from_slice(&to_ppm(x).to_be_bytes());
+        phys.extend_from_slice(&to_ppm(y).to_be_bytes());
+        phys.push(1);
+        write_chunk(&mut out, b"pHYs", &phys);
+    }
+    write_chunk(&mut out, b"IDAT", &compressed);
+    write_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
+/// Packs rows of 8-bit samples, `channels` to a pixel, for a PDF `/FlateDecode` stream whose
+/// `/DecodeParms` give `/Predictor 15`, the `/Colors` and the `/Columns`: far smaller than the
+/// samples deflated as they stand.
+pub fn encode_predicted(data: &[u8], width: u32, channels: usize) -> Vec<u8> {
+    deflate_zlib(&filtered(data, width as usize * channels, channels, 8))
+}
+
+/// The rows of `data`, `stride` bytes each, with a PNG filter picked for each and named before
+/// it. `bpp` is the bytes from a sample to the one it follows.
+fn filtered(data: &[u8], stride: usize, bpp: usize, bit_depth: u8) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(data.len() + data.len() / stride.max(1));
     let first = vec![0u8; stride];
     let mut prev = first.as_slice();
     let mut candidates: [Vec<u8>; 5] = std::array::from_fn(|_| vec![0u8; stride]);
@@ -586,27 +618,7 @@ pub fn encode_png(
         raw.extend_from_slice(&candidates[filter]);
         prev = row;
     }
-    let compressed = deflate_zlib(&raw);
-    drop(raw);
-
-    let mut out = Vec::with_capacity(compressed.len() + 128);
-    out.extend_from_slice(&SIGNATURE);
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[bit_depth, color.color_type(), 0, 0, 0]);
-    write_chunk(&mut out, b"IHDR", &ihdr);
-    if let Some((x, y)) = dpi {
-        let to_ppm = |v: f64| (v / 0.0254).round().clamp(0.0, f64::from(u32::MAX)) as u32;
-        let mut phys = Vec::with_capacity(9);
-        phys.extend_from_slice(&to_ppm(x).to_be_bytes());
-        phys.extend_from_slice(&to_ppm(y).to_be_bytes());
-        phys.push(1);
-        write_chunk(&mut out, b"pHYs", &phys);
-    }
-    write_chunk(&mut out, b"IDAT", &compressed);
-    write_chunk(&mut out, b"IEND", &[]);
-    Ok(out)
+    raw
 }
 
 /// Compresses `raw` as a zlib stream at [`DEFLATE_LEVEL`].

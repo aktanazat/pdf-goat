@@ -216,6 +216,10 @@ pub(crate) fn map_with_store<T: PageTask, S: Store<T::Value>>(
 ) -> Result<Vec<T::Value>, GoatError> {
     let started = Instant::now();
     let progress = Progress::start(indices.len());
+    // Work known to be slow does not wait for a page to show it.
+    if tuning.switch_now(indices.len(), started) {
+        return map_in_pool(task, doc, indices, tuning, store, handle, &progress);
+    }
     let mut values = Vec::with_capacity(indices.len());
     for (position, &index) in indices.iter().enumerate() {
         values.push(task.page(doc, index)?);

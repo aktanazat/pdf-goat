@@ -24,6 +24,7 @@ clap = { version = "4.6.7", default-features = false, features = ["std", "help",
 goat-common = { workspace = true }
 pdf-inspect = { workspace = true }
 pdf-organize = { workspace = true }
+pdf-ocr = { workspace = true }
 pdf-sign = { workspace = true }
 pdf-render = { workspace = true }
 pdf-forms = { workspace = true }

@@ -17,6 +17,9 @@ use serde_json::{Map, Value};
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if pdf_ocr::serve(&args) {
+        return ExitCode::SUCCESS;
+    }
     let json_mode = args.iter().any(|arg| arg == "--agent") || !std::io::stdout().is_terminal();
     let start = Instant::now();
     let (mut result, status, message, ledger) = match registry::cli().parse(&args) {

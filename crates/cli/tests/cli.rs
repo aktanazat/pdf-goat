@@ -1125,17 +1125,17 @@ fn interrupted(
         .spawn()
         .expect("run pdf-goat");
     let stderr = std::io::BufReader::new(child.stderr.take().expect("stderr"));
-    let mut lines = Vec::new();
+    let (mut lines, mut signaled) = (Vec::new(), false);
     for line in stderr.lines() {
         let line = line.expect("stderr line");
         let seen = line.contains(cue);
         lines.push(line);
-        if seen {
+        if seen && !signaled {
             let pid = libc::pid_t::try_from(child.id()).expect("pid");
             // SAFETY: kill has no preconditions; `pid` is the child, which has not been
             // waited for yet.
             unsafe { libc::kill(pid, signal) };
-            break;
+            signaled = true;
         }
     }
     (child.wait().expect("wait"), lines)
@@ -1256,7 +1256,8 @@ fn a_signature_waiting_on_its_time_stamp_says_so_and_sigterm_leaves_nothing() {
 #[test]
 fn ocr_that_runs_long_reports_progress_and_sigterm_leaves_nothing() {
     // Reading eight pages again takes Vision many seconds; past two the run says how far it
-    // has come, and SIGTERM then ends it with no output and no temporary file.
+    // has come, and SIGTERM then ends it with no output and no temporary file. The processes
+    // that read the pages hold its stderr, so they have ended too once that has.
     use std::os::unix::process::ExitStatusExt;
     let home = home();
     let mut builder = goat_fixtures::PdfBuilder::new();

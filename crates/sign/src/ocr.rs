@@ -7,18 +7,18 @@
 //! page is read, recognizer models macOS compiled wrongly for this program
 //! are moved aside to be compiled again, each named in the warnings.
 
+use std::cell::RefCell;
 use std::time::Duration;
 
 use goat_common::GoatError;
 use goat_common::pool::{PoolTuning, map_open};
-use pdf_core::filters::flate_encode;
 use pdf_core::{
     Dict, Document, Encryption, Matrix, ObjRef, Object, Operation, Page, Rect, SaveOptions, Stream,
     parse_content,
 };
 use pdf_inspect::PdfaLevel;
 use pdf_interp::{Device, ImageNeed, ImagePlacement, Interpreter, RunOptions};
-use pdf_ocr::{Bitmap, OcrOptions, PixelFormat};
+use pdf_ocr::Reader;
 use pdf_raster::Pixmap;
 use pdf_render::{Budget, RenderOptions, render_page};
 
@@ -83,10 +83,16 @@ pub fn ocr_document(data: Vec<u8>, force: bool, tuning: &PoolTuning) -> Result<O
         ..*tuning
     };
     let budget = Budget::of_available_memory();
-    let read = |interpreter: &Interpreter, index: usize| {
-        read_page(&doc, interpreter, &pages[index], &budget, force).map_err(GoatError::message)
+    let reader = || PageReader {
+        interpreter: Interpreter::new(),
+        recognizer: RefCell::default(),
     };
-    let reads = map_open(&unread, &tuning, Interpreter::new, read).map_err(told)?;
+    let read = |reader: &PageReader, index: usize| {
+        reader
+            .read(&doc, &pages[index], &budget, force)
+            .map_err(GoatError::message)
+    };
+    let reads = map_open(&unread, &tuning, reader, read).map_err(told)?;
     for (index, read) in unread.into_iter().zip(reads) {
         apply_page(&mut doc, &pages[index], read, &mut fonts)?;
     }
@@ -310,32 +316,37 @@ struct Placed {
     place: layout::WordBox,
 }
 
-/// Renders `page` at its scan's resolution and recognizes its text.
-fn read_page(
-    doc: &Document,
-    interpreter: &Interpreter,
-    page: &Page,
-    budget: &Budget,
-    force: bool,
-) -> Result<PageRead, String> {
-    let options = RenderOptions {
-        dpi: page_dpi(doc, interpreter, page),
-        alpha: false,
-        annotations: false,
-    };
-    let _reservation = budget.reserve_page(page, options.dpi);
-    let pixmap = render_page(doc, interpreter, page, &options).map_err(|e| e.to_string())?;
-    let gray = pixmap.to_gray8(255);
-    let bitmap = Bitmap {
-        width: pixmap.width(),
-        height: pixmap.height(),
-        stride: pixmap.width() as usize,
-        format: PixelFormat::Gray8,
-        data: &gray,
-    };
-    let lines =
-        pdf_ocr::recognize(&bitmap, &OcrOptions::default()).map_err(|e| format!("{e:?}"))?;
-    page_read(page, &pixmap, &gray, options.dpi, &lines, force)
+/// Reads pages on one thread.
+struct PageReader {
+    interpreter: Interpreter,
+    recognizer: RefCell<Reader>,
+}
+
+impl PageReader {
+    /// Renders `page` at its scan's resolution and recognizes its text.
+    fn read(
+        &self,
+        doc: &Document,
+        page: &Page,
+        budget: &Budget,
+        force: bool,
+    ) -> Result<PageRead, String> {
+        let interpreter = &self.interpreter;
+        let options = RenderOptions {
+            dpi: page_dpi(doc, interpreter, page),
+            alpha: false,
+            annotations: false,
+        };
+        let _reservation = budget.reserve_page(page, options.dpi);
+        let pixmap = render_page(doc, interpreter, page, &options).map_err(|e| e.to_string())?;
+        let gray = pixmap.to_gray8(255);
+        let lines = self
+            .recognizer
+            .borrow_mut()
+            .read(pixmap.width(), pixmap.height(), &gray)
+            .map_err(|e| e.to_string())?;
+        page_read(page, &pixmap, &gray, options.dpi, &lines, force)
+    }
 }
 
 /// What `lines`, recognized on `pixmap` (in gray `gray`), a rendering of `page` at `dpi`, put on
@@ -376,6 +387,10 @@ fn page_read(
         })
         .collect();
     let raster = force.then(|| {
+        let mut parms = Dict::new();
+        parms.insert("Predictor", 15);
+        parms.insert("Colors", 3);
+        parms.insert("Columns", i64::from(pixmap.width()));
         let mut image = Dict::new();
         image.insert("Type", Object::name("XObject"));
         image.insert("Subtype", Object::name("Image"));
@@ -384,8 +399,10 @@ fn page_read(
         image.insert("ColorSpace", Object::name("DeviceRGB"));
         image.insert("BitsPerComponent", 8);
         image.insert("Filter", Object::name("FlateDecode"));
+        image.insert("DecodeParms", parms);
         // Packed here, on the page's own thread, and small to hold until the document is saved.
-        Stream::new(image, flate_encode(&pixmap.to_rgb8([255; 3])))
+        let rows = pdf_codec::encode_predicted(&pixmap.to_rgb8([255; 3]), pixmap.width(), 3);
+        Stream::new(image, rows)
     });
     Ok(PageRead {
         words,

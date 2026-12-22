@@ -56,6 +56,37 @@ pub(crate) fn damaged_own() -> Vec<PathBuf> {
     own_cache().map(|cache| damaged(&cache)).unwrap_or_default()
 }
 
+/// This program's models: how many macOS has compiled, and whether one was begun and not
+/// finished.
+pub(crate) fn compiled_own() -> (usize, bool) {
+    let models = own_models();
+    let done = models.iter().filter(|bundles| finished(bundles)).count();
+    (done, done < models.len())
+}
+
+/// Whether macOS is compiling a model for this process that no other has finished: it works on
+/// it in a bundle named for the process, `<bundle>.tmp.<pid>_<time>.bundle`.
+pub(crate) fn compiling_own() -> bool {
+    let own = format!(".tmp.{}_", std::process::id());
+    own_models()
+        .iter()
+        .any(|bundles| !finished(bundles) && bundles.iter().any(|bundle| bundle.contains(&own)))
+}
+
+/// The names of the bundles in each model folder of this program's own cache.
+fn own_models() -> Vec<Vec<String>> {
+    let builds = own_cache().map(|cache| folders(&cache)).unwrap_or_default();
+    builds
+        .iter()
+        .flat_map(|build| folders(build))
+        .map(|model| folders(&model).iter().map(|bundle| name(bundle)).collect())
+        .collect()
+}
+
+fn finished(bundles: &[String]) -> bool {
+    bundles.iter().any(|bundle| !bundle.contains(".tmp."))
+}
+
 /// `<caches>/<program>/com.apple.e5rt.e5bundlecache`, `<program>` being the
 /// name of the file this process was started from, symbolic link or not,
 /// as macOS names the cache.
