@@ -420,9 +420,7 @@ fn load(
                     .map(|s| doc.decode_stream(&s))
                     .transpose()?
                     .map(|s| s.data);
-                let mut image =
-                    pdf_codec::decode_jbig2(&data, globals.as_deref()).map_err(codec)?;
-                image.invert();
+                let image = pdf_codec::decode_jbig2(&data, globals.as_deref()).map_err(codec)?;
                 width = image.width;
                 height = image.height;
                 data = image.data;

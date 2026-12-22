@@ -830,3 +830,35 @@ fn a_run_that_ran_out_of_stack_anywhere_fails() {
         "{error}"
     );
 }
+
+/// A one-page scan as fax and archive software writes it: JBIG2 gives 1 for black where a PDF
+/// image gives 0, so the filter turns the bits over once. Twice, and the page is a negative.
+#[test]
+fn a_jbig2_scan_is_black_ink_on_white_paper() {
+    // Eight rows, the left half ink.
+    let mmr = pdf_codec::encode_ccitt_g4(&[0xF0; 8], 8, 8, true).expect("encode the rows");
+    let mut data = Vec::new();
+    let mut segment = |number: u32, kind: u8, body: &[u8]| {
+        data.extend_from_slice(&number.to_be_bytes());
+        data.extend_from_slice(&[kind, 0, 1]);
+        data.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        data.extend_from_slice(body);
+    };
+    let size = [0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0];
+    segment(0, 48, &[&size[..], &[0, 0, 0]].concat());
+    segment(1, 38, &[&size[..], &[0, 1], &mmr[..]].concat());
+    let mut image = Dict::new();
+    image.insert("Subtype", Object::name("Image"));
+    image.insert("Width", 8);
+    image.insert("Height", 8);
+    image.insert("BitsPerComponent", 1);
+    image.insert("ColorSpace", Object::name("DeviceGray"));
+    image.insert("Filter", Object::name("JBIG2Decode"));
+    let mut b = PdfBuilder::new();
+    b.page(100.0, 100.0)
+        .resource("XObject", "Im", Object::Stream(Stream::new(image, data)))
+        .raw_content(b"/Im Do");
+    let rgb = &events(&b.build()).images[0].rgb;
+    assert_eq!(rgb[..3], [0, 0, 0], "ink");
+    assert_eq!(rgb[7 * 3..8 * 3], [255, 255, 255], "paper");
+}
