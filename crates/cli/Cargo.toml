@@ -44,3 +44,5 @@ tokio-util = { version = "0.7.19", features = ["rt"] }
 
 [dev-dependencies]
 goat-fixtures = { workspace = true }
+# Reads the members of the packages the office tests write.
+miniz_oxide = "0.8.9"

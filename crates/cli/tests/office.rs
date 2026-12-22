@@ -51,11 +51,20 @@ fn crc32(data: &[u8]) -> u32 {
 
 /// A zip archive of `members`, each stored uncompressed.
 fn package(members: &[(&str, &str)]) -> Vec<u8> {
+    let members: Vec<(&str, &[u8])> = members
+        .iter()
+        .map(|(name, content)| (*name, content.as_bytes()))
+        .collect();
+    package_bytes(&members)
+}
+
+/// A zip archive of `members`, each stored uncompressed.
+fn package_bytes(members: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central = Vec::new();
     for (name, content) in members {
         let offset = out.len() as u32;
-        let crc = crc32(content.as_bytes());
+        let crc = crc32(content);
         let size = content.len() as u32;
         let header = |signature: &[u8], central: bool| {
             let mut h = signature.to_vec();
@@ -73,7 +82,7 @@ fn package(members: &[(&str, &str)]) -> Vec<u8> {
         };
         out.extend(header(b"PK\x03\x04", false));
         out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(content.as_bytes());
+        out.extend_from_slice(content);
         central.extend(header(b"PK\x01\x02", true));
         central.extend_from_slice(&[0; 10]);
         central.extend_from_slice(&offset.to_le_bytes());
@@ -1127,4 +1136,958 @@ fn hostile_and_broken_files_fail_cleanly_and_write_nothing() {
         &["office", "export", path(&source), "-o", path(&out)],
     );
     assert!(code == 0 || (code == 1 && body["ok"] == false), "{body}");
+}
+
+/// The members of an archive pdf-goat wrote, by name: stored or deflated.
+fn members(file: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let data = std::fs::read(file).expect("archive");
+    let u16_at = |at: usize| usize::from(u16::from_le_bytes([data[at], data[at + 1]]));
+    let u32_at =
+        |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().expect("four bytes")) as usize;
+    let end = data
+        .windows(4)
+        .rposition(|w| w == b"PK\x05\x06")
+        .expect("end of central directory");
+    let mut at = u32_at(end + 16);
+    let mut out = std::collections::BTreeMap::new();
+    for _ in 0..u16_at(end + 10) {
+        let (method, size) = (u16_at(at + 10), u32_at(at + 20));
+        let (name_len, extra, comment) = (u16_at(at + 28), u16_at(at + 30), u16_at(at + 32));
+        let name = String::from_utf8_lossy(&data[at + 46..at + 46 + name_len]).into_owned();
+        let local = u32_at(at + 42);
+        let start = local + 30 + u16_at(local + 26) + u16_at(local + 28);
+        let raw = &data[start..start + size];
+        let bytes = match method {
+            0 => raw.to_vec(),
+            _ => miniz_oxide::inflate::decompress_to_vec(raw).expect("inflate"),
+        };
+        out.insert(name, bytes);
+        at += 46 + name_len + extra + comment;
+    }
+    out
+}
+
+/// One member of an archive pdf-goat wrote, as text.
+fn member(file: &Path, name: &str) -> String {
+    let all = members(file);
+    String::from_utf8(
+        all.get(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {name}")),
+    )
+    .expect("UTF-8 member")
+}
+
+/// Runs `office edit` and returns the exit code and the JSON result.
+fn edit(home: &Path, source: &Path, out: &Path, ops: &Value) -> (i32, Value) {
+    let ops = ops.to_string();
+    run(
+        home,
+        &[
+            "office",
+            "edit",
+            path(source),
+            "--ops",
+            &ops,
+            "-o",
+            path(out),
+        ],
+    )
+}
+
+/// A cell of `office read`'s output for one sheet.
+fn read_cell(read: &Value, sheet: usize, at: &str) -> Value {
+    read["document"]["sheets"][sheet]["cells"]
+        .as_array()
+        .expect("cells")
+        .iter()
+        .find(|c| c["ref"] == at)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+#[test]
+fn formulas_compute_as_excel_does() {
+    // Each expected value is worked out by hand from Excel's rules: ranges keep their
+    // declared size, numbers compare and round on 15 significant digits half away from
+    // zero, text reads as numbers and dates as Excel reads them, and no cell holds a
+    // number that is not finite.
+    let cases: &[(&str, Value)] = &[
+        ("=COUNTBLANK(Data!A1:A20)", json!(15.0)),
+        ("=COUNTIF(Data!A1:A20,\"\")", json!(15.0)),
+        ("=INDEX(Data!A1:A20,15)", json!(0.0)),
+        ("=INDEX(Data!A1:A20,21)", json!("#REF!")),
+        ("=SUMPRODUCT(Data!A1:A20,Other!A1:A20)", json!(2.0)),
+        ("=COUNTIFS(Data!A1:A20,\"<>3\")", json!(19.0)),
+        ("=ROWS(Data!A1:A20)", json!(20.0)),
+        ("=ROUND(0.4999999999,0)", json!(0.0)),
+        ("=ROUNDDOWN(0.9999999999,0)", json!(0.0)),
+        ("=ROUNDUP(1.0000000001,0)", json!(2.0)),
+        ("=TRUNC(0.29,2)", json!(0.29)),
+        ("=FLOOR(0.7,0.1)", json!(0.7)),
+        ("=ROUND(2.675,2)", json!(2.68)),
+        ("=ROUND(1.005,2)", json!(1.01)),
+        ("=ROUND(-2.5,0)", json!(-3.0)),
+        ("=ROUND(1234.5678,-2)", json!(1200.0)),
+        ("=ROUNDUP(-1.1,0)", json!(-2.0)),
+        ("=ROUNDDOWN(-1.9,0)", json!(-1.0)),
+        ("=WEEKDAY(45292)", json!(2.0)),
+        ("=WEEKDAY(45292,11)", json!(1.0)),
+        ("=WEEKDAY(45292,16)", json!(3.0)),
+        ("=WEEKDAY(45292,9)", json!("#NUM!")),
+        ("=Data!Z1=FALSE", json!(true)),
+        ("=0.1+0.2=0.3", json!(true)),
+        ("=VALUE(\"$1,000\")", json!(1000.0)),
+        ("=VALUE(\"(100)\")", json!(-100.0)),
+        ("=VALUE(\"25%\")", json!(0.25)),
+        ("=VALUE(\"1/1/2024\")", json!(45292.0)),
+        ("=VALUE(\"inf\")", json!("#VALUE!")),
+        ("=COUNTIF(Data!F1:F3,\">=1/1/2024\")", json!(2.0)),
+        ("=SUMIF(Data!C1:C3,\"b*\",Data!D1)", json!(2.0)),
+        ("=XLOOKUP(\"banana\",Data!C1:C3,Data!D1:E3)", json!(2.0)),
+        ("=DATE(1900,2,29)", json!(60.0)),
+        ("=DATE(1900,3,1)", json!(61.0)),
+        ("=DATE(2024,14,1)", json!(45689.0)),
+        ("=DATE(10000,1,1)", json!("#NUM!")),
+        ("=1E308*10", json!("#NUM!")),
+        ("=FACT(171)", json!("#NUM!")),
+        ("=FACT(5)", json!(120.0)),
+        ("=POWER(-8,1/3)", json!("#NUM!")),
+        ("=MID(\"abc\",2,1E300)", json!("bc")),
+        ("=FACT(1E12)", json!("#NUM!")),
+        ("=NETWORKDAYS(1,1E16)", json!("#NUM!")),
+        ("=NETWORKDAYS(45292,45306)", json!(11.0)),
+        (
+            "=COUNTIF(Data!G1,\"*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*c\")",
+            json!(0.0),
+        ),
+        ("=COUNTIF(Data!C1:C3,\"*an*\")", json!(1.0)),
+        ("=SEARCH(\"n*a\",\"banana\")", json!(3.0)),
+        ("=TEXT(2.5,\"0\")", json!("3")),
+        ("=TEXT(0.5,\"0\")", json!("1")),
+        ("=TEXT(1234.5,\"$#,##0\")", json!("$1,235")),
+        ("=TEXT(1.005,\"0.00\")", json!("1.01")),
+        ("=1/3&\"\"", json!("0.333333333333333")),
+    ];
+    let home = home();
+    let formulas: Vec<Value> = cases.iter().map(|(f, _)| json!([f])).collect();
+    let book = create(
+        home.path(),
+        "xlsx",
+        &json!([
+            {"op": "add_sheet", "name": "Data"},
+            {"op": "add_sheet", "name": "Other"},
+            {"op": "set_range", "sheet": "Data", "values": [
+                [1, null, "apple", 1, 10, 45292],
+                [2, null, "banana", 2, 20, 45293],
+                [3, null, "cherry", 3, 30, 45000],
+                [4], [5]
+            ]},
+            {"op": "set", "sheet": "Data", "cell": "G1", "value": "a".repeat(50)},
+            {"op": "set", "sheet": "Other", "cell": "A1", "value": 2},
+            {"op": "set_range", "sheet": "Sheet1", "values": formulas}
+        ]),
+    );
+    let (code, read) = run(home.path(), &["office", "read", path(&book)]);
+    assert_eq!(code, 0, "{read}");
+    let mut wrong = Vec::new();
+    for (row, (formula, expected)) in cases.iter().enumerate() {
+        let cell = read_cell(&read, 0, &format!("A{}", row + 1));
+        if cell["value"] != *expected {
+            wrong.push(format!("{formula}: {} not {expected}", cell["value"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const X14: &str = "xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\" xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\"";
+
+/// A workbook whose first sheet holds a shared formula, an array formula, formulas that
+/// read defined names (one named like a cell, `Price1`) and a table, a table with an
+/// auto filter, a note, a conditional format (also in Excel 2010's extension list), a
+/// validation list, a frozen pane, and a chart of its cells, with or without cached
+/// values; the second sheet reads the first and validates against it.
+fn rich_workbook(dir: &Path, cached: bool) -> PathBuf {
+    let sheet1 = format!(
+        "{HEAD}<worksheet {X} {X14}><dimension ref=\"A1:F6\"/><sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"2\" topLeftCell=\"A3\" activePane=\"bottomLeft\" state=\"frozen\"/><selection pane=\"bottomLeft\" activeCell=\"B4\" sqref=\"B4\"/></sheetView></sheetViews><cols><col min=\"5\" max=\"5\" width=\"12\" style=\"1\" customWidth=\"1\"/></cols><sheetData>\
+<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Item</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>Amount</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>Double</t></is></c></row>\
+<row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>a</t></is></c><c r=\"B2\"><v>1</v></c><c r=\"C2\"><f t=\"shared\" ref=\"C2:C4\" si=\"0\">B2*2</f><v>2</v></c><c r=\"D2\"><f t=\"array\" ref=\"D2:D4\">B2:B4*10</f><v>10</v></c><c r=\"F2\"><f>B2*Rate</f><v>1</v></c></row>\
+<row r=\"3\"><c r=\"A3\" t=\"inlineStr\"><is><t>b</t></is></c><c r=\"B3\"><v>2</v></c><c r=\"C3\"><f t=\"shared\" si=\"0\"/><v>4</v></c><c r=\"D3\"><v>20</v></c><c r=\"F3\"><f>B3*Price1</f><v>10</v></c></row>\
+<row r=\"4\"><c r=\"A4\" t=\"inlineStr\"><is><t>c</t></is></c><c r=\"B4\"><v>3</v></c><c r=\"C4\"><f t=\"shared\" si=\"0\"/><v>6</v></c><c r=\"D4\"><v>30</v></c><c r=\"F4\"><f>SUM(Table1[Amount])</f><v>6</v></c></row>\
+<row r=\"6\"><c r=\"A6\" t=\"inlineStr\"><is><t>total</t></is></c><c r=\"B6\"><f>SUM(B2:B4)</f><v>6</v></c></row>\
+</sheetData><autoFilter ref=\"A1:C4\"/><conditionalFormatting sqref=\"B2:B4\"><cfRule type=\"expression\" dxfId=\"0\" priority=\"1\"><formula>B2&gt;$B$6</formula></cfRule></conditionalFormatting><dataValidations count=\"1\"><dataValidation type=\"list\" allowBlank=\"1\" sqref=\"A2:A4\"><formula1>$A$2:$A$4</formula1></dataValidation></dataValidations><pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/><drawing r:id=\"rId2\"/><legacyDrawing r:id=\"rId3\"/><tableParts count=\"1\"><tablePart r:id=\"rId1\"/></tableParts><extLst><ext uri=\"{{78C0D931-6437-407d-A8EE-F0AAD7539E65}}\"><x14:conditionalFormattings><x14:conditionalFormatting><x14:cfRule type=\"dataBar\" id=\"{{00000000-0000-0000-0000-000000000001}}\"><x14:dataBar><x14:cfvo type=\"autoMin\"/><x14:cfvo type=\"autoMax\"/></x14:dataBar></x14:cfRule><xm:sqref>B2:B4</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst></worksheet>"
+    );
+    let sheet2 = format!(
+        "{HEAD}<worksheet {X}><sheetData><row r=\"1\"><c r=\"A1\"><f>Sheet1!B4+Sheet1!B6</f><v>9</v></c></row></sheetData><dataValidations count=\"1\"><dataValidation type=\"list\" sqref=\"B1\"><formula1>Sheet1!$A$2:$A$4</formula1></dataValidation></dataValidations></worksheet>"
+    );
+    let table = format!(
+        "{HEAD}<table {X} id=\"1\" name=\"Table1\" displayName=\"Table1\" ref=\"A1:C4\"><autoFilter ref=\"A1:C4\"/><tableColumns count=\"3\"><tableColumn id=\"1\" name=\"Item\"/><tableColumn id=\"2\" name=\"Amount\"/><tableColumn id=\"3\" name=\"Double\"/></tableColumns></table>"
+    );
+    let comments = format!(
+        "{HEAD}<comments {X}><authors><author>me</author></authors><commentList><comment ref=\"B4\" authorId=\"0\"><text><r><t>check this</t></r></text></comment></commentList></comments>"
+    );
+    let notes = "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\"><v:shape id=\"_x0000_s1025\"><x:ClientData ObjectType=\"Note\"><x:Anchor>2, 15, 2, 10, 4, 15, 6, 4</x:Anchor><x:Row>3</x:Row><x:Column>1</x:Column></x:ClientData></v:shape></xml>";
+    let drawing = format!(
+        "{HEAD}<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"{REL}\" xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>7</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>6</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>20</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"2\" name=\"Chart 1\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart r:id=\"rId1\"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"
+    );
+    let cache = if cached {
+        "<c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"3\"/><c:pt idx=\"0\"><c:v>1</c:v></c:pt><c:pt idx=\"1\"><c:v>2</c:v></c:pt><c:pt idx=\"2\"><c:v>3</c:v></c:pt></c:numCache>"
+    } else {
+        ""
+    };
+    let chart = format!(
+        "{HEAD}<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"{REL}\"><c:chart><c:plotArea><c:barChart><c:barDir val=\"col\"/><c:grouping val=\"clustered\"/><c:ser><c:idx val=\"0\"/><c:order val=\"0\"/><c:cat><c:strRef><c:f>Sheet1!$A$2:$A$4</c:f></c:strRef></c:cat><c:val><c:numRef><c:f>Sheet1!$B$2:$B$4</c:f>{cache}</c:numRef></c:val></c:ser><c:axId val=\"1\"/><c:axId val=\"2\"/></c:barChart><c:catAx><c:axId val=\"1\"/><c:crossAx val=\"2\"/></c:catAx><c:valAx><c:axId val=\"2\"/><c:crossAx val=\"1\"/></c:valAx></c:plotArea></c:chart></c:chartSpace>"
+    );
+    let styles = format!(
+        "{HEAD}<styleSheet {X}><fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border/></borders><cellStyleXfs count=\"1\"><xf/></cellStyleXfs><cellXfs count=\"2\"><xf numFmtId=\"0\"/><xf numFmtId=\"10\" applyNumberFormat=\"1\"/></cellXfs><dxfs count=\"1\"><dxf><font><b/></font></dxf></dxfs></styleSheet>"
+    );
+    let workbook = format!(
+        "{HEAD}<workbook {X}><bookViews><workbookView activeTab=\"1\"/></bookViews><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Other\" sheetId=\"2\" r:id=\"rId2\"/></sheets><definedNames><definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"0\" hidden=\"1\">Sheet1!$A$1:$C$4</definedName><definedName name=\"_xlnm.Print_Area\" localSheetId=\"1\">Other!$A$1:$B$2</definedName><definedName name=\"Rate\">Sheet1!$B$2</definedName><definedName name=\"Price1\">5</definedName></definedNames></workbook>"
+    );
+    let content_types = types(&[
+        ("xl/workbook.xml", "spreadsheetml.sheet.main+xml"),
+        ("xl/worksheets/sheet1.xml", "spreadsheetml.worksheet+xml"),
+        ("xl/worksheets/sheet2.xml", "spreadsheetml.worksheet+xml"),
+        ("xl/tables/table1.xml", "spreadsheetml.table+xml"),
+        ("xl/comments1.xml", "spreadsheetml.comments+xml"),
+        ("xl/drawings/drawing1.xml", "drawing+xml"),
+        ("xl/drawings/vmlDrawing1.xml", "vmlDrawing"),
+        ("xl/charts/chart1.xml", "drawingml.chart+xml"),
+        ("xl/styles.xml", "spreadsheetml.styles+xml"),
+    ]);
+    let bytes = package(&[
+        ("[Content_Types].xml", &content_types),
+        (
+            "_rels/.rels",
+            &rels(&[("rId1", "officeDocument", "xl/workbook.xml")]),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            &rels(&[
+                ("rId1", "worksheet", "worksheets/sheet1.xml"),
+                ("rId2", "worksheet", "worksheets/sheet2.xml"),
+                ("rId3", "styles", "styles.xml"),
+            ]),
+        ),
+        ("xl/workbook.xml", &workbook),
+        ("xl/worksheets/sheet1.xml", &sheet1),
+        ("xl/worksheets/sheet2.xml", &sheet2),
+        (
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            &rels(&[
+                ("rId1", "table", "../tables/table1.xml"),
+                ("rId2", "drawing", "../drawings/drawing1.xml"),
+                ("rId3", "vmlDrawing", "../drawings/vmlDrawing1.xml"),
+                ("rId4", "comments", "../comments1.xml"),
+            ]),
+        ),
+        ("xl/tables/table1.xml", &table),
+        ("xl/comments1.xml", &comments),
+        ("xl/drawings/vmlDrawing1.xml", notes),
+        ("xl/drawings/drawing1.xml", &drawing),
+        (
+            "xl/drawings/_rels/drawing1.xml.rels",
+            &rels(&[("rId1", "chart", "../charts/chart1.xml")]),
+        ),
+        ("xl/charts/chart1.xml", &chart),
+        ("xl/styles.xml", &styles),
+    ]);
+    let file = dir.join(if cached { "rich.xlsx" } else { "uncached.xlsx" });
+    std::fs::write(&file, bytes).expect("xlsx");
+    file
+}
+
+#[test]
+fn inserted_rows_move_everything_that_names_cells_and_recalculate_it() {
+    let home = home();
+    let book = rich_workbook(home.path(), true);
+    let out = home.path().join("inserted.xlsx");
+    let (code, body) = edit(
+        home.path(),
+        &book,
+        &out,
+        &json!([
+            {"op": "insert_rows", "sheet": "Sheet1", "at": 2, "count": 2},
+            {"op": "set", "sheet": "Sheet1", "cell": "B4", "value": 10}
+        ]),
+    );
+    assert_eq!(code, 0, "{body}");
+    let (_, read) = run(home.path(), &["office", "read", path(&out)]);
+    let cell = |at: &str| read_cell(&read, 0, at);
+    // Shared formulas are written out per cell and computed for each.
+    assert_eq!(cell("C4")["formula"], "=B4*2");
+    assert_eq!(cell("C4")["value"], json!(20.0));
+    assert_eq!(cell("C6")["formula"], "=B6*2");
+    // The array formula moves whole and fills its range.
+    assert_eq!(cell("D4")["value"], json!(100.0));
+    assert_eq!(cell("D5")["value"], json!(20.0));
+    // A formula reading a name that names the changed cell is recalculated.
+    assert_eq!(cell("F4")["value"], json!(100.0));
+    // A name like a cell past the sheet's columns stays a name.
+    assert_eq!(cell("F5")["formula"], "=B5*Price1");
+    assert_eq!(cell("F5")["value"], json!(10.0));
+    // A table reference is kept as written and its stale value dropped, with a warning.
+    assert_eq!(cell("F6")["formula"], "=SUM(Table1[Amount])");
+    assert_eq!(cell("F6")["value"], Value::Null);
+    assert!(body["warnings"].to_string().contains("Sheet1!F6"), "{body}");
+    assert_eq!(cell("B8")["value"], json!(15.0));
+    assert_eq!(read_cell(&read, 1, "A1")["formula"], "=Sheet1!B6+Sheet1!B8");
+    assert_eq!(read_cell(&read, 1, "A1")["value"], json!(18.0));
+    let sheet = member(&out, "xl/worksheets/sheet1.xml");
+    for moved in [
+        "<autoFilter ref=\"A1:C6\"/>",
+        "<conditionalFormatting sqref=\"B4:B6\">",
+        "<formula>B4&gt;$B$8</formula>",
+        "sqref=\"A4:A6\"><formula1>$A$4:$A$6</formula1>",
+        "<xm:sqref>B4:B6</xm:sqref>",
+        "topLeftCell=\"A5\"",
+        "activeCell=\"B6\"",
+        "<f t=\"array\" ref=\"D4:D6\">B4:B6*10</f>",
+    ] {
+        assert!(sheet.contains(moved), "{moved} in {sheet}");
+    }
+    let table = member(&out, "xl/tables/table1.xml");
+    assert!(
+        table.contains("ref=\"A1:C6\"><autoFilter ref=\"A1:C6\"/>"),
+        "{table}"
+    );
+    assert!(member(&out, "xl/comments1.xml").contains("ref=\"B6\""));
+    let notes = member(&out, "xl/drawings/vmlDrawing1.xml");
+    assert!(notes.contains("<x:Row>5</x:Row>"), "{notes}");
+    assert!(
+        notes.contains("<x:Anchor>2, 15, 4, 10, 4, 15, 8, 4</x:Anchor>"),
+        "{notes}"
+    );
+    let chart = member(&out, "xl/charts/chart1.xml");
+    assert!(chart.contains("<c:f>Sheet1!$B$4:$B$6</c:f>"), "{chart}");
+    assert!(
+        chart.contains("<c:pt idx=\"0\"><c:v>10</c:v></c:pt>"),
+        "the cache shows the new value: {chart}"
+    );
+    assert!(
+        chart.contains("<c:v>b</c:v>"),
+        "categories get a cache: {chart}"
+    );
+    let names = member(&out, "xl/workbook.xml");
+    assert!(names.contains(">Sheet1!$A$1:$C$6</definedName>"), "{names}");
+    assert!(
+        names.contains("name=\"Rate\">Sheet1!$B$4</definedName>"),
+        "{names}"
+    );
+    assert!(
+        member(&out, "xl/worksheets/sheet2.xml").contains("<formula1>Sheet1!$A$4:$A$6</formula1>")
+    );
+}
+
+#[test]
+fn shared_and_array_formulas_keep_their_cells_consistent_under_edits() {
+    let home = home();
+    let book = rich_workbook(home.path(), true);
+    // Rows inserted inside an array formula would split it, which Excel refuses too.
+    let out = home.path().join("split.xlsx");
+    let (code, body) = edit(
+        home.path(),
+        &book,
+        &out,
+        &json!([{"op": "insert_rows", "sheet": "Sheet1", "at": 3}]),
+    );
+    assert_eq!(code, 1, "{body}");
+    assert!(
+        body["error"].as_str().expect("error").contains("D2:D4"),
+        "{body}"
+    );
+    assert!(!out.exists());
+    let (code, body) = edit(
+        home.path(),
+        &book,
+        &out,
+        &json!([{"op": "set", "sheet": "Sheet1", "cell": "D3", "value": 1}]),
+    );
+    assert_eq!(code, 1, "{body}");
+    // Writing over a shared formula's first cell leaves the others their formulas.
+    let (code, body) = edit(
+        home.path(),
+        &book,
+        &out,
+        &json!([
+            {"op": "set", "sheet": "Sheet1", "cell": "C2", "value": 7},
+            {"op": "set", "sheet": "Sheet1", "cell": "B3", "value": 4}
+        ]),
+    );
+    assert_eq!(code, 0, "{body}");
+    let (_, read) = run(home.path(), &["office", "read", path(&out)]);
+    assert_eq!(read_cell(&read, 0, "C2")["value"], json!(7.0));
+    assert_eq!(read_cell(&read, 0, "C3")["formula"], "=B3*2");
+    assert_eq!(read_cell(&read, 0, "C3")["value"], json!(8.0));
+    assert_eq!(read_cell(&read, 0, "D3")["value"], json!(40.0));
+}
+
+#[test]
+fn renamed_added_and_deleted_sheets_keep_names_views_validations_and_series() {
+    let home = home();
+    let book = rich_workbook(home.path(), true);
+    let out = home.path().join("renamed.xlsx");
+    let (code, body) = edit(
+        home.path(),
+        &book,
+        &out,
+        &json!([
+            {"op": "rename_sheet", "from": "Sheet1", "to": "Data 2024"},
+            {"op": "add_sheet", "name": "First", "at": 1},
+            {"op": "delete_columns", "sheet": "Data 2024", "at": "A"}
+        ]),
+    );
+    assert_eq!(code, 0, "{body}");
+    let workbook = member(&out, "xl/workbook.xml");
+    assert!(
+        workbook.contains("activeTab=\"2\""),
+        "the same sheet stays active: {workbook}"
+    );
+    assert!(
+        workbook.contains("localSheetId=\"1\" hidden=\"1\">'Data 2024'!$A$1:$B$4<"),
+        "{workbook}"
+    );
+    assert!(
+        workbook.contains("localSheetId=\"2\">Other!$A$1:$B$2<"),
+        "{workbook}"
+    );
+    let other = member(&out, "xl/worksheets/sheet2.xml");
+    assert!(
+        other.contains("<formula1>#REF!</formula1>"),
+        "the list's column is gone: {other}"
+    );
+    assert!(other.contains("'Data 2024'!A4+'Data 2024'!A6"), "{other}");
+    let chart = member(&out, "xl/charts/chart1.xml");
+    assert!(
+        chart.contains("<c:f>'Data 2024'!$A$2:$A$4</c:f>"),
+        "{chart}"
+    );
+    assert!(chart.contains("<c:f>#REF!</c:f>"), "{chart}");
+    assert!(body["warnings"].to_string().contains("#REF!"), "{body}");
+    let table = member(&out, "xl/tables/table1.xml");
+    assert!(
+        table.contains("<tableColumns count=\"2\"><tableColumn id=\"2\""),
+        "{table}"
+    );
+    // Renaming alone renames what names the sheet everywhere.
+    let renamed = home.path().join("renamed-only.xlsx");
+    let (code, body) = edit(
+        home.path(),
+        &book,
+        &renamed,
+        &json!([{"op": "rename_sheet", "from": "Sheet1", "to": "Data 2024"}]),
+    );
+    assert_eq!(code, 0, "{body}");
+    assert!(
+        member(&renamed, "xl/worksheets/sheet2.xml")
+            .contains("<formula1>'Data 2024'!$A$2:$A$4</formula1>")
+    );
+    assert!(member(&renamed, "xl/charts/chart1.xml").contains("<c:f>'Data 2024'!$B$2:$B$4</c:f>"));
+}
+
+#[test]
+fn new_cells_take_their_column_format() {
+    let home = home();
+    let book = rich_workbook(home.path(), true);
+    let out = home.path().join("formatted.xlsx");
+    let (code, body) = edit(
+        home.path(),
+        &book,
+        &out,
+        &json!([
+            {"op": "set", "sheet": "Sheet1", "cell": "E3", "value": 0.5},
+            {"op": "format", "sheet": "Sheet1", "range": "E5", "bold": true},
+            {"op": "set", "sheet": "Sheet1", "cell": "E5", "value": 0.25}
+        ]),
+    );
+    assert_eq!(code, 0, "{body}");
+    let (_, read) = run(home.path(), &["office", "read", path(&out)]);
+    assert_eq!(read_cell(&read, 0, "E3")["text"], "50.00%");
+    // Formatting a cell builds on the format it shows, its column's.
+    assert_eq!(read_cell(&read, 0, "E5")["text"], "25.00%");
+    assert_eq!(read_cell(&read, 0, "E5")["style"]["bold"], true);
+}
+
+#[test]
+fn values_are_stored_as_given_and_what_is_no_formula_is_refused() {
+    let home = home();
+    let book = create(
+        home.path(),
+        "xlsx",
+        &json!([
+            {"op": "set", "cell": "A1", "value": "=== Notes ==="},
+            {"op": "set_range", "start": "A2", "values": [["'=not a formula", "=A1"]]}
+        ]),
+    );
+    let (_, read) = run(home.path(), &["office", "read", path(&book)]);
+    assert_eq!(read_cell(&read, 0, "A1")["value"], "=== Notes ===");
+    assert_eq!(read_cell(&read, 0, "A1")["formula"], Value::Null);
+    assert_eq!(read_cell(&read, 0, "A2")["value"], "=not a formula");
+    assert_eq!(read_cell(&read, 0, "B2")["value"], "=== Notes ===");
+    let out = home.path().join("refused.xlsx");
+    for op in [
+        json!({"op": "set", "cell": "A3", "formula": "(A1+A2"}),
+        json!({"op": "set", "cell": "A3", "formula": "SUM(A1:A3"}),
+        json!({"op": "set_range", "start": "A3", "values": [["=1+"]]}),
+        json!({"op": "column_width", "columns": "B:ZZZZ", "width": 10}),
+        json!({"op": "row_height", "rows": "2000000", "height": 10}),
+    ] {
+        let (code, body) = edit(home.path(), &book, &out, &json!([op]));
+        assert_eq!(code, 1, "{op}: {body}");
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn numbers_show_rounded_half_away_from_zero() {
+    let home = home();
+    let book = create(
+        home.path(),
+        "xlsx",
+        &json!([
+            {"op": "set_range", "values": [[0.5, 2.5, 1234.5, 1.005, 2.675]]},
+            {"op": "format", "range": "A1:B1", "number_format": "0"},
+            {"op": "format", "range": "C1", "number_format": "$#,##0"},
+            {"op": "format", "range": "D1:E1", "number_format": "0.00"}
+        ]),
+    );
+    let (_, read) = run(home.path(), &["office", "read", path(&book)]);
+    let shown: Vec<Value> = ["A1", "B1", "C1", "D1", "E1"]
+        .iter()
+        .map(|at| read_cell(&read, 0, at)["text"].clone())
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            json!("1"),
+            json!("3"),
+            json!("$1,235"),
+            json!("1.01"),
+            json!("2.68")
+        ]
+    );
+}
+
+#[test]
+fn a_chart_without_cached_values_draws_its_cells() {
+    let home = home();
+    let book = rich_workbook(home.path(), false);
+    let (_, pages) = export(home.path(), &book);
+    // The value axis runs to the largest value, 3, in steps of 0.5.
+    assert!(pages[0].contains("2.5"), "{pages:?}");
+}
+
+#[test]
+fn deeply_nested_content_reads_and_exports_without_crashing() {
+    let home = home();
+    // Links in links, deeper than any stack would hold were they read by recursion.
+    let links = word_with(&format!(
+        "{HEAD}<w:document {W}><w:body><w:p>{}<w:r><w:t>linked</w:t></w:r>{}</w:p></w:body></w:document>",
+        "<w:hyperlink w:anchor=\"x\">".repeat(200_000),
+        "</w:hyperlink>".repeat(200_000)
+    ));
+    let file = home.path().join("links.docx");
+    std::fs::write(&file, links).expect("docx");
+    let (code, read) = run(home.path(), &["office", "read", path(&file)]);
+    assert_eq!(code, 0, "{read}");
+    assert_eq!(read["document"]["body"][0]["text"], "linked");
+    // Tables in tables: each cell's text is its own paragraphs', so the output grows with
+    // the nesting, not its square.
+    let depth = 600;
+    let mut body = String::from("<w:p><w:r><w:t>core</w:t></w:r></w:p>");
+    for level in 0..depth {
+        body = format!(
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>level {level}</w:t></w:r></w:p>{body}<w:p/></w:tc></w:tr></w:tbl>"
+        );
+    }
+    let nested = word_with(&format!(
+        "{HEAD}<w:document {W}><w:body>{body}<w:p/></w:body></w:document>"
+    ));
+    let file = home.path().join("nested.docx");
+    std::fs::write(&file, nested).expect("docx");
+    let (code, read) = run(home.path(), &["office", "read", path(&file)]);
+    assert!(code == 0 || code == 1, "{read}");
+    assert!(
+        read.to_string().len() < 2_000_000,
+        "{} bytes",
+        read.to_string().len()
+    );
+    // A conditional format whose formula takes a huge count.
+    let sheet = format!(
+        "{HEAD}<worksheet {X}><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData><conditionalFormatting sqref=\"A1\"><cfRule type=\"expression\" dxfId=\"0\" priority=\"1\"><formula>MID(\"abc\",2,1E300)=\"bc\"</formula></cfRule></conditionalFormatting></worksheet>"
+    );
+    let book = package(&[
+        (
+            "[Content_Types].xml",
+            &types(&[
+                ("xl/workbook.xml", "spreadsheetml.sheet.main+xml"),
+                ("xl/worksheets/sheet1.xml", "spreadsheetml.worksheet+xml"),
+            ]),
+        ),
+        (
+            "_rels/.rels",
+            &rels(&[("rId1", "officeDocument", "xl/workbook.xml")]),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            &rels(&[("rId1", "worksheet", "worksheets/sheet1.xml")]),
+        ),
+        (
+            "xl/workbook.xml",
+            &format!(
+                "{HEAD}<workbook {X}><sheets><sheet name=\"S\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+            ),
+        ),
+        ("xl/worksheets/sheet1.xml", &sheet),
+    ]);
+    let file = home.path().join("rule.xlsx");
+    std::fs::write(&file, book).expect("xlsx");
+    export(home.path(), &file);
+}
+
+/// A deck from `office create` with `slides` slides, each part passed through `change`,
+/// and `extra` members added.
+fn deck_with(
+    home: &Path,
+    slides: usize,
+    change: &dyn Fn(&str, &mut String),
+    extra: &[(&str, &str)],
+) -> PathBuf {
+    let ops: Vec<Value> = (0..slides)
+        .map(|i| json!({"op": "add_slide", "title": format!("Slide {}", i + 1)}))
+        .collect();
+    let created = create(home, "pptx", &Value::Array(ops));
+    let mut parts: Vec<(String, String)> = members(&created)
+        .into_iter()
+        .map(|(name, bytes)| (name, String::from_utf8(bytes).expect("UTF-8 part")))
+        .collect();
+    for (name, text) in &mut parts {
+        change(name, text);
+    }
+    parts.extend(
+        extra
+            .iter()
+            .map(|(n, t)| ((*n).to_owned(), (*t).to_owned())),
+    );
+    let list: Vec<(&str, &str)> = parts
+        .iter()
+        .map(|(n, t)| (n.as_str(), t.as_str()))
+        .collect();
+    let file = home.join("deck.pptx");
+    std::fs::write(&file, package(&list)).expect("pptx");
+    file
+}
+
+/// Adds `shapes` to the shape tree of the first slide.
+fn first_slide_with(shapes: &str) -> impl Fn(&str, &mut String) + '_ {
+    move |name, text| {
+        if name == "ppt/slides/slide1.xml" {
+            *text = text.replacen("</p:spTree>", &format!("{shapes}</p:spTree>"), 1);
+        }
+    }
+}
+
+#[test]
+fn slides_with_groups_nested_past_the_stack_fail_cleanly() {
+    let home = home();
+    let group = "<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"9\" name=\"G\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>";
+    let shapes = format!("{}{}", group.repeat(100_000), "</p:grpSp>".repeat(100_000));
+    let deck = deck_with(home.path(), 1, &first_slide_with(&shapes), &[]);
+    let (code, read) = run(home.path(), &["office", "read", path(&deck)]);
+    assert!(code == 0 || code == 1, "{read}");
+    let out = home.path().join("groups.pdf");
+    let (code, body) = run(
+        home.path(),
+        &["office", "export", path(&deck), "-o", path(&out)],
+    );
+    assert!(code == 0 || code == 1, "{body}");
+}
+
+#[test]
+fn deleting_a_slide_takes_the_links_to_it_and_copies_get_their_own_charts() {
+    let home = home();
+    let link = "<p:sp><p:nvSpPr><p:cNvPr id=\"20\" name=\"Link\"><a:hlinkClick r:id=\"rId90\" action=\"ppaction://hlinksldjump\"/></p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:rPr><a:hlinkClick r:id=\"rId90\" action=\"ppaction://hlinksldjump\"/></a:rPr><a:t>Go on</a:t></a:r></a:p></p:txBody></p:sp>";
+    let chart_frame = "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"21\" name=\"Chart\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"100\" cy=\"100\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"rId91\"/></a:graphicData></a:graphic></p:graphicFrame>";
+    let chart = format!(
+        "{HEAD}<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart/></c:chartSpace>"
+    );
+    let comments = format!(
+        "{HEAD}<p:cmLst xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>"
+    );
+    let shapes = format!("{link}{chart_frame}");
+    let add_shapes = first_slide_with(&shapes);
+    let change = |name: &str, text: &mut String| {
+        add_shapes(name, text);
+        if name == "ppt/slides/_rels/slide1.xml.rels" {
+            *text = text.replace(
+                "</Relationships>",
+                &format!("<Relationship Id=\"rId90\" Type=\"{REL}/slide\" Target=\"slide2.xml\"/><Relationship Id=\"rId91\" Type=\"{REL}/chart\" Target=\"../charts/chart1.xml\"/><Relationship Id=\"rId92\" Type=\"{REL}/comments\" Target=\"../comments/comment1.xml\"/></Relationships>"),
+            );
+        }
+        if name == "[Content_Types].xml" {
+            *text = text.replace("</Types>", "<Override PartName=\"/ppt/charts/chart1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.chart+xml\"/><Override PartName=\"/ppt/comments/comment1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.comments+xml\"/></Types>");
+        }
+    };
+    let deck = deck_with(
+        home.path(),
+        2,
+        &change,
+        &[
+            ("ppt/charts/chart1.xml", &chart),
+            ("ppt/comments/comment1.xml", &comments),
+        ],
+    );
+    let out = home.path().join("deleted.pptx");
+    let (code, body) = edit(
+        home.path(),
+        &deck,
+        &out,
+        &json!([{"op": "delete_slide", "slide": 2}]),
+    );
+    assert_eq!(code, 0, "{body}");
+    let rels = member(&out, "ppt/slides/_rels/slide1.xml.rels");
+    assert!(!rels.contains("slide2.xml"), "{rels}");
+    let slide = member(&out, "ppt/slides/slide1.xml");
+    assert!(!slide.contains("hlinkClick"), "{slide}");
+    assert!(slide.contains("Go on"));
+    let copied = home.path().join("copied.pptx");
+    let (code, body) = edit(
+        home.path(),
+        &deck,
+        &copied,
+        &json!([{"op": "duplicate_slide", "slide": 1}]),
+    );
+    assert_eq!(code, 0, "{body}");
+    let all = members(&copied);
+    let copy_rels =
+        String::from_utf8(all["ppt/slides/_rels/slide3.xml.rels"].clone()).expect("UTF-8");
+    assert!(
+        copy_rels.contains("Target=\"../charts/chart2.xml\""),
+        "{copy_rels}"
+    );
+    assert!(!copy_rels.contains("comments"), "{copy_rels}");
+    assert!(all.contains_key("ppt/charts/chart2.xml"));
+}
+
+#[test]
+fn rtf_sections_keep_their_own_headers() {
+    let home = home();
+    let file = home.path().join("sections.rtf");
+    std::fs::write(
+        &file,
+        "{\\rtf1\\ansi{\\fonttbl\\f0 Arial;}\\sectd{\\header First header\\par}Body one\\par\\sect\\sectd{\\header Second header\\par}Body two\\par}",
+    )
+    .expect("rtf");
+    let (_, pages) = export(home.path(), &file);
+    assert_eq!(pages.len(), 2, "{pages:?}");
+    assert!(
+        pages[0].contains("First header") && !pages[0].contains("Second header"),
+        "{pages:?}"
+    );
+    assert!(pages[1].contains("Second header"), "{pages:?}");
+}
+
+#[test]
+fn a_table_cell_always_ends_with_a_paragraph() {
+    let home = home();
+    let inner = "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl>";
+    let source = home.path().join("cells.docx");
+    std::fs::write(
+        &source,
+        word_with(&format!(
+            "{HEAD}<w:document {W}><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>outer</w:t></w:r></w:p>{inner}<w:p><w:r><w:t>after</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:body></w:document>"
+        )),
+    )
+    .expect("docx");
+    for (name, op) in [
+        (
+            "deleted.docx",
+            json!({"op": "delete", "at": "body/0/r0/c0/2"}),
+        ),
+        (
+            "set.docx",
+            json!({"op": "set_cell", "at": "body/0", "row": 0, "column": 0, "text": "new"}),
+        ),
+        (
+            "text.docx",
+            json!({"op": "set_text", "at": "body/0/r0/c0", "text": "new"}),
+        ),
+    ] {
+        let out = home.path().join(name);
+        let (code, body) = edit(home.path(), &source, &out, &json!([op]));
+        assert_eq!(code, 0, "{body}");
+        let document = member(&out, "word/document.xml");
+        assert!(!document.contains("</w:tbl></w:tc>"), "{name}: {document}");
+    }
+}
+
+#[test]
+fn macro_files_read_and_export_and_refuse_edits() {
+    let home = home();
+    let book = create(
+        home.path(),
+        "xlsx",
+        &json!([{"op": "set", "cell": "A1", "value": 3}]),
+    );
+    let mut parts: Vec<(String, String)> = members(&book)
+        .into_iter()
+        .map(|(n, b)| (n, String::from_utf8(b).expect("UTF-8")))
+        .collect();
+    for (name, text) in &mut parts {
+        if name == "[Content_Types].xml" {
+            *text = text.replace(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+                "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+            );
+        }
+    }
+    let list: Vec<(&str, &str)> = parts
+        .iter()
+        .map(|(n, t)| (n.as_str(), t.as_str()))
+        .collect();
+    let file = home.path().join("macros.xlsm");
+    std::fs::write(&file, package(&list)).expect("xlsm");
+    let (code, read) = run(home.path(), &["office", "read", path(&file)]);
+    assert_eq!(code, 0, "{read}");
+    assert_eq!(read["format"], "xlsm");
+    export(home.path(), &file);
+    let out = home.path().join("edited.xlsm");
+    let (code, body) = edit(
+        home.path(),
+        &file,
+        &out,
+        &json!([{"op": "set", "cell": "A1", "value": 4}]),
+    );
+    assert_eq!(code, 1, "{body}");
+    assert!(
+        body["error"].as_str().expect("error").contains("macros"),
+        "{body}"
+    );
+}
+
+#[test]
+fn an_edit_removes_the_signatures_it_breaks() {
+    let home = home();
+    let document = format!(
+        "{HEAD}<w:document {W}><w:body><w:p><w:r><w:t>Signed</w:t></w:r></w:p></w:body></w:document>"
+    );
+    let signatures =
+        "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature";
+    let root = format!(
+        "{HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{REL}/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"{signatures}/origin\" Target=\"_xmlsignatures/origin.sigs\"/></Relationships>"
+    );
+    let origin = format!(
+        "{HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{signatures}/signature\" Target=\"sig1.xml\"/></Relationships>"
+    );
+    let source = home.path().join("signed.docx");
+    std::fs::write(
+        &source,
+        package(&[
+            (
+                "[Content_Types].xml",
+                &types(&[("word/document.xml", "wordprocessingml.document.main+xml")]),
+            ),
+            ("_rels/.rels", &root),
+            ("word/document.xml", &document),
+            ("_xmlsignatures/origin.sigs", ""),
+            ("_xmlsignatures/_rels/origin.sigs.rels", &origin),
+            (
+                "_xmlsignatures/sig1.xml",
+                "<Signature xmlns=\"http://www.w3.org/2000/09/xmldsig#\"/>",
+            ),
+        ]),
+    )
+    .expect("docx");
+    let out = home.path().join("unsigned.docx");
+    let (code, body) = edit(
+        home.path(),
+        &source,
+        &out,
+        &json!([{"op": "set_text", "at": "body/0", "text": "Changed"}]),
+    );
+    assert_eq!(code, 0, "{body}");
+    assert!(
+        body["warnings"].to_string().contains("signatures"),
+        "{body}"
+    );
+    let all = members(&out);
+    assert!(
+        all.keys().all(|name| !name.starts_with("_xmlsignatures")),
+        "{:?}",
+        all.keys()
+    );
+    assert!(!member(&out, "_rels/.rels").contains("digital-signature"));
+}
+
+#[test]
+fn words_in_text_boxes_are_read() {
+    let home = home();
+    let source = home.path().join("boxes.docx");
+    std::fs::write(
+        &source,
+        word_with(&format!(
+            "{HEAD}<w:document {W} xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><w:body><w:p><w:r><w:t>Before</w:t></w:r><w:r><w:drawing><wp:anchor><wp:extent cx=\"100\" cy=\"100\"/><wp:docPr id=\"1\" name=\"Box\"/><a:graphic><a:graphicData uri=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\"><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>boxed words</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p></w:body></w:document>"
+        )),
+    )
+    .expect("docx");
+    let (code, read) = run(home.path(), &["office", "read", path(&source)]);
+    assert_eq!(code, 0, "{read}");
+    assert_eq!(
+        read["document"]["body"][0]["text_boxes"],
+        json!(["boxed words"])
+    );
+}
+
+#[test]
+fn a_rewritten_utf16_part_says_it_is_utf8() {
+    let home = home();
+    let book = create(
+        home.path(),
+        "xlsx",
+        &json!([{"op": "set", "cell": "A1", "value": 1}]),
+    );
+    let mut all = members(&book);
+    let sheet = String::from_utf8(all["xl/worksheets/sheet1.xml"].clone())
+        .expect("UTF-8")
+        .replacen("encoding=\"UTF-8\"", "encoding=\"UTF-16\"", 1);
+    let mut utf16 = vec![0xFF, 0xFE];
+    utf16.extend(sheet.encode_utf16().flat_map(u16::to_le_bytes));
+    all.insert("xl/worksheets/sheet1.xml".into(), utf16);
+    let list: Vec<(&str, &[u8])> = all
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    let source = home.path().join("utf16.xlsx");
+    std::fs::write(&source, package_bytes(&list)).expect("xlsx");
+    let out = home.path().join("rewritten.xlsx");
+    let (code, body) = edit(
+        home.path(),
+        &source,
+        &out,
+        &json!([{"op": "set", "cell": "A1", "value": 2}]),
+    );
+    assert_eq!(code, 0, "{body}");
+    let written = member(&out, "xl/worksheets/sheet1.xml");
+    assert!(
+        written.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\""),
+        "{written}"
+    );
+}
+
+#[test]
+fn repeats_past_memory_are_refused_before_they_are_written_out() {
+    let home = home();
+    let file = open_document(
+        home.path(),
+        "spaces.odt",
+        "text",
+        "<text:p>a<text:s text:c=\"999999999999999\"/>b</text:p>",
+    );
+    let out = home.path().join("spaces.pdf");
+    let (code, body) = run(
+        home.path(),
+        &["office", "export", path(&file), "-o", path(&out)],
+    );
+    assert_eq!(code, 1, "{body}");
+    assert!(!out.exists());
 }

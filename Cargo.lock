@@ -1769,6 +1769,7 @@ dependencies = [
  "goat-common",
  "goat-fixtures",
  "libc",
+ "miniz_oxide 0.8.9",
  "pdf-compose",
  "pdf-edit",
  "pdf-forms",
