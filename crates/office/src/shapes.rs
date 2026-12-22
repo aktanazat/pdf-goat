@@ -123,7 +123,12 @@ fn shape_in(
     parents: &Parents<'_>,
     map: Map,
 ) -> Vec<Item> {
-    if pdf_host::stack::check().is_err() || hidden(xml, node) {
+    if pdf_host::stack::check().is_err() {
+        ctx.warnings
+            .note("shapes grouped deeper than the stack holds are not drawn");
+        return Vec::new();
+    }
+    if hidden(xml, node) {
         return Vec::new();
     }
     match xml.local(node) {

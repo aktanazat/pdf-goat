@@ -142,9 +142,14 @@ fn office_edit(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, Go
     let data = std::fs::read(&source).map_err(|error| GoatError::os(&error, &source))?;
     let document = Document::open(data)?;
     if document.format != document.kind.name() {
+        let why = if document.format.ends_with('m') {
+            ", which holds macros pdf-goat does not keep in step with an edit"
+        } else {
+            ""
+        };
         return fail(format!(
-            "office edit changes .docx, .xlsx, and .pptx files; this is an .{} file, which \
-             office export and office read take",
+            "office edit changes .docx, .xlsx, and .pptx files; this is an .{} file{why}; \
+             office export and office read take it",
             document.format
         ));
     }
@@ -279,8 +284,9 @@ pub struct Document {
     pub kind: Kind,
     /// The main part: `word/document.xml`, `xl/workbook.xml`, or `ppt/presentation.xml`.
     pub main: String,
-    /// The file's own format: `docx`, `xlsx`, `pptx`, or `odt`, `ods`, `odp`, `rtf` for
-    /// files read through their Office Open XML counterpart.
+    /// The file's own format: `docx`, `xlsx`, `pptx`; `docm`, `xlsm`, `pptm` for files
+    /// with macros; or `odt`, `ods`, `odp`, `rtf` for files read through their Office
+    /// Open XML counterpart.
     pub format: &'static str,
     /// What reading an OpenDocument or RTF file could not carry over.
     pub conversion: Warnings,
@@ -323,22 +329,29 @@ impl Document {
             return fail("the package names no main document part");
         };
         let content = package.content_type(&main).unwrap_or_default();
-        let kind = if content.contains("wordprocessingml") {
+        // Documents, templates, and shows, with or without macros.
+        let kind = if content.contains("wordprocessingml") || content.contains("ms-word.") {
             Kind::Word
-        } else if content.contains("spreadsheetml") {
+        } else if content.contains("spreadsheetml") || content.contains("ms-excel.") {
             Kind::Excel
-        } else if content.contains("presentationml") {
+        } else if content.contains("presentationml") || content.contains("ms-powerpoint.") {
             Kind::PowerPoint
         } else {
             return fail(format!(
                 "the main part has content type {content:?}, not a Word, Excel, or PowerPoint document"
             ));
         };
+        let format = match (kind, content.contains("macroEnabled")) {
+            (Kind::Word, true) => "docm",
+            (Kind::Excel, true) => "xlsm",
+            (Kind::PowerPoint, true) => "pptm",
+            (kind, false) => kind.name(),
+        };
         Ok(Document {
             package,
             kind,
             main,
-            format: kind.name(),
+            format,
             conversion: Warnings::default(),
         })
     }

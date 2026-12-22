@@ -6,6 +6,8 @@
 //! table `body/5`, `header1/0` the first block of the part `header1.xml`, `footnote2/0`
 //! and `comment4/0` the first block of footnote 2 and comment 4.
 
+use std::rc::Rc;
+
 use goat_common::GoatError;
 use serde_json::{Map, Value, json};
 
@@ -99,10 +101,18 @@ pub fn paragraph_text(xml: &Xml, p: NodeId) -> String {
 }
 
 fn collect_text(xml: &Xml, node: NodeId, out: &mut String, in_code: &mut usize) {
-    for child in xml.children(node) {
+    // Depth first without recursion: elements nest without limit in a file.
+    let mut pending: Vec<NodeId> = xml.children(node).collect();
+    pending.reverse();
+    let descend = |pending: &mut Vec<NodeId>, node: NodeId| {
+        let start = pending.len();
+        pending.extend(xml.children(node));
+        pending[start..].reverse();
+    };
+    while let Some(child) = pending.pop() {
         if xml.ns(child) == Ns::Mc && xml.local(child) == "AlternateContent" {
             if let Some(fallback) = xml.children(child).find(|&c| xml.local(c) == "Fallback") {
-                collect_text(xml, fallback, out, in_code);
+                descend(&mut pending, fallback);
             }
             continue;
         }
@@ -143,9 +153,35 @@ fn collect_text(xml: &Xml, node: NodeId, out: &mut String, in_code: &mut usize) 
                 }
             }
             "instrText" | "delText" => {}
-            _ => collect_text(xml, child, out, in_code),
+            _ => descend(&mut pending, child),
         }
     }
+}
+
+/// The text boxes a paragraph anchors, each its content element: those of a drawing's
+/// current form, not the older copy kept for other programs.
+fn text_boxes(xml: &Xml, p: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut pending: Vec<NodeId> = xml.children(p).collect();
+    pending.reverse();
+    while let Some(node) = pending.pop() {
+        if xml.local(node) == "txbxContent" {
+            out.push(node);
+            continue;
+        }
+        let children: Vec<NodeId> =
+            if xml.ns(node) == Ns::Mc && xml.local(node) == "AlternateContent" {
+                xml.children(node)
+                    .find(|&c| xml.local(c) == "Choice")
+                    .or_else(|| xml.children(node).find(|&c| xml.local(c) == "Fallback"))
+                    .into_iter()
+                    .collect()
+            } else {
+                xml.children(node).collect()
+            };
+        pending.extend(children.into_iter().rev());
+    }
+    out
 }
 
 fn color_hex(color: &Option<WordColor>) -> Option<String> {
@@ -219,7 +255,12 @@ struct Reader<'d, 'p> {
 }
 
 impl Reader<'_, '_> {
-    fn blocks(&self, container: NodeId, prefix: &str) -> Vec<Value> {
+    /// The blocks of a container; tables in tables and text boxes nest as deep as the
+    /// stack holds.
+    fn blocks(&self, container: NodeId, prefix: &str) -> Result<Vec<Value>, GoatError> {
+        if pdf_host::stack::check().is_err() {
+            return fail("the document nests tables or text boxes deeper than the stack holds");
+        }
         blocks(self.xml, container)
             .into_iter()
             .enumerate()
@@ -234,7 +275,7 @@ impl Reader<'_, '_> {
             .collect()
     }
 
-    fn paragraph(&self, p: NodeId, at: &str) -> Value {
+    fn paragraph(&self, p: NodeId, at: &str) -> Result<Value, GoatError> {
         let xml = self.xml;
         let doc = self.doc;
         let ppr = xml.child(p, Ns::W, "pPr");
@@ -294,17 +335,37 @@ impl Reader<'_, '_> {
             out.insert("outline_level".into(), level.into());
         }
         let mut runs = Vec::new();
-        self.runs(p, &base, None, &mut runs);
+        self.runs(p, &base, &mut runs);
         out.insert("runs".into(), Value::Array(runs));
-        Value::Object(out)
+        // Words in text boxes the paragraph anchors.
+        let mut boxes = Vec::new();
+        for (index, content) in text_boxes(xml, p).into_iter().enumerate() {
+            let blocks = self.blocks(content, &format!("{at}/box{index}"))?;
+            boxes.push(Value::from(joined_text(&blocks)));
+        }
+        if !boxes.is_empty() {
+            out.insert("text_boxes".into(), Value::Array(boxes));
+        }
+        Ok(Value::Object(out))
     }
 
-    fn runs(&self, node: NodeId, base: &RunProps, link: Option<&str>, out: &mut Vec<Value>) {
+    /// The runs of a paragraph, each with its formatting and the link it is in; walked
+    /// without recursion, as links and other wrappers nest without limit in a file.
+    fn runs(&self, node: NodeId, base: &RunProps, out: &mut Vec<Value>) {
         let xml = self.xml;
-        for child in xml.children(node) {
+        let mut pending: Vec<(NodeId, Option<Rc<str>>)> =
+            xml.children(node).map(|c| (c, None)).collect();
+        pending.reverse();
+        while let Some((child, link)) = pending.pop() {
+            let link = link.as_deref();
             if xml.ns(child) != Ns::W {
                 continue;
             }
+            let inside = |pending: &mut Vec<(NodeId, Option<Rc<str>>)>, link: Option<Rc<str>>| {
+                let start = pending.len();
+                pending.extend(xml.children(child).map(|c| (c, link.clone())));
+                pending[start..].reverse();
+            };
             match xml.local(child) {
                 "r" => {
                     let mut props = base.clone();
@@ -356,19 +417,23 @@ impl Reader<'_, '_> {
                     out.push(Value::Object(entry));
                 }
                 "hyperlink" => {
-                    let target = xml
+                    let target: Option<Rc<str>> = xml
                         .attr(child, Ns::R, "id")
-                        .and_then(|id| self.rels.get(&id).map(|r| r.target.clone()))
-                        .or_else(|| xml.attr_any(child, "anchor").map(|a| format!("#{a}")));
-                    self.runs(child, base, target.as_deref().or(link), out);
+                        .and_then(|id| self.rels.get(&id).map(|r| Rc::from(r.target.as_str())))
+                        .or_else(|| {
+                            xml.attr_any(child, "anchor")
+                                .map(|a| Rc::from(format!("#{a}")))
+                        })
+                        .or_else(|| link.map(Rc::from));
+                    inside(&mut pending, target);
                 }
                 "del" | "moveFrom" | "pPr" => {}
-                _ => self.runs(child, base, link, out),
+                _ => inside(&mut pending, link.map(Rc::from)),
             }
         }
     }
 
-    fn table(&self, tbl: NodeId, at: &str) -> Value {
+    fn table(&self, tbl: NodeId, at: &str) -> Result<Value, GoatError> {
         let xml = self.xml;
         let style = xml
             .child(tbl, Ns::W, "tblPr")
@@ -382,7 +447,7 @@ impl Reader<'_, '_> {
                 let cells: Vec<Value> = cells(xml, tr)
                     .into_iter()
                     .enumerate()
-                    .map(|(c, tc)| {
+                    .map(|(c, tc)| -> Result<Value, GoatError> {
                         let cell_at = format!("{at}/r{r}/c{c}");
                         let pr = xml.child(tc, Ns::W, "tcPr");
                         let span = pr
@@ -394,12 +459,8 @@ impl Reader<'_, '_> {
                             xml.attr_any(m, "val")
                                 .map_or_else(|| "continue".to_owned(), |v| v.into_owned())
                         });
-                        let blocks = self.blocks(tc, &cell_at);
-                        let text = blocks
-                            .iter()
-                            .filter_map(|b| b.get("text").and_then(Value::as_str))
-                            .collect::<Vec<_>>()
-                            .join("\n");
+                        let blocks = self.blocks(tc, &cell_at)?;
+                        let text = joined_text(&blocks);
                         let mut cell = Map::new();
                         cell.insert("at".into(), cell_at.into());
                         cell.insert("text".into(), text.into());
@@ -410,12 +471,12 @@ impl Reader<'_, '_> {
                             cell.insert("vertical_merge".into(), merge.into());
                         }
                         cell.insert("blocks".into(), Value::Array(blocks));
-                        Value::Object(cell)
+                        Ok(Value::Object(cell))
                     })
-                    .collect();
-                Value::Array(cells)
+                    .collect::<Result<_, _>>()?;
+                Ok(Value::Array(cells))
             })
-            .collect();
+            .collect::<Result<_, GoatError>>()?;
         let mut out = Map::new();
         out.insert("at".into(), at.into());
         out.insert("type".into(), "table".into());
@@ -423,8 +484,20 @@ impl Reader<'_, '_> {
             out.insert("style".into(), style.into());
         }
         out.insert("rows".into(), Value::Array(rows));
-        Value::Object(out)
+        Ok(Value::Object(out))
     }
+}
+
+/// The text of a container's paragraphs, one per line. Tables inside it are left to
+/// their own `text`: joining theirs too would repeat each nested table's words once per
+/// level around it.
+fn joined_text(blocks: &[Value]) -> String {
+    blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("paragraph"))
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn pt(px: f32) -> Value {
@@ -454,7 +527,7 @@ pub fn read(package: &Package, main: &str, select: Option<&str>) -> Result<Value
                 (Ok(from), Ok(to)) => (from, to),
                 _ => return fail(format!("no blocks {select}: give body/FIRST..LAST")),
             };
-            let all = reader.blocks(body, "body");
+            let all = reader.blocks(body, "body")?;
             let picked: Vec<Value> = all
                 .into_iter()
                 .skip(from)
@@ -467,9 +540,9 @@ pub fn read(package: &Package, main: &str, select: Option<&str>) -> Result<Value
             return fail(format!("the document has no block {select}"));
         };
         let value = match xml.local(node) {
-            "tbl" => reader.table(node, select),
-            "tc" => Value::Array(reader.blocks(node, select)),
-            _ => reader.paragraph(node, select),
+            "tbl" => reader.table(node, select)?,
+            "tc" => Value::Array(reader.blocks(node, select)?),
+            _ => reader.paragraph(node, select)?,
         };
         return Ok(json!({ "body": [value] }));
     }
@@ -509,7 +582,7 @@ pub fn read(package: &Package, main: &str, select: Option<&str>) -> Result<Value
         out.insert("sections".into(), Value::Array(sections));
     }
     if select.is_none() {
-        out.insert("body".into(), Value::Array(reader.blocks(body, "body")));
+        out.insert("body".into(), Value::Array(reader.blocks(body, "body")?));
     }
     // Headers and footers.
     for (key, kind) in [("headers", "header"), ("footers", "footer")] {
@@ -528,7 +601,7 @@ pub fn read(package: &Package, main: &str, select: Option<&str>) -> Result<Value
                 xml: &part_xml,
                 rels: &part_rels,
             };
-            let entry = json!({ "name": name, "part": rel.target, "blocks": part_reader.blocks(part_xml.root(), &name) });
+            let entry = json!({ "name": name, "part": rel.target, "blocks": part_reader.blocks(part_xml.root(), &name)? });
             if let Some(list) = out
                 .entry(key)
                 .or_insert_with(|| Value::Array(Vec::new()))
@@ -566,7 +639,9 @@ pub fn read(package: &Package, main: &str, select: Option<&str>) -> Result<Value
             if !(wanted(key) || select == Some(name.as_str())) {
                 continue;
             }
-            list.push(json!({ "id": id, "name": name, "blocks": note_reader.blocks(note, &name) }));
+            list.push(
+                json!({ "id": id, "name": name, "blocks": note_reader.blocks(note, &name)? }),
+            );
         }
         if !list.is_empty() {
             out.insert(key.into(), Value::Array(list));
@@ -606,12 +681,8 @@ pub fn read(package: &Package, main: &str, select: Option<&str>) -> Result<Value
             if !(wanted("comments") || select == Some(name.as_str())) {
                 continue;
             }
-            let blocks = comment_reader.blocks(comment, &name);
-            let text = blocks
-                .iter()
-                .filter_map(|b| b.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let blocks = comment_reader.blocks(comment, &name)?;
+            let text = joined_text(&blocks);
             list.push(json!({
                 "id": id,
                 "author": comments_xml.attr_any(comment, "author").map(|a| a.into_owned()),

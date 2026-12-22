@@ -167,7 +167,21 @@ impl Usage {
         }
     }
 
-    fn visit(&mut self, item: &Item, image_text: &[Vec<svg::Glyph>]) {
+    /// Notes what `items`, and the items of every group among them however deeply
+    /// nested, use; walked without recursion, as groups nest without limit in a file.
+    fn visit(&mut self, items: &[Item], image_text: &[Vec<svg::Glyph>]) {
+        let mut pending: Vec<&Item> = items.iter().rev().collect();
+        while let Some(item) = pending.pop() {
+            if let Item::Group(group) = item {
+                self.alpha(group.alpha);
+                pending.extend(group.items.iter().rev());
+            } else {
+                self.visit_one(item, image_text);
+            }
+        }
+    }
+
+    fn visit_one(&mut self, item: &Item, image_text: &[Vec<svg::Glyph>]) {
         match item {
             Item::Text {
                 face,
@@ -216,12 +230,6 @@ impl Usage {
                     self.alpha(stroke.color.a);
                 }
             }
-            Item::Group(group) => {
-                self.alpha(group.alpha);
-                for item in &group.items {
-                    self.visit(item, image_text);
-                }
-            }
             _ => {}
         }
     }
@@ -229,14 +237,16 @@ impl Usage {
 
 /// Where the anchors, bookmarks, and links of a page are, in page coordinates: those of a
 /// group moved by its position when the group is not turned or scaled.
-fn marks<'i>(items: &'i [Item], dx: f32, dy: f32, out: &mut Vec<(f32, f32, &'i Item)>) {
-    for item in items {
+fn marks<'i>(items: &'i [Item], out: &mut Vec<(f32, f32, &'i Item)>) {
+    let mut pending: Vec<(f32, f32, &Item)> = items.iter().rev().map(|i| (0.0, 0.0, i)).collect();
+    while let Some((dx, dy, item)) = pending.pop() {
         match item {
             Item::Anchor { .. } | Item::Bookmark { .. } | Item::Link { .. } => {
                 out.push((dx, dy, item));
             }
             Item::Group(group) if group.transform.is_identity() => {
-                marks(&group.items, dx + group.x, dy + group.y, out);
+                let (x, y) = (dx + group.x, dy + group.y);
+                pending.extend(group.items.iter().rev().map(|i| (x, y, i)));
             }
             _ => {}
         }
@@ -259,9 +269,7 @@ pub fn write(
         if page.background.visible() {
             usage.alpha(page.background.a);
         }
-        for item in &page.items {
-            usage.visit(item, &image_text);
-        }
+        usage.visit(&page.items, &image_text);
     }
     let mut doc = Document::new();
     let page_refs: Vec<ObjRef> = pages.iter().map(|_| doc.reserve()).collect();
@@ -270,7 +278,7 @@ pub fn write(
     let mut page_marks = Vec::with_capacity(pages.len());
     for (index, page) in pages.iter().enumerate() {
         let mut found = Vec::new();
-        marks(&page.items, 0.0, 0.0, &mut found);
+        marks(&page.items, &mut found);
         let destination = |x: f32, y: f32| Destination {
             page: index,
             x: x * 0.75,
@@ -363,16 +371,9 @@ pub fn write(
         }
         let _ = writeln!(stream, "q 0.75 0 0 -0.75 0 {} cm", page.height * 0.75);
         // Drawings behind the text first, then everything else in order.
-        for item in &page.items {
-            if matches!(item, Item::Group(group) if group.behind) {
-                painter.paint(&mut stream, item);
-            }
-        }
-        for item in &page.items {
-            if !matches!(item, Item::Group(group) if group.behind) {
-                painter.paint(&mut stream, item);
-            }
-        }
+        let behind = |item: &&Item| matches!(item, Item::Group(group) if group.behind);
+        painter.paint(&mut stream, page.items.iter().filter(behind));
+        painter.paint(&mut stream, page.items.iter().filter(|item| !behind(item)));
         stream.push_str("Q\n");
         let mut annotations = Vec::new();
         for (x, y, w, h, target) in &page_marks[index] {
@@ -654,18 +655,29 @@ fn stroke_state(out: &mut String, stroke: &Stroke, alphas: &BTreeMap<u32, usize>
 }
 
 impl Painter<'_> {
-    fn paint(&self, out: &mut String, item: &Item) {
-        match item {
-            Item::Group(group) => self.group(out, group),
-            Item::Path { x, y, shape } => self.path(out, *x, *y, shape),
-            _ => paint(out, item, self.fonts, self.alphas, self.image_text),
+    /// Paints `items` in order, each group's items inside its saved state; walked without
+    /// recursion, as groups nest without limit in a file.
+    fn paint<'i>(&self, out: &mut String, items: impl DoubleEndedIterator<Item = &'i Item>) {
+        // `None` closes the group opened before its items.
+        let mut pending: Vec<Option<&Item>> = items.rev().map(Some).collect();
+        while let Some(step) = pending.pop() {
+            match step {
+                None => out.push_str("Q\n"),
+                Some(Item::Group(group)) => {
+                    if group.alpha <= 0.0 {
+                        continue;
+                    }
+                    self.open_group(out, group);
+                    pending.push(None);
+                    pending.extend(group.items.iter().rev().map(Some));
+                }
+                Some(Item::Path { x, y, shape }) => self.path(out, *x, *y, shape),
+                Some(item) => paint(out, item, self.fonts, self.alphas, self.image_text),
+            }
         }
     }
 
-    fn group(&self, out: &mut String, group: &Group) {
-        if group.alpha <= 0.0 {
-            return;
-        }
+    fn open_group(&self, out: &mut String, group: &Group) {
         out.push_str("q\n");
         let _ = writeln!(out, "1 0 0 1 {} {} cm", group.x, group.y);
         if !group.transform.is_identity() {
@@ -679,10 +691,6 @@ impl Painter<'_> {
         if let Some(id) = self.alphas.get(&group.alpha.to_bits()) {
             let _ = writeln!(out, "/A{id} gs");
         }
-        for item in &group.items {
-            self.paint(out, item);
-        }
-        out.push_str("Q\n");
     }
 
     fn path(&self, out: &mut String, x: f32, y: f32, shape: &Shape) {

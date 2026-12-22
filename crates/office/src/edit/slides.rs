@@ -33,10 +33,9 @@ const NOTES_MASTER_TYPE: &str =
 const THEME_TYPE: &str = "application/vnd.openxmlformats-officedocument.theme+xml";
 const EMU_PER_PT: f64 = 12700.0;
 
-/// The slides in show order: their `sldId` element, relationship id, and part.
+/// The slides in show order: their `sldId` element and part.
 struct SlideRef {
     node: NodeId,
-    rid: String,
     part: String,
 }
 
@@ -49,9 +48,9 @@ fn slides(edits: &mut Edits<'_>, main: &str) -> Result<Vec<SlideRef>, GoatError>
     Ok(xml
         .children(list)
         .filter_map(|node| {
-            let rid = xml.attr(node, Ns::R, "id")?.into_owned();
+            let rid = xml.attr(node, Ns::R, "id")?;
             let part = rels.get(&rid)?.target.clone();
-            Some(SlideRef { node, rid, part })
+            Some(SlideRef { node, part })
         })
         .collect())
 }
@@ -580,42 +579,25 @@ pub fn apply(
                 .ok_or_else(|| op.error("the slide names no layout"))?;
             let at = op.opt_usize("at")?.or(Some(index + 2));
             let part = new_slide_part(edits, main, xml, &layout, at)?;
-            // The copy keeps the source's pictures, charts, and links under the same ids.
-            let source_rels_xml = super::rels_name(&source.part);
-            if edits.exists(&source_rels_xml) {
-                let original = edits.read(&source_rels_xml)?.serialize();
-                let mut copy = Xml::parse(original).map_err(|e| op.error(e))?;
-                let root = copy.root();
-                let notes: Vec<NodeId> = copy
-                    .children(root)
-                    .filter(|&n| {
-                        copy.attr(n, Ns::None, "Type")
-                            .is_some_and(|t| crate::package::rel_kind_is(&t, "notesSlide"))
-                    })
-                    .collect();
-                for node in notes {
-                    copy.detach(node);
+            // The copy keeps the source's pictures and links under the same ids, gets
+            // charts of its own to edit apart from the source's, and leaves the source's
+            // notes and comments behind.
+            let rels = edits.rels(&source.part)?;
+            let mut targets = std::collections::HashMap::new();
+            let mut copied = std::collections::HashMap::new();
+            for rel in rels.list.iter().filter(|r| !r.external) {
+                if crate::package::rel_kind_is(&rel.kind, "chart")
+                    || crate::package::rel_kind_is(&rel.kind, "chartEx")
+                {
+                    let copy = copy_part(edits, &rel.target, &mut copied)?;
+                    targets.insert(rel.id.clone(), Some(copy));
+                } else if crate::package::rel_kind_is(&rel.kind, "notesSlide")
+                    || crate::package::rel_kind_is(&rel.kind, "comments")
+                {
+                    targets.insert(rel.id.clone(), None);
                 }
-                let name = super::rels_name(&part);
-                edits.add_xml(
-                    &name,
-                    copy,
-                    "application/vnd.openxmlformats-package.relationships+xml",
-                )?;
-                edits.write("[Content_Types].xml").map(|types| {
-                    // Relationship parts take the rels default, not an override.
-                    let target = format!("/{name}");
-                    let overrides: Vec<NodeId> = types
-                        .children(types.root())
-                        .filter(|&n| {
-                            types.attr(n, Ns::None, "PartName").as_deref() == Some(target.as_str())
-                        })
-                        .collect();
-                    for node in overrides {
-                        types.detach(node);
-                    }
-                })?;
             }
+            copy_rels(edits, &source.part, &part, &targets)?;
             Ok(())
         }
         "delete_slide" => {
@@ -625,12 +607,64 @@ pub fn apply(
                 return op.fail("a deck must keep at least one slide");
             }
             let rels = edits.rels(&slide.part)?;
+            let slide_id = edits
+                .read(main)?
+                .attr(slide.node, Ns::None, "id")
+                .map(|id| id.into_owned());
             edits.write(main)?.detach(slide.node);
-            edits.remove_rel(main, &slide.rid)?;
             if let Some(notes) = rels.by_kind("notesSlide").map(|r| r.target.clone()) {
                 edits.remove(&notes)?;
             }
-            edits.remove(&slide.part)
+            edits.remove(&slide.part)?;
+            // Links to the slide from other slides, custom shows, and sections go with it.
+            let mut holders: Vec<String> =
+                slides(edits, main)?.into_iter().map(|s| s.part).collect();
+            holders.push(main.to_owned());
+            for holder in holders {
+                let gone: Vec<String> = edits
+                    .rels(&holder)?
+                    .list
+                    .iter()
+                    .filter(|r| !r.external && r.target == slide.part)
+                    .map(|r| r.id.clone())
+                    .collect();
+                if gone.is_empty() {
+                    continue;
+                }
+                let xml = edits.write(&holder)?;
+                let using: Vec<NodeId> = xml
+                    .descendants(xml.root())
+                    .filter(|&n| {
+                        xml.attrs(n)
+                            .iter()
+                            .any(|(_, ns, value)| *ns == Ns::R && gone.iter().any(|g| g == value))
+                    })
+                    .collect();
+                for node in using {
+                    xml.detach(node);
+                }
+                for id in gone {
+                    edits.remove_rel(&holder, &id)?;
+                }
+            }
+            if let Some(slide_id) = slide_id {
+                let xml = edits.read(main)?;
+                let listed: Vec<NodeId> = xml
+                    .descendants(xml.root())
+                    .filter(|&n| {
+                        xml.local(n) == "sldId"
+                            && xml.ns(n) != Ns::P
+                            && xml.attr(n, Ns::None, "id").as_deref() == Some(slide_id.as_str())
+                    })
+                    .collect();
+                if !listed.is_empty() {
+                    let xml = edits.write(main)?;
+                    for node in listed {
+                        xml.detach(node);
+                    }
+                }
+            }
+            Ok(())
         }
         "move_slide" => {
             op.only(&["slide", "to"])?;
@@ -925,6 +959,98 @@ pub fn apply(
             OPERATIONS.join(", ")
         )),
     }
+}
+
+/// A new name for a copy of `part`: its name with the first free number in place of the
+/// one it ends with.
+fn copy_name(edits: &Edits<'_>, part: &str) -> String {
+    let (stem, extension) = part.rsplit_once('.').unwrap_or((part, ""));
+    let base = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    let dot = if extension.is_empty() { "" } else { "." };
+    edits.unique_name(&format!("{base}{{}}{dot}{extension}"))
+}
+
+/// Copies `part`, and every part its relationships hold, under new names, so that the
+/// copy can change apart from the original; returns the copy's name. `copied` maps the
+/// parts already copied to their copies, so that a part held twice is copied once.
+fn copy_part(
+    edits: &mut Edits<'_>,
+    part: &str,
+    copied: &mut std::collections::HashMap<String, String>,
+) -> Result<String, GoatError> {
+    if let Some(copy) = copied.get(part) {
+        return Ok(copy.clone());
+    }
+    let name = copy_name(edits, part);
+    copied.insert(part.to_owned(), name.clone());
+    let content_type = edits.content_type(part)?.unwrap_or_default();
+    let bytes = edits.bytes(part)?;
+    if content_type.ends_with("xml") {
+        let xml = Xml::parse(bytes).map_err(|e| GoatError::message(e.to_string()))?;
+        edits.add_xml(&name, xml, &content_type)?;
+    } else {
+        edits.add_binary(&name, bytes, &content_type)?;
+    }
+    let mut targets = std::collections::HashMap::new();
+    for rel in edits.rels(part)?.list.iter().filter(|r| !r.external) {
+        if edits.exists(&rel.target) {
+            targets.insert(rel.id.clone(), Some(copy_part(edits, &rel.target, copied)?));
+        }
+    }
+    copy_rels(edits, part, &name, &targets)?;
+    Ok(name)
+}
+
+/// Gives `copy` the relationships of `source` under the same ids, those in `targets`
+/// pointing at the parts named there instead, or dropped when named with `None`.
+fn copy_rels(
+    edits: &mut Edits<'_>,
+    source: &str,
+    copy: &str,
+    targets: &std::collections::HashMap<String, Option<String>>,
+) -> Result<(), GoatError> {
+    let source_rels = super::rels_name(source);
+    if !edits.exists(&source_rels) {
+        return Ok(());
+    }
+    let original = edits.read(&source_rels)?.serialize();
+    let mut rels = Xml::parse(original).map_err(|e| GoatError::message(e.to_string()))?;
+    let root = rels.root();
+    let dir = crate::package::part_dir(copy).to_owned();
+    let entries: Vec<NodeId> = rels
+        .children(root)
+        .filter(|&n| rels.is_element(n))
+        .collect();
+    for node in entries {
+        let Some(id) = rels.attr(node, Ns::None, "Id").map(|i| i.into_owned()) else {
+            continue;
+        };
+        match targets.get(&id) {
+            Some(Some(target)) => {
+                let relative = super::relative_target(&dir, target);
+                rels.set_attr(node, "Target", &relative);
+            }
+            Some(None) => rels.detach(node),
+            None => {}
+        }
+    }
+    let name = super::rels_name(copy);
+    edits.add_xml(
+        &name,
+        rels,
+        "application/vnd.openxmlformats-package.relationships+xml",
+    )?;
+    // Relationship parts take the rels default, not an override.
+    let types = edits.write("[Content_Types].xml")?;
+    let target = format!("/{name}");
+    let overrides: Vec<NodeId> = types
+        .children(types.root())
+        .filter(|&n| types.attr(n, Ns::None, "PartName").as_deref() == Some(target.as_str()))
+        .collect();
+    for node in overrides {
+        types.detach(node);
+    }
+    Ok(())
 }
 
 /// A notes page for `slide`, with a notes master made from the deck's theme when the deck

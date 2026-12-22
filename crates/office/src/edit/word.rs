@@ -336,6 +336,23 @@ fn justify(op: &Op<'_>, align: &str) -> Result<&'static str, GoatError> {
     })
 }
 
+/// A table cell must end with a paragraph, or Word reports the file damaged: one is
+/// added to `container` when it is a cell whose last block is a table, or that has none.
+fn end_cell(xml: &mut Xml, container: NodeId) -> Result<(), GoatError> {
+    if xml.local(container) != "tc" {
+        return Ok(());
+    }
+    let last = xml
+        .children(container)
+        .filter(|&c| xml.is_element(c) && xml.local(c) != "tcPr")
+        .last();
+    if last.is_none_or(|n| xml.local(n) == "tbl") {
+        let created = fragment(xml, "<w:p/>")?;
+        xml.append_child(container, created[0]);
+    }
+    Ok(())
+}
+
 /// Inserts new block-level XML before or after the block `at`, or at the end of the
 /// body when there is no `at`.
 fn insert_blocks(
@@ -390,6 +407,9 @@ fn insert_blocks(
             }
         }
         (None, None) => {}
+    }
+    if let Some(container) = anchor.and_then(|a| xml.parent(a)).or(append_to) {
+        end_cell(xml, container)?;
     }
     Ok(part)
 }
@@ -592,13 +612,13 @@ pub fn apply(
                     for extra in paragraphs.iter().skip(1) {
                         xml.detach(*extra);
                     }
+                    end_cell(xml, found.node)?;
                     match paragraphs.first() {
                         Some(p) => *p,
-                        None => {
-                            let created = fragment(xml, "<w:p/>")?;
-                            xml.append_child(found.node, created[0]);
-                            created[0]
-                        }
+                        None => xml
+                            .children_named(found.node, Ns::W, "p")
+                            .next()
+                            .ok_or_else(|| op.error("the cell has no paragraph"))?,
                     }
                 }
                 _ => {
@@ -735,13 +755,13 @@ pub fn apply(
             for extra in paragraphs.iter().skip(1) {
                 xml.detach(*extra);
             }
+            end_cell(xml, cell)?;
             let p = match paragraphs.first() {
                 Some(p) => *p,
-                None => {
-                    let created = fragment(xml, "<w:p/>")?;
-                    xml.append_child(cell, created[0]);
-                    created[0]
-                }
+                None => xml
+                    .children_named(cell, Ns::W, "p")
+                    .next()
+                    .ok_or_else(|| op.error("the cell has no paragraph"))?,
             };
             set_paragraph_text(xml, p, text)
         }
@@ -843,15 +863,10 @@ pub fn apply(
             }
             let parent = xml.parent(found.node);
             xml.detach(found.node);
-            // A cell must keep a paragraph.
-            if let Some(parent) = parent
-                && xml.local(parent) == "tc"
-                && blocks(xml, parent).is_empty()
-            {
-                let created = fragment(xml, "<w:p/>")?;
-                xml.append_child(parent, created[0]);
+            match parent {
+                Some(parent) => end_cell(xml, parent),
+                None => Ok(()),
             }
-            Ok(())
         }
         "insert_image" => {
             op.only(&["at", "position", "path", "width", "height", "description"])?;

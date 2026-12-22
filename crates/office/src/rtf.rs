@@ -153,8 +153,12 @@ struct Parser<'a> {
     media: Vec<(String, Vec<u8>)>,
     rels: Vec<(String, String, String, bool)>,
     footnotes: Vec<String>,
-    headers: Vec<(String, &'static str, &'static str, String)>,
+    /// Headers and footers: their story, `header` or `footer`, which pages they are for,
+    /// their blocks, and the section (counted from 0) they belong to.
+    headers: Vec<(String, &'static str, &'static str, String, usize)>,
     section: Section,
+    /// Sections ended so far: the number of the current one.
+    sections: usize,
     row: Vec<CellDef>,
     cell_def: CellDef,
     row_left: i32,
@@ -225,6 +229,7 @@ pub fn convert(data: &[u8]) -> Result<(Vec<u8>, Warnings), GoatError> {
         footnotes: Vec::new(),
         headers: Vec::new(),
         section: Section::default(),
+        sections: 0,
         row: Vec::new(),
         cell_def: CellDef::default(),
         row_left: 0,
@@ -651,7 +656,7 @@ impl Parser<'_> {
                     "footer"
                 };
                 self.headers
-                    .push((story.to_string(), which, kind, String::new()));
+                    .push((story.to_string(), which, kind, String::new(), self.sections));
             }
             "listtext" | "pntext" => state.dest = Dest::Text,
             "result" | "shppict" => state.dest = Dest::Text,
@@ -1039,11 +1044,13 @@ impl Parser<'_> {
         self.stories[story].blocks.push_str(&out);
     }
 
-    fn section_properties(&self, final_section: bool) -> String {
+    /// The current section's properties, with the headers and footers it defines; a
+    /// section that defines none keeps the previous section's, as Word reads RTF.
+    fn section_properties(&self) -> String {
         let s = &self.section;
         let mut refs = String::new();
-        if final_section {
-            for (index, (_, which, kind, _)) in self.headers.iter().enumerate() {
+        for (index, (_, which, kind, _, section)) in self.headers.iter().enumerate() {
+            if *section == self.sections {
                 refs.push_str(&format!(
                     "<w:{which}Reference w:type=\"{kind}\" r:id=\"rIdH{}\"/>",
                     index + 1
@@ -1091,9 +1098,10 @@ impl Parser<'_> {
         }
         let runs = std::mem::take(&mut self.stories[0].runs);
         self.close_table(0);
-        let properties = self.section_properties(false);
+        let properties = self.section_properties();
         let paragraph = format!("<w:p><w:pPr>{properties}</w:pPr>{runs}</w:p>");
         self.stories[0].blocks.push_str(&paragraph);
+        self.sections += 1;
     }
 
     fn close_group(&mut self) -> Result<(), GoatError> {
@@ -1260,7 +1268,7 @@ impl Parser<'_> {
         }
         self.close_table(0);
         let body = std::mem::take(&mut self.stories[0].blocks);
-        let section = self.section_properties(true);
+        let section = self.section_properties();
         let document = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:document {NAMESPACES}><w:body>{body}{section}</w:body></w:document>"
         );
@@ -1288,7 +1296,7 @@ impl Parser<'_> {
         }
         types.push_str("<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>");
         let mut zip = Writer::new();
-        for (index, (_, which, _, blocks)) in self.headers.iter().enumerate() {
+        for (index, (_, which, _, blocks, _)) in self.headers.iter().enumerate() {
             let n = index + 1;
             let tag = if *which == "header" { "hdr" } else { "ftr" };
             let name = format!("{which}{n}.xml");

@@ -1270,7 +1270,7 @@ impl Xml {
                 }
                 Kind::Pi(text) => {
                     out.push_str("<?");
-                    out.push_str(self.str(text));
+                    out.push_str(&utf8_declaration(self.str(text)));
                     out.push_str("?>");
                     if node.parent == 0 {
                         out.push('\n');
@@ -1279,6 +1279,38 @@ impl Xml {
             }
         }
     }
+}
+
+/// A processing instruction as written: the XML declaration names UTF-8, the encoding
+/// every part is written in whatever it was read from; others as they are.
+fn utf8_declaration(text: &str) -> std::borrow::Cow<'_, str> {
+    if !(text.starts_with("xml ") || text.starts_with("xml\t")) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let Some(at) = text.find("encoding") else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let rest = &text[at + "encoding".len()..];
+    let Some(eq) = rest.find('=') else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let after = rest[eq + 1..].trim_start();
+    let Some(quote) = after.chars().next().filter(|q| *q == '"' || *q == '\'') else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let Some(close) = after[1..].find(quote) else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let value = &after[1..1 + close];
+    if value.eq_ignore_ascii_case("UTF-8") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let start = text.len() - after.len() + 1;
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..start]);
+    out.push_str("UTF-8");
+    out.push_str(&text[start + value.len()..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Decodes a part's bytes: UTF-8 (with or without a byte order mark) or UTF-16.

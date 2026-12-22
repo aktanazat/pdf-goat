@@ -338,8 +338,11 @@ fn shape_json(
     rels: &Rels,
     inherited: Option<drawing::Xfrm>,
     at: &str,
-) -> Option<serde_json::Value> {
+) -> Result<Option<serde_json::Value>, GoatError> {
     use serde_json::{Map, Value, json};
+    if pdf_host::stack::check().is_err() {
+        return crate::package::fail("the slide groups shapes deeper than the stack holds");
+    }
     let local = xml.local(node);
     let kind = match local {
         "sp" => "shape",
@@ -351,14 +354,19 @@ fn shape_json(
             let choice = xml
                 .children(node)
                 .find(|&c| xml.local(c) == "Fallback")
-                .or_else(|| xml.children(node).find(|&c| xml.local(c) == "Choice"))?;
-            let inner = xml.children(choice).next()?;
-            return shape_json(xml, inner, rels, inherited, at);
+                .or_else(|| xml.children(node).find(|&c| xml.local(c) == "Choice"));
+            return match choice.and_then(|choice| xml.children(choice).next()) {
+                Some(inner) => shape_json(xml, inner, rels, inherited, at),
+                None => Ok(None),
+            };
         }
-        _ => return None,
+        _ => return Ok(None),
     };
-    let nv = crate::shapes::non_visual(xml, node)?;
-    let c_nv = xml.children(nv).find(|&c| xml.local(c) == "cNvPr")?;
+    let Some(c_nv) = crate::shapes::non_visual(xml, node)
+        .and_then(|nv| xml.children(nv).find(|&c| xml.local(c) == "cNvPr"))
+    else {
+        return Ok(None);
+    };
     let id = xml
         .attr(c_nv, Ns::None, "id")
         .map_or_else(String::new, |i| i.into_owned());
@@ -416,6 +424,16 @@ fn shape_json(
                 .collect(),
         );
     }
+    // What a group holds belongs to its children, read below: searching its whole
+    // subtree at every level would take time growing with the square of the nesting.
+    if local == "grpSp" {
+        let mut children = Vec::new();
+        for child in xml.children(node) {
+            children.extend(shape_json(xml, child, rels, None, at)?);
+        }
+        out.insert("children".into(), Value::Array(children));
+        return Ok(Some(Value::Object(out)));
+    }
     if let Some(embed) = xml
         .descendants(node)
         .find(|&n| xml.local(n) == "blip")
@@ -463,14 +481,7 @@ fn shape_json(
     if xml.descendants(node).any(|n| xml.ns(n) == Ns::Dgm) {
         out.insert("kind".into(), "diagram".into());
     }
-    if local == "grpSp" {
-        let children: Vec<Value> = xml
-            .children(node)
-            .filter_map(|child| shape_json(xml, child, rels, None, at))
-            .collect();
-        out.insert("children".into(), Value::Array(children));
-    }
-    Some(Value::Object(out))
+    Ok(Some(Value::Object(out)))
 }
 
 /// The deck as JSON, or the slides a selector names: `slide3` or `slide2..5`.
@@ -533,7 +544,7 @@ pub fn read(
                 slide
                     .xml
                     .children(tree)
-                    .filter_map(|node| {
+                    .map(|node| {
                         // A placeholder without its own position takes its layout's.
                         let inherited = placeholder(&slide.xml, node).and_then(|ph| {
                             let from = |part: &Part, by_kind: bool| {
@@ -552,8 +563,10 @@ pub fn read(
                         });
                         shape_json(&slide.xml, node, &slide.rels, inherited, &at)
                     })
-                    .collect()
+                    .filter_map(Result::transpose)
+                    .collect::<Result<Vec<_>, _>>()
             })
+            .transpose()?
             .unwrap_or_default();
         let notes = slide
             .rels

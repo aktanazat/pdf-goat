@@ -65,6 +65,12 @@ pub fn convert(package: &Package, kind: Kind) -> Result<(Vec<u8>, Warnings), Goa
     } else {
         None
     };
+    // A spreadsheet's tables are read without expanding their repeats.
+    let tables = kind != Kind::Spreadsheet;
+    check_repeats(&content, tables)?;
+    if let Some(xml) = &styles_xml {
+        check_repeats(xml, tables)?;
+    }
     let mut styles = Styles::default();
     if let Some(xml) = &styles_xml {
         styles.load(xml);
@@ -83,6 +89,44 @@ pub fn convert(package: &Package, kind: Kind) -> Result<(Vec<u8>, Warnings), Goa
         )?,
     };
     Ok((bytes, warnings))
+}
+
+/// Refuses a document whose repeats would not fit in memory once expanded, before any
+/// is: table columns and rows repeated (`number-*-repeated`), each row's cells once per
+/// repeat of the row, and runs of spaces (`text:s`). A repeat count is the file's to
+/// give, and a converter writes out every copy.
+fn check_repeats(xml: &Xml, tables: bool) -> Result<(), GoatError> {
+    let count = |node: NodeId, ns: Ns, name: &str| {
+        xml.attr(node, ns, name)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1)
+            .max(1)
+    };
+    let mut total: u64 = 0;
+    for node in xml.descendants(xml.root()) {
+        let copies = match (xml.ns(node), xml.local(node)) {
+            (Ns::Text, "s") => count(node, Ns::Text, "c"),
+            (Ns::Table, "table-column") if tables => {
+                count(node, Ns::Table, "number-columns-repeated")
+            }
+            (Ns::Table, "table-row") if tables => {
+                let cells = xml
+                    .children(node)
+                    .filter(|&c| matches!(xml.local(c), "table-cell" | "covered-table-cell"))
+                    .map(|c| count(c, Ns::Table, "number-columns-repeated"))
+                    .fold(0u64, u64::saturating_add)
+                    .max(1);
+                count(node, Ns::Table, "number-rows-repeated").saturating_mul(cells)
+            }
+            _ => continue,
+        };
+        total = total.saturating_add(copies);
+    }
+    pdf_host::memory::check_items(total, 64).map_err(|shortfall| {
+        GoatError::message(format!(
+            "the document's repeated table cells and spaces, written out, {shortfall}"
+        ))
+    })
 }
 
 /// One property set: attributes by namespace and local name.
@@ -616,6 +660,11 @@ fn data_style_code(xml: &Xml, node: NodeId, styles: &Styles) -> String {
                     .and_then(|d| d.parse::<usize>().ok())
                     .unwrap_or(1);
                 let grouping = attr("grouping").is_some_and(|g| g == "true");
+                // An Excel format code holds at most 255 characters; one that needs more
+                // cannot be carried over.
+                if [decimals, min].iter().any(|&n| n > 255) {
+                    return "General".into();
+                }
                 let mut integer = "0".repeat(min.max(1));
                 if grouping {
                     integer = format!("#,##{}", "0".repeat(min.max(1)));
@@ -625,6 +674,9 @@ fn data_style_code(xml: &Xml, node: NodeId, styles: &Styles) -> String {
                     let digits = attr("min-denominator-digits")
                         .and_then(|d| d.parse::<usize>().ok())
                         .unwrap_or(1);
+                    if digits > 255 {
+                        return "General".into();
+                    }
                     section = format!("# {}/{}", "?".repeat(digits), "?".repeat(digits));
                     continue;
                 }
@@ -636,6 +688,9 @@ fn data_style_code(xml: &Xml, node: NodeId, styles: &Styles) -> String {
                     let exp = attr("min-exponent-digits")
                         .and_then(|d| d.parse::<usize>().ok())
                         .unwrap_or(2);
+                    if exp > 255 {
+                        return "General".into();
+                    }
                     section.push_str(&format!("E+{}", "0".repeat(exp)));
                 }
             }
@@ -690,6 +745,9 @@ fn data_style_code(xml: &Xml, node: NodeId, styles: &Styles) -> String {
                 let decimals = attr("decimal-places")
                     .and_then(|d| d.parse::<usize>().ok())
                     .unwrap_or(0);
+                if decimals > 255 {
+                    return "General".into();
+                }
                 if decimals > 0 {
                     section.push('.');
                     section.push_str(&"0".repeat(decimals));

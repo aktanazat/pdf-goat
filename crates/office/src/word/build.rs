@@ -839,6 +839,8 @@ impl<'b, 'p> Builder<'b, 'p> {
 
     fn inline(&mut self, node: NodeId, state: &mut Para) {
         if pdf_host::stack::check().is_err() {
+            self.doc
+                .warn("content nested deeper than the stack holds is not drawn");
             return;
         }
         let xml = self.xml;
