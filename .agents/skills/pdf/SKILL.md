@@ -17,7 +17,8 @@ pdf-goat --agent info "$IN"
 ```
 
 - One JSON object back: `ok`, `inputs`, `outputs` (every file written), command fields; failure is exit 1 with `error` (report as written).
-- `capabilities <family or command>` gives `schemas` with every argument: read it before an unfamiliar command. `pdf-goat --agent jobs` shows recent runs (the last 20; raise `--limit` to see as many as you need).
+- `--plain` instead of `--agent` prints only the text a person reads (`text F --plain`, `convert markdown F --plain`): never pipe JSON through jq or Python to strip it.
+- `capabilities <family or command>` (also two words: `capabilities convert ocr`) gives `schemas` with every argument: read it before an unfamiliar command. `pdf-goat --agent jobs` shows recent runs (the last 20; raise `--limit` to see as many as you need).
 
 MCP (`pdf-goat-mcp`; omp `xd://mcp__pdf_goat_capabilities`, `_run`, `_render`):
 
@@ -32,22 +33,22 @@ render {"file": "$IN", "page": 1, "dpi": 144, "clip": "50,180,420,215", "marks":
 ## Ground rules
 
 - Absolute paths. Never overwrite an input: chain new `-o` files (`step1.pdf`, `step2.pdf`). `redact`, `annotate … --quad` and `security encrypt|decrypt|permissions` refuse an existing `-o`.
-- Pages 1-based, ranges `2-5,9`; `get links` `target_page` is 0-based.
+- Pages 1-based, ranges `2-5,9`, open `40-`; `get links` `target_page` is 0-based.
 - Coordinates: points, crop-box top-left, y down, rotation ignored (search frame). `search`, `get text-blocks`, `form list`, `annotate list`, `get links` report it; `--at`, `--rect`, `--mark` and annotate positions take it.
 - `render --clip` is in the displayed (rotated) page. On a rotated page drop `--clip` and use `--mark`, or convert with unrotated W, H: 90 → `H-y1,x0,H-y0,x1`; 180 → `W-x1,H-y1,W-x0,H-y0`; 270 → `y0,W-x1,y1,W-x0`.
 - `pages crop --box`: top-left from the media box; `pages boxes --rect`: bottom-left PDF space; `compare visual` `bbox`: pixels at `--dpi`.
-- Matching: `search` and `annotate … --find` literal, case-insensitive; `edit text --find` literal, case-sensitive (`replacements: 0` = no match); `redact --find`, `text --mask`, `compare text --mask` regex. A space matches any whitespace run, line breaks included.
+- Matching: `search` and `annotate … --find` literal, case-insensitive (`search` also `--case`, `--word`, `--regex`; each hit has its line's `text`); `edit text --find` literal, case-sensitive (`replacements: 0` = no match); `redact --find`, `text --mask`, `compare text --mask` regex. A space matches any whitespace run, line breaks included.
 - Only pdf-goat touches PDF bytes: no PyMuPDF, pypdf, pdfplumber, poppler, qpdf, Ghostscript, Tesseract, `sips`, pdf-lib. If it cannot do a step, stop and name the gap. Models may read its text or renders, never the PDF; private material leaves the machine only with the user's approval.
 - Fill and edit first, certificate-sign last.
 - .p12 password via `--password-env VAR`; encryption passwords via private `--password-fd`/`--owner-fd`/`--user-fd` pipes, never argv or env. Never print a password.
-- Visual questions (charts, scans, dense tables): locate candidate pages (`inspect`, `get bookmarks`, `search`), render whole pages and look, then re-render hard regions at higher dpi with `--clip`. No OCR needed. Image-only evidence is cited as page plus marked region, never as a quote.
+- Visual questions (charts, scans, dense tables): locate candidate pages (`render --sheet`, `inspect`, `get bookmarks`, `search`), render whole pages and look, then re-render hard regions at higher dpi with `--clip`. No OCR needed. Image-only evidence is cited as page plus marked region, never as a quote.
 
 ## Command map
 
 F is a PDF, R a page range, `…` a rect `x0,y0,x1,y1`. Every command that writes takes `-o` (a directory for `render`, `split`, `compare visual`, `convert tables`, `get images`, `get attachments`).
 
-- Look: `info F` · `inspect F [--start-page N --limit N]` · `preflight F` · `count F` · `render F [--pages R --dpi N --format png|jpg|ppm --clip … --mark …]`
-- Read: `text F [--layout --mask RE]` · `search F QUERY [--pages R --first --limit N --meaning]` · `get text-blocks F [--pages R --max-blocks N --start-block N]` · `transcript read F [--conferred DATE]` · `transcript resolve --root DIR [--glob PAT]`
+- Look: `info F` · `inspect F [--start-page N --limit N]` · `preflight F` · `count F` · `render F [--pages R --dpi N --format png|jpg|ppm --clip … --mark …]` · `render F --sheet N [--pages R]` (one image, N pages across: scan a document by eye first)
+- Read: `text F [--layout --mask RE]` · `convert markdown F [--pages R]` (headings, tables, columns in order: best for reading whole documents) · `search F QUERY [--pages R --first --limit N --regex --word --case --meaning]` · `get text-blocks F [--pages R --max-blocks N --start-block N]` · `transcript read F [--conferred DATE]` · `transcript resolve --root DIR [--glob PAT]`
 - Inside: `get fonts F` · `get images F` · `get object F catalog|trailer|page:N|NUM [--max-bytes N]` · `get attachments F` · `get bookmarks F` · `get links F`
 - Organize: `merge FILES…` · `split F [--every N]` · `extract F --pages R` · `delete F --pages R` · `reorder F --order 3,1,2` · `rotate F --deg 90 [--pages R]`
 - Pages: `pages blank F [--at N --count N]` · `pages duplicate F --pages R` · `pages insert F --source G [--at N]` · `pages replace F --source G --pages R` · `pages scale F --factor X` · `pages nup F --n 2|4` · `pages booklet F` · `pages crop F --box … [--pages R]` · `pages boxes F --box media|crop|trim|bleed --rect … [--pages R]` · `pages flatten F`

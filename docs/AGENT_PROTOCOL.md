@@ -59,7 +59,7 @@ executable.
 
 ## Progressive disclosure
 
-The current standalone command uses `pdf-goat --agent capabilities` to return root arguments, top-level family names, standalone command names, a command count, the requested selector, and schemas. Schemas stay empty until a selector is supplied. `pdf-goat --agent capabilities pages` returns the `pages` family schema. The nine-family live protocol below is a later milestone.
+The current standalone command uses `pdf-goat --agent capabilities` to return root arguments, top-level family names, standalone command names, a command count, the requested selector, and schemas. Schemas stay empty until a selector is supplied. `pdf-goat --agent capabilities pages` returns the `pages` family schema, and `pdf-goat --agent capabilities pages nup` one command's. The nine-family live protocol below is a later milestone.
 
 The MCP adapter follows the same pattern. Over the standalone commands it exposes three tools, `capabilities`, `run`, and `render`, and serves the same capability listings as resources; over the live protocol it will expose the nine family tools. It does not register one tool for every annotation shape, conversion target, or page operation.
 
@@ -82,7 +82,7 @@ disposable per-page cache. `text --layout` always runs live. `--no-cache` bypass
 both reads and writes.
 `redact` never reads or writes the text cache; its hit finding always runs live.
 
-`search` returns every hit on every page by default. `--first` stops at the first hit, `--limit N` stops after N hits, and `--pages RANGE` restricts the scan to a page range. `--first` is `--limit 1`; when both are given the last one wins. The result carries `truncated`, which is true only when a limit stopped the scan before the selected pages ran out. A caller that needs the full count runs the same query without a limit. Search and `redact --find` share one matcher: case-insensitive over the page's words, with ligature glyphs read as their letters, so `final` finds `ﬁnal`. Search escapes each whitespace-separated query token and joins them with whitespace, so a literal phrase can cross a line or block break. Each hit is the box of the words the match touches on one line, not the matched glyphs: a phrase that wraps gives one hit per line, and a word the pattern matches twice gives one hit.
+`search` returns every hit on every page by default. `--first` stops at the first hit, `--limit N` stops after N hits, and `--pages RANGE` restricts the scan to a page range. `--first` is `--limit 1`; when both are given the last one wins. The result carries `truncated`, which is true only when a limit stopped the scan before the selected pages ran out. A caller that needs the full count runs the same query without a limit. Search and `redact --find` share one matcher: case-insensitive over the page's words, with ligature glyphs read as their letters, so `final` finds `ﬁnal`. `--word` matches whole words only, `--case` tells upper from lower case, and `--regex` reads the query as a regular expression over the page's words, which one whitespace character separates; `mode` is then `regex`. Without `--regex`, search escapes each whitespace-separated query token and joins them with whitespace, so a literal phrase can cross a line or block break. Each hit is the box of the words the match touches on one line, not the matched glyphs: a phrase that wraps gives one hit per line, and a word the pattern matches twice gives one hit. A hit's `text` is the whole line it is on.
 
 A search reads the page count from the text cache, so a damaged count shortens
 the hit list, and a limit moves `truncated` in either direction. A count above
@@ -97,9 +97,36 @@ list. Hits and their page numbers come from real pages either way.
 
 Every passage on the selected pages is scored and returned in score order. There is no score cutoff, so weak or negative scores still appear. `candidates` reports how many passages were ranked. A document that never discusses the query still returns a first hit. The score measures model similarity, not match confidence, and rank only compares the passages in this document.
 
-`--limit N` and `--first` keep the best N and set `truncated`; `candidates` still reports the full number ranked. `--pages` and `--no-cache` behave as they do for literal search. Both modes fill the same cached words, so asking one document both ways extracts it once. Every search result carries `mode`, either `literal` or `meaning`. A meaning result also carries `model` with the model id, the pinned revision, and the vector width.
+`--limit N` and `--first` keep the best N and set `truncated`; `candidates` still reports the full number ranked. `--pages` and `--no-cache` behave as they do for literal search. Both modes fill the same cached words, so asking one document both ways extracts it once. Every search result carries `mode`: `literal`, `regex`, or `meaning`. A meaning result also carries `model` with the model id, the pinned revision, and the vector width.
 
 Meaning search never reaches the network and never truncates a passage. Upstream Model2Vec inference stops at 512 tokens by default; a passage longer than that is embedded whole here, so a dense page contributes its last paragraph as well as its first. The model has to be on disk first: `setup meaning` downloads the pinned revision, checks every file against a recorded size and SHA-256, and writes progress to stderr; `setup status` reports what is installed. A search with the model absent, or with the optional dependencies absent, fails with the command or the install line that fixes it.
+
+### Markdown and contact sheets
+
+`convert markdown FILE [--pages RANGE] [-o OUTPUT]` returns the text in
+`markdown`, or writes it to `OUTPUT`. `<!-- page N -->` stands before each page.
+Columns are read one after the other when lines on both sides fill them; labels
+beside their values are read row by row. Headings are lines larger than the body
+text, and lines set wholly in bold or, after a section number, italics. Only ruled
+grids become tables. Text that does not run across the page comes last on its
+page. `repeated_lines_left_out` counts the lines more than two pages repeat at
+their top or bottom edge, numbers aside, which the Markdown leaves out;
+`pages_without_text` lists pages that need `convert ocr`. Pictures are not
+written.
+
+`render FILE --sheet N` writes one image with the selected pages `N` across, at
+50 dpi unless `--dpi` is given, and returns `cells`: each `{page, rect}` with the
+rectangle in the image's pixels. `--clip` and `--mark` do not combine with it.
+
+### Usage errors
+
+A command line that does not parse exits 1 without a ledger row. `error` names an
+unknown option (`text takes no --pgaes; did you mean --pages?`), lists what the
+command takes, and for an unknown command names the one probably meant
+(`no such command; did you mean convert ocr?`). An extra argument or an option's
+value is never repeated, because it may be a password after a mistyped option.
+`--agent` and `--plain` may stand anywhere before a `--`; `--plain` writes the text
+a terminal shows instead of JSON.
 
 ### Standalone source-bound removal and markup
 
@@ -348,7 +375,7 @@ Every `rect` a result carries is `[x0, y0, x1, y1]` in points on the page's crop
 
 Every command that writes a file writes it the same way: through a new `.pdf-goat.PID.TOKEN.part` file beside the destination, recorded in the same journal, then given the destination's name only if nothing has it. An existing destination is refused, the command's own input among them, so no command writes over its input or another file. `convert audio`'s temporary file ends in the destination's extension (`.pdf-goat.PID.TOKEN.part.aiff`), because `say` picks the format from the name it writes. A command that writes several files into a directory (`split`, `render`, `get images`, `get attachments`, `compare visual`, `convert tables`) refuses a file there that has a name it writes. A failed run leaves neither file; one killed outright leaves the temporary file for the next command to remove.
 
-`reorder --order` accepts a full permutation or a partial, ordered subset of a document's pages. Named pages come first, in the requested order; every page the caller does not name follows once, in its original relative order. A full permutation keeps its existing result: the output page order is exactly `--order`. `--order` may not name a page outside the range 1 to the document's page count, may not name the same page twice, and must name at least one page: an empty list is an error rather than a copy of the input. The empty list is an error in `reorder` alone. `delete --pages ""` writes a resaved file with every page kept, and `extract --pages ""` writes a page-less file that most readers refuse. A repeated page also means something different in those two verbs, and neither rejects it: `delete --pages 2,2` drops page 2 once, and `extract --pages 1,1` writes page 1 twice. A page list part whose number cannot be read, such as `x` or `2-`, fails with that part quoted.
+`reorder --order` accepts a full permutation or a partial, ordered subset of a document's pages. Named pages come first, in the requested order; every page the caller does not name follows once, in its original relative order. A full permutation keeps its existing result: the output page order is exactly `--order`. `--order` may not name a page outside the range 1 to the document's page count, may not name the same page twice, and must name at least one page: an empty list is an error rather than a copy of the input. The empty list is an error in `reorder` alone. `delete --pages ""` writes a resaved file with every page kept, and `extract --pages ""` writes a page-less file that most readers refuse. A repeated page also means something different in those two verbs, and neither rejects it: `delete --pages 2,2` drops page 2 once, and `extract --pages 1,1` writes page 1 twice. A page list part whose number cannot be read, such as `x` or `-2`, fails with that part quoted; `2-` runs from page 2 to the last.
 
 ## Request envelope
 

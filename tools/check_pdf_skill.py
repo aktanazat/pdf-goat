@@ -243,7 +243,7 @@ OCR_REPAIRED = r"^macOS had compiled part of the text recognizer wrongly, .* so 
 # MCP results carry "_content", the content item types of the reply.
 EXPECT = {
     "SKILL": [
-        (r"capabilities$", [("command_count", "=", 108), ("families", "len", 16),
+        (r"capabilities$", [("command_count", "=", 109), ("families", "len", 16),
                             ("commands", "len", 25)]),
         (r"capabilities edit$", [("schemas", "set", None)]),
         (r'info "\$IN"$', [("pages", "=", 1)]),

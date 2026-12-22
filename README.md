@@ -57,8 +57,22 @@ pdf-goat extract report.pdf --pages 2-5,9 -o excerpt.pdf
 pdf-goat redact statement.pdf --find "[0-9]{3}-[0-9]{2}-[0-9]{4}" -o clean.pdf
 pdf-goat security sign contract.pdf -o signed.pdf
 pdf-goat render report.pdf --pages 1 --dpi 150 -o renders
+pdf-goat render report.pdf --sheet 6 -o renders
+pdf-goat convert markdown report.pdf -o report.md
+pdf-goat search report.pdf '\$[0-9,.]+' --regex
 pdf-goat edit add-text form.pdf --text 'Jane Q. Member' --font 'Brush Script MT' --size 20 --at 90,612 -o signed.pdf
 ```
+
+`convert markdown` reads a PDF as Markdown: columns one after the other,
+headings, lists, ruled tables, links and emphasis, and paragraphs a line or
+column break cut made whole. A comment gives each page's number. Lines several
+pages repeat at an edge are left out and counted, and pages without text are
+listed so you can run `convert ocr` first. `render --sheet 6` puts the pages in
+one image, six across, each under its number. A page range may be left open:
+`--pages 40-` runs to the last page.
+
+`split` and `extract` write into each file only the fonts and images its own
+pages use.
 
 `pdf-goat --help` lists the command families, and `pdf-goat <family> --help`
 lists their verbs. Every run is appended to a SQLite ledger at
@@ -84,12 +98,16 @@ rectangle on the rendered page.
 Page-by-page verbs such as `text`, `search`, `count`, and `render` start
 sequentially. After 200 ms, they use worker threads if at least eight pages
 remain. The worker ceiling is eight by default, or `PDF_GOAT_WORKERS`, capped
-at the CPU count. Each worker opens its own document handle.
+at the CPU count. Workers share one open document.
 `PDF_GOAT_WORKERS=1` keeps page work sequential. `render` and
 `compare visual` also share a pixel budget, the memory available when the
 command starts at about 11 bytes per output pixel, so pages at high `--dpi`
 wait for one another instead of each worker holding a full page; a page larger
 than the budget renders alone. The files are the same as a sequential run's.
+`convert ocr` recognizes pages in as many processes as it has workers, because
+Vision reads one page at a time in each. Images are decoded only by commands
+that show or change them, and a page drawn smaller than its scan decodes only the
+detail it shows.
 A run that takes longer than two seconds reports pages done on stderr every five
 seconds.
 
@@ -144,8 +162,12 @@ extraction runs live; a damaged or unreadable file costs about as much as an
 uncached run.
 
 For agents, the CLI writes JSON when its output is piped, and `--agent` forces
-JSON on a TTY. Start with `pdf-goat --agent capabilities` for the family list,
-then ask one family for its argument schema. Coding agents working in this
+JSON on a TTY. `--plain` writes the text a terminal shows instead, so
+`pdf-goat text report.pdf --plain` pipes the pages' text alone. Both may stand
+anywhere on the line. Start with `pdf-goat --agent capabilities` for the family list,
+then ask one family, or one command such as `capabilities convert ocr`, for its
+argument schema. A usage error names the option it does not know and the one
+probably meant, and never repeats a value. Coding agents working in this
 repository start from [AGENTS.md](AGENTS.md); the
 [PDF skill](.agents/skills/pdf/SKILL.md) gives tested commands for each
 workflow and the fields to check after each step.
