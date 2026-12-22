@@ -137,6 +137,14 @@ impl<'a> Engine<'a> {
     }
 
     pub fn table_intrinsic(&mut self, table: &Table, style: &Style) -> (f32, f32) {
+        if let Some(fixed) = table
+            .widths
+            .as_ref()
+            .filter(|widths| widths.len() == table.columns)
+        {
+            let width = fixed.iter().sum::<f32>();
+            return (width, width);
+        }
         let edges = table_edges(table, style);
         let (min, max) = self.column_intrinsic(table, style, &edges);
         let gaps = if style.border_collapse {
@@ -157,7 +165,6 @@ impl<'a> Engine<'a> {
         available: f32,
     ) -> TableGeometry {
         let edges = table_edges(table, style);
-        let (min, max) = self.column_intrinsic(table, style, &edges);
         let collapse = style.border_collapse;
         let spacing = if collapse {
             (0.0, 0.0)
@@ -190,6 +197,23 @@ impl<'a> Engine<'a> {
         }
         let frame = border[1] + border[3] + padding[1] + padding[3];
         let gaps = (table.columns + 1) as f32 * spacing.0;
+        // Widths the document sets are used as they are, wider than the space or not.
+        if let Some(fixed) = table
+            .widths
+            .as_ref()
+            .filter(|widths| widths.len() == table.columns)
+        {
+            return TableGeometry {
+                width: fixed.iter().sum::<f32>() + gaps,
+                border,
+                padding,
+                columns: fixed.clone(),
+                edges,
+                spacing,
+                collapse,
+            };
+        }
+        let (min, max) = self.column_intrinsic(table, style, &edges);
         let min_sum = min.iter().sum::<f32>();
         let max_sum = max.iter().sum::<f32>();
         let margins = style.margin[1].or_zero(available) + style.margin[3].or_zero(available);
@@ -252,7 +276,11 @@ impl<'a> Engine<'a> {
                 }
                 laid.push((sub, frame, height));
             }
-            heights[r] = heights[r].max(row.style.height.or_zero(0.0));
+            heights[r] = if row.exact {
+                row.style.height.or_zero(0.0)
+            } else {
+                heights[r].max(row.style.height.or_zero(0.0))
+            };
             cells.push(laid);
         }
         for (r, row) in table.rows.iter().enumerate() {
@@ -367,6 +395,7 @@ impl<'a> Engine<'a> {
                         bottom: row_y + occupied,
                         start: row_y,
                         forced: false,
+                        column: false,
                         avoid: false,
                         items: Vec::new(),
                     });
@@ -394,6 +423,7 @@ impl<'a> Engine<'a> {
                     bottom: row_y + heights[r],
                     start: row_y,
                     forced: false,
+                    column: false,
                     avoid: r > 0 && r <= table.headers,
                     items,
                 });

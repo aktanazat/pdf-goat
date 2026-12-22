@@ -104,6 +104,12 @@ impl Color {
         b: 0.0,
         a: 1.0,
     };
+    pub const WHITE: Color = Color {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 1.0,
+    };
     pub const TRANSPARENT: Color = Color {
         r: 0.0,
         g: 0.0,
@@ -175,6 +181,9 @@ pub enum WhiteSpace {
     Nowrap,
     PreWrap,
     PreLine,
+    /// Word processing text: every space kept, lines wrapped at spaces, spaces at the end
+    /// of a line hanging past it, and tabs advancing to the paragraph's tab stops.
+    Office,
 }
 
 impl WhiteSpace {
@@ -195,9 +204,37 @@ impl WhiteSpace {
     pub fn wraps(self) -> bool {
         matches!(
             self,
-            WhiteSpace::Normal | WhiteSpace::PreWrap | WhiteSpace::PreLine
+            WhiteSpace::Normal | WhiteSpace::PreWrap | WhiteSpace::PreLine | WhiteSpace::Office
         )
     }
+}
+
+/// How a tab stop aligns the text that follows its tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabAlign {
+    Left,
+    Center,
+    Right,
+    /// The first decimal separator sits on the stop.
+    Decimal,
+}
+
+/// What fills the space a tab spans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leader {
+    None,
+    Dot,
+    Hyphen,
+    Underscore,
+    Middle,
+}
+
+/// A paragraph tab stop, its position measured from the paragraph's content box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabStop {
+    pub position: f32,
+    pub align: TabAlign,
+    pub leader: Leader,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,6 +252,13 @@ pub enum LineHeight {
     Normal,
     Number(f32),
     Px(f32),
+    /// A multiple of the font's own line height (ascent, descent, and line gap), with the
+    /// extra space above the text, as word processors space lines.
+    Font(f32),
+    /// The font's line height, or this many px when that is more, extra space above.
+    AtLeast(f32),
+    /// Exactly this many px, the text sitting on the line's descent.
+    Exact(f32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -260,6 +304,8 @@ pub enum Break {
     Auto,
     Avoid,
     Page,
+    /// To the next column, or the next page from the last one.
+    Column,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,6 +364,15 @@ pub struct Style {
     pub widows: u32,
     pub break_words: bool,
     pub rtl: bool,
+    /// Whether a line holds at least this style's font height even without text in it
+    /// (the CSS strut). Word processing lines take their height from their text alone.
+    pub strut: bool,
+    /// Tab stops of `WhiteSpace::Office` text, in order of position.
+    pub tabs: Rc<[TabStop]>,
+    /// The distance between default tab stops, counted from `tab_origin`.
+    pub tab_interval: f32,
+    /// Where default tab stops are counted from, relative to the content box.
+    pub tab_origin: f32,
     // Not inherited.
     pub display: Display,
     pub margin: [Len; 4],
@@ -353,6 +408,11 @@ pub struct Style {
 }
 
 impl Style {
+    /// The initial values of every property, with `family` as the font family.
+    pub fn new(family: FamilyId) -> Style {
+        Style::initial(family)
+    }
+
     fn initial(family: FamilyId) -> Style {
         Style {
             color: Color::BLACK,
@@ -376,6 +436,10 @@ impl Style {
             widows: 2,
             break_words: false,
             rtl: false,
+            strut: true,
+            tabs: no_tabs(),
+            tab_interval: 0.0,
+            tab_origin: 0.0,
             display: Display::Inline,
             margin: [Len::Px(0.0); 4],
             padding: [Len::Px(0.0); 4],
@@ -433,6 +497,10 @@ impl Style {
             widows: self.widows,
             break_words: self.break_words,
             rtl: self.rtl,
+            strut: self.strut,
+            tabs: Rc::clone(&self.tabs),
+            tab_interval: self.tab_interval,
+            tab_origin: self.tab_origin,
             border_color: [self.color; 4],
             ..initial
         }
@@ -450,7 +518,9 @@ impl Style {
         match self.line_height {
             LineHeight::Normal => text_height,
             LineHeight::Number(factor) => factor * self.font_size,
-            LineHeight::Px(px) => px,
+            LineHeight::Px(px) | LineHeight::Exact(px) => px,
+            LineHeight::Font(factor) => factor * text_height,
+            LineHeight::AtLeast(px) => px.max(text_height),
         }
     }
 
@@ -458,6 +528,14 @@ impl Style {
     pub fn frame(&self, side: usize, base: f32) -> f32 {
         self.margin[side].or_zero(base) + self.border_width[side] + self.padding[side].or_zero(base)
     }
+}
+
+/// The empty tab stop list, shared so that styles without tab stops allocate nothing.
+fn no_tabs() -> Rc<[TabStop]> {
+    thread_local! {
+        static NONE: Rc<[TabStop]> = Rc::from([]);
+    }
+    NONE.with(Rc::clone)
 }
 
 /// The page box: size and margins, in px.

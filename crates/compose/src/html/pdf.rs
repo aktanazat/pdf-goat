@@ -1,4 +1,5 @@
-//! Emits page content, TrueType subsets, image XObjects, annotations, and outline trees.
+//! Emits page content, TrueType subsets, image XObjects, gradients, annotations, and outline
+//! trees for finished pages.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -9,11 +10,13 @@ use pdf_core::{Dict, Document, ObjRef, Object, PdfDate, PdfString, SaveOptions, 
 use pdf_font::{GlyphMapping, embed_truetype};
 
 use super::boxes::Link;
+use super::draw::{Cap, Gradient, GradientKind, Join, Matrix, Paint, PathOp, Stroke};
 use super::fonts::Fonts;
 use super::image::{Images, Pixels};
-use super::layout::{Canvas, Item, paginate};
+use super::layout::{Group, Item, Shape};
+use super::paged::PageOut;
 use super::shaping::Unicode;
-use super::style::{Color, PageStyle};
+use super::style::Color;
 use super::svg;
 use crate::pdf_error;
 
@@ -54,9 +57,13 @@ fn embed_font(
     Ok(EmbeddedFont { reference, codes })
 }
 
-fn embed_images(doc: &mut Document, images: Images) -> Vec<ObjRef> {
+fn embed_images(doc: &mut Document, images: Images, used: &[bool]) -> Vec<Option<ObjRef>> {
     let mut references = Vec::with_capacity(images.list.len());
-    for image in images.list {
+    for (index, image) in images.list.into_iter().enumerate() {
+        if !used.get(index).copied().unwrap_or(false) {
+            references.push(None);
+            continue;
+        }
         let mut dict = Dict::new();
         dict.insert("Type", Object::name("XObject"));
         dict.insert("Subtype", Object::name("Image"));
@@ -105,7 +112,7 @@ fn embed_images(doc: &mut Document, images: Images) -> Vec<ObjRef> {
                 samples
             }
         };
-        references.push(doc.add(Stream::new(dict, data)));
+        references.push(Some(doc.add(Stream::new(dict, data))));
     }
     references
 }
@@ -133,146 +140,217 @@ struct Bookmark {
     dest: Destination,
 }
 
+/// Document information.
+#[derive(Clone, Debug, Default)]
+pub struct Info {
+    pub title: String,
+    pub author: String,
+    pub subject: String,
+    pub keywords: String,
+}
+
+/// What the pages need from the document's resources.
+#[derive(Default)]
+struct Usage {
+    glyphs: BTreeMap<usize, BTreeMap<(u16, Unicode), ()>>,
+    alphas: BTreeMap<u32, usize>,
+    images: Vec<bool>,
+    /// Gradients by the address of their shared definition, numbered in order of use.
+    gradients: Vec<std::rc::Rc<Gradient>>,
+}
+
+impl Usage {
+    fn alpha(&mut self, alpha: f32) {
+        if alpha < 1.0 {
+            let next = self.alphas.len();
+            self.alphas.entry(alpha.to_bits()).or_insert(next);
+        }
+    }
+
+    fn visit(&mut self, item: &Item, image_text: &[Vec<svg::Glyph>]) {
+        match item {
+            Item::Text {
+                face,
+                glyphs,
+                color,
+                ..
+            } => {
+                let chars = self.glyphs.entry(*face).or_default();
+                for glyph in glyphs {
+                    chars.entry((glyph.gid, glyph.unicode.clone())).or_default();
+                }
+                self.alpha(color.a);
+            }
+            Item::Image { id, .. } => {
+                if *id >= self.images.len() {
+                    self.images.resize(*id + 1, false);
+                }
+                self.images[*id] = true;
+                for glyph in image_text.get(*id).into_iter().flatten() {
+                    self.glyphs
+                        .entry(glyph.face)
+                        .or_default()
+                        .entry((glyph.gid, glyph.unicode.clone()))
+                        .or_default();
+                }
+            }
+            Item::Rect { color, .. } | Item::Dashes { color, .. } => self.alpha(color.a),
+            Item::Path { shape, .. } => {
+                match &shape.fill {
+                    Some(Paint::Solid(color)) => self.alpha(color.a),
+                    Some(Paint::Gradient(gradient)) => {
+                        if !self
+                            .gradients
+                            .iter()
+                            .any(|known| std::rc::Rc::ptr_eq(known, gradient))
+                        {
+                            self.gradients.push(std::rc::Rc::clone(gradient));
+                        }
+                        if let Opacity::Uniform(alpha) = opacity(gradient) {
+                            self.alpha(alpha);
+                        }
+                    }
+                    None => {}
+                }
+                if let Some(stroke) = &shape.stroke {
+                    self.alpha(stroke.color.a);
+                }
+            }
+            Item::Group(group) => {
+                self.alpha(group.alpha);
+                for item in &group.items {
+                    self.visit(item, image_text);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where the anchors, bookmarks, and links of a page are, in page coordinates: those of a
+/// group moved by its position when the group is not turned or scaled.
+fn marks<'i>(items: &'i [Item], dx: f32, dy: f32, out: &mut Vec<(f32, f32, &'i Item)>) {
+    for item in items {
+        match item {
+            Item::Anchor { .. } | Item::Bookmark { .. } | Item::Link { .. } => {
+                out.push((dx, dy, item));
+            }
+            Item::Group(group) if group.transform.is_identity() => {
+                marks(&group.items, dx + group.x, dy + group.y, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn write(
-    mut canvas: Canvas,
+    pages: Vec<PageOut>,
     fonts: &Fonts,
     mut images: Images,
-    page: PageStyle,
-    title: &str,
+    info: &Info,
 ) -> Result<Vec<u8>, GoatError> {
-    let content_height = (page.height - page.margin[0] - page.margin[2]).max(1.0);
-    let slices = paginate(&canvas, content_height);
-    let mut pages_items = Vec::with_capacity(slices.len());
-    for slice in &slices {
-        let mut items = Vec::new();
-        for deco in &canvas.decos {
-            items.extend(deco.items(slice.start, slice.end));
-        }
-        let mut top = slice.start - slice.header;
-        for &index in &slice.repeats {
-            let repeat = &canvas.repeats[index];
-            for item in &repeat.items {
-                let mut item = item.clone();
-                item.translate(0.0, top - repeat.top);
-                items.push(item);
-            }
-            top += repeat.height;
-        }
-        for unit in &mut canvas.units[slice.units.clone()] {
-            items.append(&mut unit.items);
-        }
-        for overlay in &canvas.overlays {
-            if overlay.anchor >= slice.start && overlay.anchor < slice.end {
-                let dy = overlay.align.map_or(0.0, |align| {
-                    (align.bottom.min(slice.end) - overlay.anchor - align.occupied).max(0.0)
-                        * align.ratio
-                });
-                for item in &overlay.items {
-                    let mut item = item.clone();
-                    item.translate(0.0, dy);
-                    items.push(item);
-                }
-            }
-        }
-        for item in &canvas.fixed {
-            let mut item = item.clone();
-            item.translate(0.0, slice.start - slice.header);
-            items.push(item);
-        }
-        pages_items.push(items);
-    }
-    let mut doc = Document::new();
-    let page_refs: Vec<ObjRef> = slices.iter().map(|_| doc.reserve()).collect();
-    let mut used: BTreeMap<usize, BTreeMap<(u16, Unicode), ()>> = BTreeMap::new();
-    let mut alphas: BTreeMap<u32, usize> = BTreeMap::new();
-    let mut anchors = HashMap::new();
-    let mut bookmarks = Vec::new();
-    for (index, items) in pages_items.iter().enumerate() {
-        let destination = |x: f32, y: f32| Destination {
-            page: index,
-            x: (page.margin[3] + x) * 0.75,
-            y: (page.height - page.margin[0] - y + slices[index].start - slices[index].header)
-                * 0.75,
-        };
-        for item in items {
-            match item {
-                Item::Text {
-                    face,
-                    glyphs,
-                    color,
-                    ..
-                } => {
-                    let chars = used.entry(*face).or_default();
-                    for glyph in glyphs {
-                        chars.entry((glyph.gid, glyph.unicode.clone())).or_default();
-                    }
-                    if color.a < 1.0 {
-                        let next = alphas.len();
-                        alphas.entry(color.a.to_bits()).or_insert(next);
-                    }
-                }
-                Item::Image { id, .. } => {
-                    for glyph in &images.list[*id].text {
-                        used.entry(glyph.face)
-                            .or_default()
-                            .entry((glyph.gid, glyph.unicode.clone()))
-                            .or_default();
-                    }
-                }
-                Item::Rect { color, .. } | Item::Dashes { color, .. } => {
-                    if color.a < 1.0 {
-                        let next = alphas.len();
-                        alphas.entry(color.a.to_bits()).or_insert(next);
-                    }
-                }
-                Item::Anchor { x, y, name } => {
-                    anchors
-                        .entry(name.clone())
-                        .or_insert_with(|| destination(*x, *y));
-                }
-                Item::Bookmark { x, y, level, title } => bookmarks.push(Bookmark {
-                    level: *level,
-                    title: title.clone(),
-                    dest: destination(*x, *y),
-                }),
-                _ => {}
-            }
-        }
-    }
-    let mut embedded = HashMap::new();
-    let mut resources = Dict::new();
-    let mut font_resources = Dict::new();
-    for (id, chars) in used {
-        let font = embed_font(&mut doc, fonts, id, &chars)?;
-        font_resources.insert(format!("F{id}"), font.reference);
-        embedded.insert(id, font);
-    }
-    resources.insert("Font", font_resources);
     let image_text: Vec<_> = images
         .list
         .iter_mut()
         .map(|image| std::mem::take(&mut image.text))
         .collect();
-    let image_refs = embed_images(&mut doc, images);
+    let mut usage = Usage::default();
+    for page in &pages {
+        if page.background.visible() {
+            usage.alpha(page.background.a);
+        }
+        for item in &page.items {
+            usage.visit(item, &image_text);
+        }
+    }
+    let mut doc = Document::new();
+    let page_refs: Vec<ObjRef> = pages.iter().map(|_| doc.reserve()).collect();
+    let mut anchors = HashMap::new();
+    let mut bookmarks = Vec::new();
+    let mut page_marks = Vec::with_capacity(pages.len());
+    for (index, page) in pages.iter().enumerate() {
+        let mut found = Vec::new();
+        marks(&page.items, 0.0, 0.0, &mut found);
+        let destination = |x: f32, y: f32| Destination {
+            page: index,
+            x: x * 0.75,
+            y: (page.height - y) * 0.75,
+        };
+        for &(dx, dy, item) in &found {
+            match item {
+                Item::Anchor { x, y, name } => {
+                    anchors
+                        .entry(name.clone())
+                        .or_insert_with(|| destination(dx + x, dy + y));
+                }
+                Item::Bookmark { x, y, level, title } => bookmarks.push(Bookmark {
+                    level: *level,
+                    title: title.clone(),
+                    dest: destination(dx + x, dy + y),
+                }),
+                _ => {}
+            }
+        }
+        page_marks.push(
+            found
+                .into_iter()
+                .filter_map(|(dx, dy, item)| match item {
+                    Item::Link { x, y, w, h, target } => {
+                        Some((dx + x, dy + y, *w, *h, target.clone()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    let mut embedded = HashMap::new();
+    let mut resources = Dict::new();
+    let mut font_resources = Dict::new();
+    for (id, chars) in &usage.glyphs {
+        let font = embed_font(&mut doc, fonts, *id, chars)?;
+        font_resources.insert(format!("F{id}"), font.reference);
+        embedded.insert(*id, font);
+    }
+    resources.insert("Font", font_resources);
+    let image_refs = embed_images(&mut doc, images, &usage.images);
     let mut xobjects = Dict::new();
     for (id, reference) in image_refs.into_iter().enumerate() {
-        xobjects.insert(format!("Im{id}"), reference);
+        if let Some(reference) = reference {
+            xobjects.insert(format!("Im{id}"), reference);
+        }
     }
     resources.insert("XObject", xobjects);
     let mut states = Dict::new();
-    for (&bits, &id) in &alphas {
+    for (&bits, &id) in &usage.alphas {
         let mut state = Dict::new();
         state.insert("Type", Object::name("ExtGState"));
         state.insert("ca", f32::from_bits(bits));
         state.insert("CA", f32::from_bits(bits));
         states.insert(format!("A{id}"), doc.add(state));
     }
+    for (index, gradient) in usage.gradients.iter().enumerate() {
+        if opacity(gradient) == Opacity::Varying {
+            states.insert(format!("M{index}"), opacity_mask(&mut doc, gradient));
+        }
+    }
     resources.insert("ExtGState", states);
+    let mut shadings = Dict::new();
+    for (index, gradient) in usage.gradients.iter().enumerate() {
+        let shading = shading(gradient);
+        shadings.insert(format!("Sh{index}"), doc.add(shading));
+    }
+    resources.insert("Shading", shadings);
     let resources = doc.add(resources);
-    for (index, items) in pages_items.iter().enumerate() {
+    let painter = Painter {
+        fonts: &embedded,
+        alphas: &usage.alphas,
+        image_text: &image_text,
+        gradients: &usage.gradients,
+    };
+    for (index, page) in pages.iter().enumerate() {
         let mut stream = String::new();
-        if canvas.background.visible() {
-            let c = canvas.background;
+        if page.background.visible() {
+            let c = page.background;
             let _ = writeln!(
                 stream,
                 "q {} {} {} rg 0 0 {} {} re f Q",
@@ -283,47 +361,45 @@ pub fn write(
                 page.height * 0.75
             );
         }
-        let _ = writeln!(
-            stream,
-            "q 0.75 0 0 -0.75 {} {} cm",
-            page.margin[3] * 0.75,
-            (page.height - page.margin[0] + slices[index].start - slices[index].header) * 0.75
-        );
-        let mut annotations = Vec::new();
-        for item in items {
-            match item {
-                Item::Link { x, y, w, h, target } => {
-                    let top = (page.height - page.margin[0] - y + slices[index].start
-                        - slices[index].header)
-                        * 0.75;
-                    let left = (page.margin[3] + x) * 0.75;
-                    let mut annotation = Dict::new();
-                    annotation.insert("Type", Object::name("Annot"));
-                    annotation.insert("Subtype", Object::name("Link"));
-                    annotation.insert("Rect", array([left, top - h * 0.75, left + w * 0.75, top]));
-                    annotation.insert("Border", array([0.0, 0.0, 0.0]));
-                    annotation.insert("P", page_refs[index]);
-                    match target {
-                        Link::Anchor(name) => {
-                            let Some(dest) = anchors.get(name) else {
-                                continue;
-                            };
-                            annotation.insert("Dest", dest_object(*dest, &page_refs));
-                        }
-                        Link::Uri(uri) => {
-                            let mut action = Dict::new();
-                            action.insert("S", Object::name("URI"));
-                            action.insert("URI", Object::string(uri.as_bytes()));
-                            annotation.insert("A", action);
-                        }
-                    }
-                    annotations.push(Object::Reference(doc.add(annotation)));
-                }
-                Item::Anchor { .. } | Item::Bookmark { .. } => {}
-                _ => paint(&mut stream, item, &embedded, &alphas, &image_text),
+        let _ = writeln!(stream, "q 0.75 0 0 -0.75 0 {} cm", page.height * 0.75);
+        // Drawings behind the text first, then everything else in order.
+        for item in &page.items {
+            if matches!(item, Item::Group(group) if group.behind) {
+                painter.paint(&mut stream, item);
+            }
+        }
+        for item in &page.items {
+            if !matches!(item, Item::Group(group) if group.behind) {
+                painter.paint(&mut stream, item);
             }
         }
         stream.push_str("Q\n");
+        let mut annotations = Vec::new();
+        for (x, y, w, h, target) in &page_marks[index] {
+            let top = (page.height - y) * 0.75;
+            let left = x * 0.75;
+            let mut annotation = Dict::new();
+            annotation.insert("Type", Object::name("Annot"));
+            annotation.insert("Subtype", Object::name("Link"));
+            annotation.insert("Rect", array([left, top - h * 0.75, left + w * 0.75, top]));
+            annotation.insert("Border", array([0.0, 0.0, 0.0]));
+            annotation.insert("P", page_refs[index]);
+            match target {
+                Link::Anchor(name) => {
+                    let Some(dest) = anchors.get(name) else {
+                        continue;
+                    };
+                    annotation.insert("Dest", dest_object(*dest, &page_refs));
+                }
+                Link::Uri(uri) => {
+                    let mut action = Dict::new();
+                    action.insert("S", Object::name("URI"));
+                    action.insert("URI", Object::string(uri.as_bytes()));
+                    annotation.insert("A", action);
+                }
+            }
+            annotations.push(Object::Reference(doc.add(annotation)));
+        }
         let content = doc.add(Stream::new(Dict::new(), stream.into_bytes()));
         let mut dict = Dict::new();
         dict.insert("Type", Object::name("Page"));
@@ -341,13 +417,20 @@ pub fn write(
             .map_err(pdf_error)?;
     }
     outlines(&mut doc, &bookmarks, &page_refs)?;
-    let mut info = Dict::new();
-    if !title.is_empty() {
-        info.insert("Title", Object::text(title));
+    let mut dict = Dict::new();
+    for (key, value) in [
+        ("Title", &info.title),
+        ("Author", &info.author),
+        ("Subject", &info.subject),
+        ("Keywords", &info.keywords),
+    ] {
+        if !value.is_empty() {
+            dict.insert(key, Object::text(value));
+        }
     }
-    info.insert("Producer", Object::text("pdf-goat"));
-    info.insert("CreationDate", PdfString::literal(PdfDate::now().format()));
-    doc.set_info(info);
+    dict.insert("Producer", Object::text("pdf-goat"));
+    dict.insert("CreationDate", PdfString::literal(PdfDate::now().format()));
+    doc.set_info(dict);
     doc.save_to_bytes(&SaveOptions {
         compress_streams: true,
         new_id: true,
@@ -357,10 +440,298 @@ pub fn write(
     .map_err(pdf_error)
 }
 
+/// How opaque a gradient's stops are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Opacity {
+    Opaque,
+    /// Every stop as transparent as the others: one constant alpha.
+    Uniform(f32),
+    /// Stops of different opacity: painted through a soft mask.
+    Varying,
+}
+
+fn opacity(gradient: &Gradient) -> Opacity {
+    let mut alphas = gradient.stops.iter().map(|stop| stop.1.a);
+    let Some(first) = alphas.next() else {
+        return Opacity::Opaque;
+    };
+    if alphas.any(|alpha| (alpha - first).abs() > 1e-4) {
+        Opacity::Varying
+    } else if first < 1.0 {
+        Opacity::Uniform(first)
+    } else {
+        Opacity::Opaque
+    }
+}
+
+/// The soft mask of a gradient whose stops differ in opacity: a luminosity group that
+/// paints the gradient's geometry in gray, each stop as light as it is opaque.
+fn opacity_mask(doc: &mut Document, gradient: &Gradient) -> ObjRef {
+    let gray = Gradient {
+        kind: gradient.kind,
+        stops: gradient
+            .stops
+            .iter()
+            .map(|&(at, color)| {
+                (
+                    at,
+                    Color {
+                        r: color.a,
+                        g: color.a,
+                        b: color.a,
+                        a: 1.0,
+                    },
+                )
+            })
+            .collect(),
+    };
+    let shading = doc.add(shading(&gray));
+    let mut shadings = Dict::new();
+    shadings.insert("S0", shading);
+    let mut resources = Dict::new();
+    resources.insert("Shading", shadings);
+    let mut group = Dict::new();
+    group.insert("Type", Object::name("Group"));
+    group.insert("S", Object::name("Transparency"));
+    group.insert("CS", Object::name("DeviceRGB"));
+    let mut form = Dict::new();
+    form.insert("Type", Object::name("XObject"));
+    form.insert("Subtype", Object::name("Form"));
+    // The mask covers everything the shading can reach; the path's clip bounds it.
+    form.insert("BBox", array([-1.0e5, -1.0e5, 1.0e5, 1.0e5]));
+    form.insert("Group", group);
+    form.insert("Resources", resources);
+    let form = doc.add(Stream::new(form, b"/S0 sh".to_vec()));
+    let mut mask = Dict::new();
+    mask.insert("Type", Object::name("Mask"));
+    mask.insert("S", Object::name("Luminosity"));
+    mask.insert("G", form);
+    let mut state = Dict::new();
+    state.insert("Type", Object::name("ExtGState"));
+    state.insert("SMask", mask);
+    doc.add(state)
+}
+
+/// An axial or radial shading over the gradient's stops in DeviceRGB.
+fn shading(gradient: &Gradient) -> Dict {
+    let mut stops: Vec<(f32, Color)> = gradient.stops.clone();
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if stops.is_empty() {
+        stops.push((0.0, Color::BLACK));
+    }
+    let rgb = |c: Color| array([c.r, c.g, c.b]);
+    let exponential = |from: Color, to: Color| {
+        let mut function = Dict::new();
+        function.insert("FunctionType", 2);
+        function.insert("Domain", array([0.0, 1.0]));
+        function.insert("C0", rgb(from));
+        function.insert("C1", rgb(to));
+        function.insert("N", 1);
+        Object::Dict(function)
+    };
+    let first = stops[0];
+    let last = stops[stops.len() - 1];
+    let function = if stops.len() == 1 {
+        exponential(first.1, first.1)
+    } else {
+        // A stitching function: one exponential piece between each pair of stops, over the
+        // stops' own range, held flat before the first and after the last.
+        let mut pieces = Vec::new();
+        let mut bounds = Vec::new();
+        let mut encode = Vec::new();
+        let mut points = vec![(0.0f32, first.1)];
+        points.extend(
+            stops
+                .iter()
+                .map(|&(offset, color)| (offset.clamp(0.0, 1.0), color)),
+        );
+        points.push((1.0, last.1));
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if b.0 - a.0 <= 1e-6 {
+                continue;
+            }
+            if !pieces.is_empty() {
+                bounds.push(a.0);
+            }
+            pieces.push(exponential(a.1, b.1));
+            encode.extend([0.0, 1.0]);
+        }
+        if pieces.is_empty() {
+            exponential(first.1, first.1)
+        } else {
+            let mut function = Dict::new();
+            function.insert("FunctionType", 3);
+            function.insert("Domain", array([0.0, 1.0]));
+            function.insert("Functions", Object::Array(pieces));
+            function.insert("Bounds", array(bounds));
+            function.insert("Encode", array(encode));
+            Object::Dict(function)
+        }
+    };
+    let mut dict = Dict::new();
+    dict.insert("ColorSpace", Object::name("DeviceRGB"));
+    match gradient.kind {
+        GradientKind::Linear { from, to } => {
+            dict.insert("ShadingType", 2);
+            dict.insert("Coords", array([from.0, from.1, to.0, to.1]));
+        }
+        GradientKind::Radial { center, radius } => {
+            dict.insert("ShadingType", 3);
+            dict.insert(
+                "Coords",
+                array([
+                    center.0,
+                    center.1,
+                    0.0,
+                    center.0,
+                    center.1,
+                    radius.max(0.01),
+                ]),
+            );
+        }
+    }
+    dict.insert("Function", function);
+    dict.insert(
+        "Extend",
+        Object::Array(vec![Object::Bool(true), Object::Bool(true)]),
+    );
+    dict
+}
+
+struct Painter<'p> {
+    fonts: &'p HashMap<usize, EmbeddedFont>,
+    alphas: &'p BTreeMap<u32, usize>,
+    image_text: &'p [Vec<svg::Glyph>],
+    gradients: &'p [std::rc::Rc<Gradient>],
+}
+
 fn set_color(out: &mut String, color: Color, alphas: &BTreeMap<u32, usize>) {
     let _ = writeln!(out, "{} {} {} rg", color.r, color.g, color.b);
     if let Some(id) = alphas.get(&color.a.to_bits()) {
         let _ = writeln!(out, "/A{id} gs");
+    }
+}
+
+fn path_ops(out: &mut String, ops: &[PathOp]) {
+    for op in ops {
+        let _ = match *op {
+            PathOp::Move(x, y) => write!(out, "{x} {y} m "),
+            PathOp::Line(x, y) => write!(out, "{x} {y} l "),
+            PathOp::Cubic(a, b, c, d, e, f) => write!(out, "{a} {b} {c} {d} {e} {f} c "),
+            PathOp::Close => write!(out, "h "),
+        };
+    }
+}
+
+fn stroke_state(out: &mut String, stroke: &Stroke, alphas: &BTreeMap<u32, usize>) {
+    let c = stroke.color;
+    let _ = write!(out, "{} {} {} RG {} w ", c.r, c.g, c.b, stroke.width);
+    let _ = write!(
+        out,
+        "{} J {} j ",
+        match stroke.cap {
+            Cap::Butt => 0,
+            Cap::Round => 1,
+            Cap::Square => 2,
+        },
+        match stroke.join {
+            Join::Miter => 0,
+            Join::Round => 1,
+            Join::Bevel => 2,
+        }
+    );
+    if !stroke.dash.is_empty() && stroke.dash.iter().any(|&length| length > 0.0) {
+        out.push('[');
+        for length in &stroke.dash {
+            let _ = write!(out, "{length} ");
+        }
+        out.push_str("] 0 d ");
+    }
+    if let Some(id) = alphas.get(&c.a.to_bits()) {
+        let _ = write!(out, "/A{id} gs ");
+    }
+}
+
+impl Painter<'_> {
+    fn paint(&self, out: &mut String, item: &Item) {
+        match item {
+            Item::Group(group) => self.group(out, group),
+            Item::Path { x, y, shape } => self.path(out, *x, *y, shape),
+            _ => paint(out, item, self.fonts, self.alphas, self.image_text),
+        }
+    }
+
+    fn group(&self, out: &mut String, group: &Group) {
+        if group.alpha <= 0.0 {
+            return;
+        }
+        out.push_str("q\n");
+        let _ = writeln!(out, "1 0 0 1 {} {} cm", group.x, group.y);
+        if !group.transform.is_identity() {
+            let Matrix([a, b, c, d, e, f]) = group.transform;
+            let _ = writeln!(out, "{a} {b} {c} {d} {e} {f} cm");
+        }
+        if let Some(clip) = &group.clip {
+            path_ops(out, &clip.ops);
+            out.push_str("W n\n");
+        }
+        if let Some(id) = self.alphas.get(&group.alpha.to_bits()) {
+            let _ = writeln!(out, "/A{id} gs");
+        }
+        for item in &group.items {
+            self.paint(out, item);
+        }
+        out.push_str("Q\n");
+    }
+
+    fn path(&self, out: &mut String, x: f32, y: f32, shape: &Shape) {
+        if shape.path.ops.is_empty() {
+            return;
+        }
+        let rule = if shape.even_odd { "*" } else { "" };
+        out.push_str("q\n");
+        let _ = writeln!(out, "1 0 0 1 {x} {y} cm");
+        match &shape.fill {
+            Some(Paint::Solid(color)) if color.visible() => {
+                set_color(out, *color, self.alphas);
+                path_ops(out, &shape.path.ops);
+                let _ = writeln!(out, "f{rule}");
+            }
+            Some(Paint::Gradient(gradient)) => {
+                if let Some(index) = self
+                    .gradients
+                    .iter()
+                    .position(|known| std::rc::Rc::ptr_eq(known, gradient))
+                {
+                    out.push_str("q ");
+                    path_ops(out, &shape.path.ops);
+                    let _ = write!(out, "W{rule} n ");
+                    match opacity(gradient) {
+                        Opacity::Varying => {
+                            let _ = write!(out, "/M{index} gs ");
+                        }
+                        Opacity::Uniform(alpha) => {
+                            if let Some(id) = self.alphas.get(&alpha.to_bits()) {
+                                let _ = write!(out, "/A{id} gs ");
+                            }
+                        }
+                        Opacity::Opaque => {}
+                    }
+                    let _ = writeln!(out, "/Sh{index} sh Q");
+                }
+            }
+            _ => {}
+        }
+        if let Some(stroke) = &shape.stroke
+            && stroke.width > 0.0
+            && stroke.color.visible()
+        {
+            stroke_state(out, stroke, self.alphas);
+            path_ops(out, &shape.path.ops);
+            out.push_str("S\n");
+        }
+        out.push_str("Q\n");
     }
 }
 

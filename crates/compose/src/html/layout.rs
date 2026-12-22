@@ -10,13 +10,14 @@ use unicode_bidi::{BidiInfo, Level};
 use unicode_linebreak::{BreakOpportunity, linebreaks};
 use unicode_script::{Script, UnicodeScript};
 
-use super::boxes::{Block, Inline, Kind, Link, Marks, SharedStyle};
+use super::boxes::{Anchor, Block, Fixed, Inline, Kind, Link, Marks, SharedStyle};
+use super::draw::{Matrix, Paint, Path, Stroke};
 use super::fonts::{FaceId, Fonts};
 use super::image::{ImageId, Images};
 use super::position::{FloatArea, Overlay, Positioned};
 use super::style::{
-    BorderStyle, Break, Color, Decoration, Display, Len, PageStyle, Position, Style, TextAlign,
-    Transform, VAlign,
+    BorderStyle, Break, Color, Decoration, Display, Leader, Len, LineHeight, PageStyle, Position,
+    Style, TabAlign, TextAlign, Transform, VAlign, WhiteSpace,
 };
 
 pub use super::shaping::Glyph;
@@ -78,6 +79,63 @@ pub enum Item {
         level: u8,
         title: String,
     },
+    /// A path filled, stroked, or both, its coordinates relative to (x, y).
+    Path {
+        x: f32,
+        y: f32,
+        shape: Rc<Shape>,
+    },
+    /// Items drawn together, moved, turned, clipped, or faded as one.
+    Group(Box<Group>),
+    /// The place of the reference to note `id`: the note goes on the page this lands on.
+    Note {
+        id: usize,
+    },
+}
+
+/// What [`Item::Path`] draws.
+#[derive(Clone, Debug)]
+pub struct Shape {
+    pub path: Path,
+    pub fill: Option<Paint>,
+    pub even_odd: bool,
+    pub stroke: Option<Stroke>,
+}
+
+/// What [`Item::Group`] draws: `items` in coordinates relative to (x, y), mapped through
+/// `transform` first.
+#[derive(Clone)]
+pub struct Group {
+    pub x: f32,
+    pub y: f32,
+    /// Whether `x`, and `y`, are page coordinates that moving the flow leaves alone.
+    pub page_x: bool,
+    pub page_y: bool,
+    /// Painted before the page's other content.
+    pub behind: bool,
+    pub transform: Matrix,
+    /// A clip in the group's coordinates, before `transform`.
+    pub clip: Option<Rc<Path>>,
+    /// Opacity applied to every item.
+    pub alpha: f32,
+    pub items: Vec<Item>,
+}
+
+impl Group {
+    /// A group of `items` at (x, y) with nothing else applied.
+    pub fn at(x: f32, y: f32, items: Vec<Item>) -> Self {
+        Self {
+            x,
+            y,
+            page_x: false,
+            page_y: false,
+            behind: false,
+            transform: Matrix::IDENTITY,
+            clip: None,
+            alpha: 1.0,
+            items,
+        }
+    }
 }
 
 impl Item {
@@ -89,7 +147,18 @@ impl Item {
             | Item::Image { x, y, .. }
             | Item::Link { x, y, .. }
             | Item::Anchor { x, y, .. }
-            | Item::Bookmark { x, y, .. } => (x, y),
+            | Item::Bookmark { x, y, .. }
+            | Item::Path { x, y, .. } => (x, y),
+            Item::Group(group) => {
+                if !group.page_x {
+                    group.x += dx;
+                }
+                if !group.page_y {
+                    group.y += dy;
+                }
+                return;
+            }
+            Item::Note { .. } => return,
         };
         *x += dx;
         *y += dy;
@@ -101,6 +170,8 @@ pub struct Unit {
     pub bottom: f32,
     pub start: f32,
     pub forced: bool,
+    /// The unit starts a new column.
+    pub column: bool,
     pub avoid: bool,
     pub items: Vec<Item>,
 }
@@ -274,6 +345,7 @@ pub(super) struct State<'a> {
     frames: Vec<Option<f32>>,
     pending_start: Option<f32>,
     forced: bool,
+    column: bool,
     avoid: bool,
     inside: Vec<usize>,
     pub pending: Vec<Item>,
@@ -456,6 +528,7 @@ impl<'a> Engine<'a> {
     pub fn push_unit(&mut self, top: f32, bottom: f32, mut items: Vec<Item>) {
         let start = self.state.pending_start.take().unwrap_or(top).min(top);
         let forced = std::mem::take(&mut self.state.forced);
+        let column = std::mem::take(&mut self.state.column);
         let avoid = std::mem::take(&mut self.state.avoid)
             || self
                 .state
@@ -472,6 +545,7 @@ impl<'a> Engine<'a> {
             bottom,
             start,
             forced,
+            column,
             avoid,
             items,
         });
@@ -527,8 +601,9 @@ impl<'a> Engine<'a> {
         let frame = border[1] + border[3] + padding[1] + padding[3];
         let margins = s.margin.map(|len| len.or_zero(available));
         let auto_width = (available - margins[1] - margins[3] - frame).max(0.0);
-        let image_size = match block.kind {
-            Kind::Image(id) => Some(self.image_size(id, s, available)),
+        let image_size = match &block.kind {
+            Kind::Image(id) => Some(self.image_size(*id, s, available)),
+            Kind::Fixed(fixed) => Some((fixed.width, fixed.height)),
             _ => None,
         };
         let mut width = geom.as_ref().map_or_else(
@@ -551,11 +626,12 @@ impl<'a> Engine<'a> {
         let first_repeat = self.state.repeats.len();
         match s.break_before {
             Break::Page => self.state.forced = true,
+            Break::Column => self.state.column = true,
             Break::Avoid => self.state.avoid = true,
             Break::Auto => {}
         }
-        if s.break_before == Break::Page
-            || (self.state.forced && self.state.pending_start.is_none())
+        if matches!(s.break_before, Break::Page | Break::Column)
+            || ((self.state.forced || self.state.column) && self.state.pending_start.is_none())
         {
             cursor.margin = Margin::default();
             self.state.pending_start = Some(cursor.y);
@@ -588,7 +664,7 @@ impl<'a> Engine<'a> {
         if top_edge != 0.0
             || s.float.is_some()
             || matches!(s.position, Position::Absolute | Position::Fixed)
-            || matches!(block.kind, Kind::Table(_) | Kind::Image(_))
+            || matches!(block.kind, Kind::Table(_) | Kind::Image(_) | Kind::Fixed(_))
             || matches!(s.display, Display::Flex | Display::Grid)
         {
             self.resolve(cursor);
@@ -618,6 +694,11 @@ impl<'a> Engine<'a> {
                 }];
                 self.push_unit(cursor.y, cursor.y + height, items);
                 cursor.y += height;
+            }
+            Kind::Fixed(fixed) => {
+                let items = fixed_items(fixed, cx, cursor.y);
+                self.push_unit(cursor.y, cursor.y + fixed.height, items);
+                cursor.y += fixed.height;
             }
         }
         if self.state.markers.len() > marker_start {
@@ -715,6 +796,7 @@ impl<'a> Engine<'a> {
         cursor.margin.add(margins[2]);
         match s.break_after {
             Break::Page => self.state.forced = true,
+            Break::Column => self.state.column = true,
             Break::Avoid => self.state.avoid = true,
             Break::Auto => {}
         }
@@ -770,6 +852,10 @@ impl<'a> Engine<'a> {
             Kind::Table(table) => {
                 let geom = self.table_geometry(table, &block.style, width);
                 self.table(table, 0.0, geom, &mut cursor);
+            }
+            Kind::Fixed(fixed) => {
+                self.push_unit(0.0, fixed.height, fixed_items(fixed, 0.0, 0.0));
+                cursor.y = fixed.height;
             }
         }
         if block.style.position != Position::Static {
@@ -839,6 +925,7 @@ impl<'a> Engine<'a> {
                 previous.bottom = previous.bottom.max(unit.bottom);
                 previous.start = previous.start.min(unit.start);
                 previous.forced |= unit.forced;
+                previous.column |= unit.column;
                 previous.avoid |= unit.avoid;
                 previous.items.append(&mut unit.items);
             } else {
@@ -847,6 +934,7 @@ impl<'a> Engine<'a> {
         }
         for unit in merged {
             self.state.forced |= unit.forced;
+            self.state.column |= unit.column;
             self.state.avoid |= unit.avoid;
             self.note_start(unit.start);
             self.push_unit(unit.top, unit.bottom, unit.items);
@@ -887,18 +975,41 @@ impl<'a> Engine<'a> {
     }
 
     fn strut(&mut self, style: &Style) -> (f32, f32) {
+        if !style.strut {
+            return (0.0, 0.0);
+        }
         let face = self.fonts.primary(style.family, style.weight, style.italic);
         self.extents(style, face)
     }
 
     fn extents(&self, style: &Style, face: Option<FaceId>) -> (f32, f32) {
-        let (ascent, descent) = face.map_or((0.8, 0.2), |id| {
-            (self.fonts.faces[id].ascent, self.fonts.faces[id].descent)
+        let (ascent, descent, gap) = face.map_or((0.8, 0.2, 0.0), |id| {
+            let face = &self.fonts.faces[id];
+            (face.ascent, face.descent, face.line_gap)
         });
         let a = ascent * style.font_size;
         let d = descent * style.font_size;
-        let leading = (style.used_line_height(a + d) - a - d) / 2.0;
-        (a + leading, d + leading)
+        // Word processors measure a line with the font's line gap and put any extra
+        // space above the text.
+        let natural = a + d + gap * style.font_size;
+        match style.line_height {
+            LineHeight::Font(_) | LineHeight::AtLeast(_) => {
+                let line = style.used_line_height(natural);
+                (line - d, d)
+            }
+            LineHeight::Exact(px) => {
+                let below = if px < natural && natural > 0.0 {
+                    d * px / natural
+                } else {
+                    d
+                };
+                (px - below, below)
+            }
+            _ => {
+                let leading = (style.used_line_height(a + d) - a - d) / 2.0;
+                (a + leading, d + leading)
+            }
+        }
     }
 
     fn marker_items(&mut self, baseline: f32) -> Vec<Item> {
@@ -971,6 +1082,7 @@ impl<'a> Engine<'a> {
                 let (w, _) = self.image_size(*id, &block.style, 1.0e6);
                 (w, w)
             }
+            Kind::Fixed(fixed) => (fixed.width, fixed.width),
             Kind::Table(table) => self.table_intrinsic(table, &block.style),
             Kind::Flow(children) => {
                 let (mut min, mut max) = (0.0f32, 0.0f32);
@@ -991,6 +1103,7 @@ impl<'a> Engine<'a> {
                             (w, w)
                         }
                         Atom::Block(block) => self.intrinsic(block),
+                        Atom::Fixed(fixed) => (fixed.width, fixed.width),
                     });
                 }
                 let breaks = prepared.breaks();
@@ -1029,6 +1142,8 @@ impl<'a> Engine<'a> {
             boxes: Vec::new(),
             atoms: Vec::new(),
             glyphs: Vec::new(),
+            anchored: Vec::new(),
+            tabs: false,
         };
         let mut stack: Vec<usize> = Vec::new();
         for item in inline {
@@ -1060,9 +1175,27 @@ impl<'a> Engine<'a> {
                     let shift = stack.last().map_or(0.0, |&id| p.boxes[id].shift);
                     let offset = stack.last().map_or((0.0, 0.0), |&id| p.boxes[id].offset);
                     let text = transform(text, s.transform);
+                    let office = s.white_space == WhiteSpace::Office;
                     let mut column = 0;
                     for ch in text.chars() {
                         if matches!(ch, '\u{00ad}' | '\r') {
+                            continue;
+                        }
+                        if office {
+                            if ch == '\t' {
+                                p.tabs = true;
+                                self.special(&mut p, style, (shift, offset), Special::Tab);
+                            } else {
+                                let ch = if matches!(ch, '\n' | '\x0b' | '\x0c') {
+                                    ' '
+                                } else {
+                                    ch
+                                };
+                                self.character(&mut p, ch, style, shift, false, offset);
+                                if let Some(last) = p.chars.last_mut() {
+                                    last.hang = matches!(ch, ' ' | '\u{3000}');
+                                }
+                            }
                             continue;
                         }
                         if ch == '\t' && !s.white_space.collapses() {
@@ -1085,6 +1218,13 @@ impl<'a> Engine<'a> {
                             continue;
                         }
                         self.character(&mut p, ch, style, shift, collapsible, offset);
+                        // Preserved spaces that wrap hang past the line's end (CSS Text 3).
+                        if ch == ' '
+                            && s.white_space == WhiteSpace::PreWrap
+                            && let Some(last) = p.chars.last_mut()
+                        {
+                            last.hang = true;
+                        }
                         if ch == '\n' {
                             column = 0;
                         } else {
@@ -1096,6 +1236,45 @@ impl<'a> Engine<'a> {
                     let style = p.styles.len();
                     p.styles.push(s);
                     self.character(&mut p, '\n', style, 0.0, false, (0.0, 0.0));
+                }
+                Inline::Strut(s) | Inline::Note(_, s) | Inline::Anchored(_, s) => {
+                    let style = p.styles.len();
+                    p.styles.push(s);
+                    let shift = stack.last().map_or(0.0, |&id| p.boxes[id].shift);
+                    let offset = stack.last().map_or((0.0, 0.0), |&id| p.boxes[id].offset);
+                    let special = match item {
+                        Inline::Note(id, _) => Special::Note(*id),
+                        Inline::Anchored(anchored, _) => {
+                            p.anchored.push(anchored.as_ref());
+                            Special::Anchored(p.anchored.len() - 1)
+                        }
+                        _ => Special::Strut,
+                    };
+                    self.special(&mut p, style, (shift, offset), special);
+                }
+                Inline::Fixed(fixed, s) => {
+                    let atom = p.atoms.len();
+                    p.atoms.push(Atom::Fixed(fixed.as_ref()));
+                    let style = p.styles.len();
+                    p.styles.push(s);
+                    let shift = stack.last().map_or(0.0, |&id| p.boxes[id].shift);
+                    let offset = stack.last().map_or((0.0, 0.0), |&id| p.boxes[id].offset);
+                    p.chars.push(Character {
+                        ch: '\u{fffc}',
+                        style,
+                        face: None,
+                        glyphs: 0..0,
+                        level: Level::ltr(),
+                        advance: 0.0,
+                        before: 0.0,
+                        after: 0.0,
+                        shift,
+                        offset,
+                        collapsible: false,
+                        hang: false,
+                        atom: Some(atom),
+                        special: Special::None,
+                    });
                 }
                 Inline::Image(id, s) => {
                     let atom = p.atoms.len();
@@ -1116,7 +1295,9 @@ impl<'a> Engine<'a> {
                         shift,
                         offset,
                         collapsible: false,
+                        hang: false,
                         atom: Some(atom),
+                        special: Special::None,
                     });
                 }
                 Inline::Block(block) => {
@@ -1139,7 +1320,9 @@ impl<'a> Engine<'a> {
                         shift,
                         offset,
                         collapsible: false,
+                        hang: false,
                         atom: Some(atom),
+                        special: Special::None,
                     });
                 }
             }
@@ -1164,7 +1347,7 @@ impl<'a> Engine<'a> {
         offset: (f32, f32),
     ) {
         let s = p.styles[style];
-        let face = if matches!(ch, '\n' | '\u{200b}') {
+        let face = if matches!(ch, '\n' | '\u{200b}' | PLACE) {
             None
         } else {
             self.fonts.face_for(s.family, s.weight, s.italic, ch)
@@ -1181,7 +1364,35 @@ impl<'a> Engine<'a> {
             shift,
             offset,
             collapsible,
+            hang: false,
             atom: None,
+            special: Special::None,
+        });
+    }
+
+    /// A character standing for `special`: a tab, or a mark with no width.
+    fn special(
+        &mut self,
+        p: &mut Prepared<'_>,
+        style: usize,
+        (shift, offset): (f32, (f32, f32)),
+        special: Special,
+    ) {
+        p.chars.push(Character {
+            ch: if special == Special::Tab { '\t' } else { PLACE },
+            style,
+            face: None,
+            glyphs: 0..0,
+            level: Level::ltr(),
+            advance: 0.0,
+            before: 0.0,
+            after: 0.0,
+            shift,
+            offset,
+            collapsible: false,
+            hang: false,
+            atom: None,
+            special,
         });
     }
 
@@ -1225,6 +1436,14 @@ impl<'a> Engine<'a> {
                         fixed,
                     }
                 }
+                Atom::Fixed(fixed) => AtomBox {
+                    w: fixed.width,
+                    h: fixed.height,
+                    baseline: fixed.baseline,
+                    items: fixed_items(fixed, 0.0, 0.0),
+                    positioned: Vec::new(),
+                    fixed: Vec::new(),
+                },
             });
         }
         out
@@ -1254,6 +1473,7 @@ impl<'a> Engine<'a> {
         let mut start = 0;
         let mut line_index = 0;
         self.resolve(cursor);
+        let top = cursor.y;
         while start < p.chars.len() {
             while start < p.chars.len() && p.chars[start].collapsible {
                 start += 1;
@@ -1269,8 +1489,9 @@ impl<'a> Engine<'a> {
             let (left, right, next_float) =
                 self.float_space(x, width, cursor.y, (above + below).max(0.001));
             let available = (right - left).max(0.0);
-            let line = p.line(start, (available - indent).max(0.0), &breaks);
-            if p.width(start, p.trim_end(start, line.end)) > available
+            let origin = left - x + indent;
+            let line = p.line(start, (available - indent).max(0.0), origin, &breaks);
+            if p.measure(start, p.trim_end(start, line.end), origin, None) > available
                 && available < width
                 && next_float.is_finite()
             {
@@ -1285,6 +1506,8 @@ impl<'a> Engine<'a> {
                 width: available,
                 indent,
                 last: line.end == p.chars.len(),
+                top,
+                origin,
             };
             self.line(&line, context, cursor);
             start = line.end;
@@ -1307,15 +1530,37 @@ impl<'a> Engine<'a> {
             width,
             indent,
             last,
+            top,
+            origin,
         } = context;
         let start = line.start;
         let end = p.trim_end(start, line.end);
-        if start == end && !p.chars[start..line.end].iter().any(|c| c.ch == '\n') {
+        let marks = &p.chars[start..line.end];
+        if start == end
+            && !marks
+                .iter()
+                .any(|c| c.ch == '\n' || matches!(c.special, Special::Strut))
+        {
+            // Notes and drawings anchored in a line with nothing else still need a place.
+            if marks
+                .iter()
+                .any(|c| matches!(c.special, Special::Note(_) | Special::Anchored(_)))
+            {
+                self.resolve(cursor);
+                let items = self.line_marks(p, marks, (x + indent, cursor.y), top);
+                self.push_unit(cursor.y, cursor.y, items);
+            }
             return;
         }
-        let measured = p.width(start, end);
+        let mut tabs = Vec::new();
+        let measured = p.measure(start, end, origin, Some(&mut tabs));
         let free = (width - indent - measured).max(0.0);
-        let spaces = p.chars[start..end].iter().filter(|ch| ch.ch == ' ').count();
+        // Justification stretches only the spaces after a line's last tab.
+        let last_tab = tabs.last().map_or(start, |&(index, _, _)| index + 1);
+        let spaces = p.chars[last_tab..end]
+            .iter()
+            .filter(|ch| ch.ch == ' ')
+            .count();
         let extra = if style.text_align == TextAlign::Justify && !last && !line.hard && spaces > 0 {
             free / spaces as f32
         } else {
@@ -1334,17 +1579,43 @@ impl<'a> Engine<'a> {
         let mut px = x + indent + offset;
         for &index in &visual {
             let ch = &p.chars[start + index];
-            let right =
-                px + ch.before + ch.advance + ch.after + if ch.ch == ' ' { extra } else { 0.0 };
+            let advance = if ch.special == Special::Tab {
+                tabs.iter()
+                    .find(|&&(at, _, _)| at == start + index)
+                    .map_or(0.0, |&(_, advance, _)| advance)
+            } else {
+                ch.advance
+            };
+            let stretch = if ch.ch == ' ' && start + index >= last_tab {
+                extra
+            } else {
+                0.0
+            };
+            let right = px + ch.before + advance + ch.after + stretch;
             positions[index] = (px, right);
             px = right;
         }
         let (mut above, mut below) = self.strut(style);
-        for ch in &p.chars[start..end] {
-            let (a, d) = ch.atom.map_or_else(
-                || self.extents(p.styles[ch.style], ch.face),
-                |id| (atoms[id].baseline, atoms[id].h - atoms[id].baseline),
-            );
+        // The line's text, and the paragraph mark when it ends the line. Without a strut
+        // (Office text), a line break's font sets the height of the line it ends.
+        let measured_chars = p.chars[start..end].iter().chain(
+            marks[end - start..]
+                .iter()
+                .filter(|ch| ch.special == Special::Strut || (!style.strut && ch.ch == '\n')),
+        );
+        for ch in measured_chars {
+            if matches!(ch.special, Special::Note(_) | Special::Anchored(_)) {
+                continue;
+            }
+            let s = p.styles[ch.style];
+            let (a, d) = match ch.atom {
+                Some(id) => (atoms[id].baseline, atoms[id].h - atoms[id].baseline),
+                None if matches!(ch.special, Special::Tab | Special::Strut) || ch.ch == '\n' => {
+                    let face = self.fonts.primary(s.family, s.weight, s.italic);
+                    self.extents(s, face)
+                }
+                None => self.extents(s, ch.face),
+            };
             above = above.max(a + ch.shift);
             below = below.max(d - ch.shift);
         }
@@ -1451,11 +1722,20 @@ impl<'a> Engine<'a> {
                 }
                 continue;
             }
+            if ch.special == Special::Tab {
+                let leader = tab_leader(&tabs, start + index);
+                if leader != Leader::None {
+                    let (from, to) = positions[index];
+                    self.leader_items(&mut items, s, leader, [from, to], baseline - ch.shift);
+                }
+                continue;
+            }
             let Some(face) = ch.face else { continue };
             let mut gx = cx;
+            let stretched = start + index >= last_tab;
             for (index, glyph) in p.glyphs[ch.glyphs.clone()].iter().enumerate() {
                 let mut glyph = glyph.clone();
-                if index == 0 && ch.ch == ' ' {
+                if index == 0 && ch.ch == ' ' && stretched {
                     glyph.advance += extra;
                 }
                 let advance = glyph.advance;
@@ -1469,6 +1749,7 @@ impl<'a> Engine<'a> {
                 gx += advance;
             }
         }
+        items.extend(self.line_marks(p, marks, (x + indent + offset, y), top));
         // Decorations propagate over descendants without becoming inherited CSS values.
         decoration_items(
             &mut items,
@@ -1571,8 +1852,28 @@ struct Character {
     shift: f32,
     offset: (f32, f32),
     collapsible: bool,
+    /// A space that hangs past the end of its line instead of counting toward it.
+    hang: bool,
     atom: Option<usize>,
+    special: Special,
 }
+
+/// A character that stands for something other than a glyph.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Special {
+    None,
+    /// A tab advancing to the next tab stop.
+    Tab,
+    /// A paragraph mark: line height, no glyph.
+    Strut,
+    /// A note reference.
+    Note(usize),
+    /// An anchored drawing, by index in `Prepared::anchored`.
+    Anchored(usize),
+}
+
+/// The character that holds a place for a [`Special`] without changing line breaks.
+const PLACE: char = '\u{2060}';
 
 struct Span<'a> {
     start: usize,
@@ -1586,6 +1887,7 @@ struct Span<'a> {
 enum Atom<'a> {
     Image(ImageId, &'a Style),
     Block(&'a Block),
+    Fixed(&'a Fixed),
 }
 struct AtomBox<'a> {
     w: f32,
@@ -1601,6 +1903,9 @@ struct Prepared<'a> {
     boxes: Vec<Span<'a>>,
     atoms: Vec<Atom<'a>>,
     glyphs: Vec<Glyph>,
+    anchored: Vec<&'a super::boxes::Anchored>,
+    /// Whether any character is a tab, so widths depend on where a line starts.
+    tabs: bool,
 }
 struct Line {
     start: usize,
@@ -1615,6 +1920,24 @@ struct LineContext<'a, 'b> {
     width: f32,
     indent: f32,
     last: bool,
+    /// The top of the paragraph, for drawings anchored to it.
+    top: f32,
+    /// Where the line starts, from the start of the content box: tab stops are measured
+    /// from there.
+    origin: f32,
+}
+
+/// Items for a fixed box with its top-left corner at (x, y).
+pub(super) fn fixed_items(fixed: &Fixed, x: f32, y: f32) -> Vec<Item> {
+    fixed
+        .items
+        .iter()
+        .map(|item| {
+            let mut item = item.clone();
+            item.translate(x, y);
+            item
+        })
+        .collect()
 }
 
 impl Prepared<'_> {
@@ -1683,7 +2006,16 @@ impl Prepared<'_> {
         }
     }
     fn trim_end(&self, start: usize, mut end: usize) -> usize {
-        while end > start && (self.chars[end - 1].collapsible || self.chars[end - 1].ch == '\n') {
+        while end > start && {
+            let ch = &self.chars[end - 1];
+            ch.collapsible
+                || ch.hang
+                || ch.ch == '\n'
+                || matches!(
+                    ch.special,
+                    Special::Strut | Special::Note(_) | Special::Anchored(_)
+                )
+        } {
             end -= 1;
         }
         end
@@ -1693,6 +2025,73 @@ impl Prepared<'_> {
             .iter()
             .map(|ch| ch.before + ch.advance + ch.after)
             .sum()
+    }
+    /// The width of `chars[start..end]` set on a line that starts `origin` px from the
+    /// start of the content box, each tab advancing to its stop. `tabs` receives every
+    /// tab's index, advance, and leader.
+    fn measure(
+        &self,
+        start: usize,
+        end: usize,
+        origin: f32,
+        mut tabs: Option<&mut Vec<(usize, f32, Leader)>>,
+    ) -> f32 {
+        if !self.tabs {
+            return self.width(start, end);
+        }
+        let mut x = 0.0f32;
+        let mut index = start;
+        while index < end {
+            let ch = &self.chars[index];
+            if ch.special != Special::Tab {
+                x += ch.before + ch.advance + ch.after;
+                index += 1;
+                continue;
+            }
+            let style = self.styles[ch.style];
+            let at = origin + x;
+            let stop = style
+                .tabs
+                .iter()
+                .find(|stop| stop.position > at + 0.01)
+                .copied()
+                .unwrap_or_else(|| {
+                    let interval = if style.tab_interval > 0.0 {
+                        style.tab_interval
+                    } else {
+                        style.font_size * 4.0
+                    };
+                    let steps = ((at - style.tab_origin) / interval).floor() + 1.0;
+                    super::style::TabStop {
+                        position: style.tab_origin + steps * interval,
+                        align: TabAlign::Left,
+                        leader: Leader::None,
+                    }
+                });
+            // The text after the tab, up to the next tab or the end of the line.
+            let next = (index + 1..end)
+                .find(|&i| self.chars[i].special == Special::Tab)
+                .unwrap_or(end);
+            let segment = match stop.align {
+                TabAlign::Left => 0.0,
+                TabAlign::Right => self.width(index + 1, next),
+                TabAlign::Center => self.width(index + 1, next) / 2.0,
+                TabAlign::Decimal => {
+                    let point = (index + 1..next)
+                        .find(|&i| self.chars[i].ch == '.')
+                        .or_else(|| (index + 1..next).find(|&i| self.chars[i].ch == ','))
+                        .unwrap_or(next);
+                    self.width(index + 1, point)
+                }
+            };
+            let advance = (stop.position - at - segment).max(0.0);
+            if let Some(tabs) = tabs.as_deref_mut() {
+                tabs.push((index, advance, stop.leader));
+            }
+            x += advance;
+            index += 1;
+        }
+        x
     }
     fn breaks(&self) -> Vec<(usize, bool)> {
         let mut text = String::new();
@@ -1710,18 +2109,20 @@ impl Prepared<'_> {
             })
             .collect()
     }
-    fn line(&self, start: usize, available: f32, breaks: &[(usize, bool)]) -> Line {
+    fn line(&self, start: usize, available: f32, origin: f32, breaks: &[(usize, bool)]) -> Line {
         let break_index = breaks.partition_point(|&(end, _)| end <= start);
         let mut chosen = (self.chars.len(), true);
         let mut previous = None;
         for &(end, hard) in &breaks[break_index..] {
             let visible = self.trim_end(start, end);
-            if self.width(start, visible) > available {
+            if self.measure(start, visible, origin, None) > available {
                 if let Some(prior) = previous {
                     chosen = prior;
                 } else if self.styles[self.chars[start].style].break_words {
                     let mut split = start + 1;
-                    while split < visible && self.width(start, split + 1) <= available {
+                    while split < visible
+                        && self.measure(start, split + 1, origin, None) <= available
+                    {
                         split += 1;
                     }
                     while split < visible && self.chars[split].glyphs.is_empty() {
@@ -1744,6 +2145,113 @@ impl Prepared<'_> {
             end: chosen.0,
             hard: chosen.1,
         }
+    }
+}
+
+/// The leader of the tab at `index`, as measuring the line found it.
+fn tab_leader(tabs: &[(usize, f32, Leader)], index: usize) -> Leader {
+    tabs.iter()
+        .find(|&&(at, _, _)| at == index)
+        .map_or(Leader::None, |&(_, _, leader)| leader)
+}
+
+impl Engine<'_> {
+    /// Leader characters repeated across a tab's span, `[from, to]`, on `baseline`.
+    fn leader_items(
+        &mut self,
+        items: &mut Vec<Item>,
+        style: &Style,
+        leader: Leader,
+        [from, to]: [f32; 2],
+        baseline: f32,
+    ) {
+        let ch = match leader {
+            Leader::None => return,
+            Leader::Dot => '.',
+            Leader::Hyphen => '-',
+            Leader::Underscore => '_',
+            Leader::Middle => '·',
+        };
+        let Some(face) = self
+            .fonts
+            .face_for(style.family, style.weight, style.italic, ch)
+        else {
+            return;
+        };
+        let font = &self.fonts.faces[face];
+        let Some(gid) = font.font.glyph_for_char(ch) else {
+            return;
+        };
+        let advance = font.advance_em(gid) * style.font_size;
+        if advance <= 0.0 {
+            return;
+        }
+        // Whole characters, ending a little before the text the tab leads to.
+        let gap = advance * 0.5;
+        let count = ((to - from - gap) / advance).floor();
+        if count < 1.0 {
+            return;
+        }
+        let mut x = to - gap - count * advance;
+        for _ in 0..count as usize {
+            append_glyph(
+                items,
+                [x, baseline],
+                face,
+                style,
+                Glyph {
+                    gid,
+                    unicode: Unicode::Scalar(ch),
+                    advance,
+                    x_offset: 0.0,
+                    y_offset: 0.0,
+                },
+            );
+            x += advance;
+        }
+    }
+
+    /// The note references and anchored drawings among `marks`, the characters of a line
+    /// that starts at `line`; `top` is the paragraph's top.
+    fn line_marks(
+        &self,
+        p: &Prepared<'_>,
+        marks: &[Character],
+        line: (f32, f32),
+        top: f32,
+    ) -> Vec<Item> {
+        let mut items = Vec::new();
+        for ch in marks {
+            match ch.special {
+                Special::Note(id) => items.push(Item::Note { id }),
+                Special::Anchored(index) => {
+                    let anchored = p.anchored[index];
+                    let (x, page_x) = match anchored.x {
+                        Anchor::Page(x) => (x, true),
+                        Anchor::Flow(x) => (x, false),
+                        Anchor::Line(x) => (line.0 + x, false),
+                    };
+                    let (y, page_y) = match anchored.y {
+                        Anchor::Page(y) => (y, true),
+                        Anchor::Flow(y) => (top + y, false),
+                        Anchor::Line(y) => (line.1 + y, false),
+                    };
+                    items.push(Item::Group(Box::new(Group {
+                        x,
+                        y,
+                        page_x,
+                        page_y,
+                        behind: anchored.behind,
+                        transform: Matrix::IDENTITY,
+                        clip: None,
+                        alpha: 1.0,
+                        items: anchored.items.clone(),
+                    })));
+                }
+                _ => {}
+            }
+        }
+        items
     }
 }
 

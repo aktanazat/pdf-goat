@@ -25,6 +25,7 @@ use serde_json::{Map, Value};
 mod html;
 mod images;
 mod markdown;
+pub mod print;
 
 /// `DEFAULT_CSS`, the stylesheet `from-md` uses without `--css`.
 const DEFAULT_CSS: &str = r#"

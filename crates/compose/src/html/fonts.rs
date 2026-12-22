@@ -26,6 +26,8 @@ pub struct Face {
     /// Ascent and descent in em; descent is positive below the baseline.
     pub ascent: f32,
     pub descent: f32,
+    /// The font's line gap in em.
+    pub line_gap: f32,
     pub units_per_em: f32,
 }
 
@@ -45,6 +47,17 @@ fn family_files(family: &str) -> &'static [&'static str] {
         "helvetica neue" | "helveticaneue" | "-apple-system" | "system-ui"
         | "blinkmacsystemfont" | "ui-sans-serif" => &["/System/Library/Fonts/HelveticaNeue.ttc"],
         "helvetica" => &["/System/Library/Fonts/Helvetica.ttc"],
+        "avenir next" => &["/System/Library/Fonts/Avenir Next.ttc"],
+        "lucida grande" => &["/System/Library/Fonts/LucidaGrande.ttc"],
+        "optima" => &["/System/Library/Fonts/Optima.ttc"],
+        "palatino" => &["/System/Library/Fonts/Palatino.ttc"],
+        "seravek" => &["Seravek.ttc"],
+        "gill sans" => &["GillSans.ttc"],
+        "charter" => &["Charter.ttc"],
+        "hoefler text" => &["Hoefler Text.ttc"],
+        "baskerville" => &["Baskerville.ttc"],
+        "futura" => &["Futura.ttc"],
+        "didot" => &["Didot.ttc"],
         "arial" => &[
             "Arial.ttf",
             "Arial Bold.ttf",
@@ -210,6 +223,7 @@ fn weight_rank(desired: u16, candidate: u16) -> (u8, u16) {
     (group, distance)
 }
 
+#[derive(Default)]
 pub struct Fonts {
     pub faces: Vec<Face>,
     families: Vec<Vec<String>>,
@@ -221,20 +235,49 @@ pub struct Fonts {
     /// (family, weight, italic) to the matched face of each listed family, in order.
     matched: HashMap<(FamilyId, u16, bool), Vec<FaceId>>,
     by_char: HashMap<(FamilyId, u16, bool, char), FaceId>,
+    /// Faces a document carries, by lowercased family: (weight, italic, face).
+    embedded: HashMap<String, Vec<(u16, bool, FaceId)>>,
+    /// Families read as others, lowercased: the substitutes in order of preference.
+    aliases: HashMap<String, Vec<String>>,
+    /// Font programs for families, parsed the first time the family is asked for.
+    provided: HashMap<String, &'static [&'static [u8]]>,
 }
 
 impl Fonts {
-    pub fn new() -> Fonts {
-        Fonts {
-            faces: Vec::new(),
-            families: Vec::new(),
-            family_ids: HashMap::new(),
-            file_faces: HashMap::new(),
-            loaded: HashMap::new(),
-            database_loaded: HashMap::new(),
-            matched: HashMap::new(),
-            by_char: HashMap::new(),
+    /// The face a document embeds, or the caller provides, for `family` closest to the
+    /// weight and style.
+    fn embedded_face(&mut self, family: &str, weight: u16, italic: bool) -> Option<FaceId> {
+        if let Some(programs) = self.provided.remove(family) {
+            for program in programs {
+                self.embed(family, program.to_vec());
+            }
         }
+        let faces = self.embedded.get(family)?;
+        let style_available = faces.iter().any(|face| face.1 == italic);
+        faces
+            .iter()
+            .filter(|face| !style_available || face.1 == italic)
+            .min_by_key(|face| weight_rank(weight, face.0))
+            .map(|face| face.2)
+    }
+
+    /// Whether `family` names a font installed on the system or carried by the document,
+    /// without loading it.
+    pub fn installed(&mut self, family: &str) -> bool {
+        let family = family.to_lowercase();
+        if self.embedded.contains_key(&family) || self.provided.contains_key(&family) {
+            return true;
+        }
+        if !family_files(&family).is_empty() {
+            return family_files(&family)
+                .iter()
+                .any(|file| std::path::Path::new(&full_path(file)).is_file());
+        }
+        let database = system_fonts();
+        database
+            .faces()
+            .flat_map(|face| &face.families)
+            .any(|(name, _)| name.eq_ignore_ascii_case(&family))
     }
 
     /// Interns a lowercased family list.
@@ -289,10 +332,41 @@ impl Fonts {
         self.faces.push(Face {
             ascent: metrics.ascent / units_per_em,
             descent: -metrics.descent / units_per_em,
+            line_gap: metrics.line_gap.max(0.0) / units_per_em,
             units_per_em,
             font,
         });
         Some(self.faces.len() - 1)
+    }
+
+    /// Makes a font program the document carries the face of `family` at its weight and
+    /// style, ahead of any installed font of that name.
+    pub fn embed(&mut self, family: &str, data: Vec<u8>) -> Option<FaceId> {
+        let font = Font::parse(data).ok()?;
+        let metrics = font.metrics();
+        let (weight, italic) = (metrics.weight, metrics.is_italic);
+        let face = self.append_font(font)?;
+        self.embedded
+            .entry(family.to_lowercase())
+            .or_default()
+            .push((weight, italic, face));
+        self.matched.clear();
+        self.by_char.clear();
+        Some(face)
+    }
+
+    /// Font programs that stand for `family`, parsed only if the family is used.
+    pub fn provide(&mut self, family: &str, programs: &'static [&'static [u8]]) {
+        self.provided.insert(family.to_lowercase(), programs);
+    }
+
+    /// Reads font names other than the installed ones as `substitute`: the first family of
+    /// the list that resolves stands for `family`.
+    pub fn alias(&mut self, family: &str, substitutes: &[&str]) {
+        self.aliases.insert(
+            family.to_lowercase(),
+            substitutes.iter().map(|name| name.to_lowercase()).collect(),
+        );
     }
 
     pub(super) fn load_database(
@@ -313,27 +387,56 @@ impl Fonts {
         face
     }
 
-    /// The best face of one family for a weight and style.
+    /// The best face of one family for a weight and style: a face the document embeds or
+    /// the caller provides, or one at a known path; then a substitute the caller
+    /// provides, such as a metric-compatible face, before searching the system font
+    /// database, whose first use reads every installed font; then the substitutes in
+    /// order.
     fn match_family(&mut self, family: &str, weight: u16, italic: bool) -> Option<FaceId> {
-        if family_files(family).is_empty() {
-            let database = system_fonts();
-            let name = database
-                .faces()
-                .flat_map(|face| &face.families)
-                .map(|(name, _)| name.as_str())
-                .find(|name| name.eq_ignore_ascii_case(family))?;
-            let id = database.query(&fontdb::Query {
-                families: &[fontdb::Family::Name(name)],
-                weight: fontdb::Weight(weight),
-                style: if italic {
-                    fontdb::Style::Italic
-                } else {
-                    fontdb::Style::Normal
-                },
-                ..fontdb::Query::default()
-            })?;
-            return self.load_database(&database, id);
+        if let Some(face) = self
+            .embedded_face(family, weight, italic)
+            .or_else(|| self.known_family(family, weight, italic))
+        {
+            return Some(face);
         }
+        let substitutes = self.aliases.get(family).cloned().unwrap_or_default();
+        if let Some(face) = substitutes
+            .iter()
+            .find_map(|substitute| self.embedded_face(substitute, weight, italic))
+        {
+            return Some(face);
+        }
+        self.database_family(family, weight, italic).or_else(|| {
+            substitutes.iter().find_map(|substitute| {
+                self.known_family(substitute, weight, italic)
+                    .or_else(|| self.database_family(substitute, weight, italic))
+            })
+        })
+    }
+
+    /// A face of `family` from the system font database, as on Linux, by name.
+    fn database_family(&mut self, family: &str, weight: u16, italic: bool) -> Option<FaceId> {
+        let database = system_fonts();
+        let name = database
+            .faces()
+            .flat_map(|face| &face.families)
+            .map(|(name, _)| name.as_str())
+            .find(|name| name.eq_ignore_ascii_case(family))?;
+        let id = database.query(&fontdb::Query {
+            families: &[fontdb::Family::Name(name)],
+            weight: fontdb::Weight(weight),
+            style: if italic {
+                fontdb::Style::Italic
+            } else {
+                fontdb::Style::Normal
+            },
+            ..fontdb::Query::default()
+        })?;
+        self.load_database(&database, id)
+    }
+
+    /// A face of `family` from the macOS files the family is known by.
+    fn known_family(&mut self, family: &str, weight: u16, italic: bool) -> Option<FaceId> {
         let mut candidates: Vec<(String, u32, u16, bool)> = Vec::new();
         for file in family_files(family) {
             let path = full_path(file);

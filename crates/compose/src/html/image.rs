@@ -67,6 +67,47 @@ impl Images {
         id
     }
 
+    /// An image from its encoded bytes: PNG, JPEG, GIF, BMP, TIFF, WebP, or SVG. An SVG
+    /// reads nothing outside itself.
+    pub fn add(&mut self, bytes: &[u8], fonts: &mut Fonts) -> Option<ImageId> {
+        let image = if detect_format(bytes).is_some() {
+            decode(bytes)
+        } else {
+            let base = Url::parse("data:,").ok()?;
+            super::svg::rasterize(bytes, &Assets::offline(), &base, fonts)
+        }?;
+        Some(self.insert(image))
+    }
+
+    /// An image of 8-bit RGBA samples.
+    pub fn add_rgba(&mut self, width: u32, height: u32, rgba: &[u8]) -> ImageId {
+        let mut samples = Vec::with_capacity(rgba.len() / 4 * 3);
+        let mut alpha = Vec::with_capacity(rgba.len() / 4);
+        for pixel in rgba.as_chunks::<4>().0 {
+            samples.extend_from_slice(&pixel[..3]);
+            alpha.push(pixel[3]);
+        }
+        let alpha = alpha.iter().any(|&a| a != 255).then_some(alpha);
+        self.insert(Image {
+            width,
+            height,
+            intrinsic: (width as f32, height as f32),
+            pixels: Pixels::Raw {
+                samples,
+                gray: false,
+                alpha,
+            },
+            text: Vec::new(),
+        })
+    }
+
+    /// The image's size in pixels.
+    pub fn pixels(&self, id: ImageId) -> (u32, u32) {
+        self.list
+            .get(id)
+            .map_or((0, 0), |image| (image.width, image.height))
+    }
+
     pub fn load_svg(
         &mut self,
         assets: &Assets,

@@ -10,6 +10,7 @@ use super::css::PseudoElement;
 use super::dom::{Dom, NodeData, NodeId};
 use super::fonts::Fonts;
 use super::image::{ImageId, Images};
+use super::layout::Item;
 use super::style::{Color, ContentItem, Display, ListType, Style, Stylist, percent_decode};
 
 pub type SharedStyle = Rc<Style>;
@@ -34,11 +35,55 @@ pub struct Block {
     pub marker: Option<String>,
 }
 
+impl Block {
+    /// A block of `kind` with no anchor, link, bookmark, or list marker.
+    pub fn new(style: SharedStyle, kind: Kind) -> Self {
+        Self {
+            style,
+            kind,
+            marks: Marks::default(),
+            marker: None,
+        }
+    }
+}
+
 pub enum Kind {
     Flow(Vec<Block>),
     Inline(Vec<Inline>),
     Table(Table),
     Image(ImageId),
+    /// Drawing already laid out: a box of a fixed size.
+    Fixed(Rc<Fixed>),
+}
+
+/// Items drawn in a box of a fixed size, its top-left corner at (0, 0).
+pub struct Fixed {
+    pub width: f32,
+    pub height: f32,
+    /// Where the box sits on a line's baseline, from its top: its height for a picture,
+    /// the text's baseline for an equation.
+    pub baseline: f32,
+    pub items: Vec<Item>,
+}
+
+/// Where an anchored drawing goes on each axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Anchor {
+    /// At this offset in page coordinates.
+    Page(f32),
+    /// At this offset from the column's left edge, or the paragraph's top.
+    Flow(f32),
+    /// At this offset from the line holding the anchor: its start, or its top.
+    Line(f32),
+}
+
+/// A drawing placed independently of the text around it.
+pub struct Anchored {
+    pub x: Anchor,
+    pub y: Anchor,
+    /// Painted before the page's text instead of after it.
+    pub behind: bool,
+    pub items: Vec<Item>,
 }
 
 pub enum Inline {
@@ -48,6 +93,15 @@ pub enum Inline {
     Image(ImageId, SharedStyle),
     Block(Box<Block>),
     Break(SharedStyle),
+    /// A drawing laid out inline, sitting on the baseline.
+    Fixed(Rc<Fixed>, SharedStyle),
+    /// A drawing positioned on its own; it takes no room in the line.
+    Anchored(Rc<Anchored>, SharedStyle),
+    /// No glyph: the line holding it is at least as tall as this style's font. A word
+    /// processor's paragraph mark.
+    Strut(SharedStyle),
+    /// The reference to note `id`: the note goes on the page where this line does.
+    Note(usize, SharedStyle),
 }
 
 pub struct Table {
@@ -55,11 +109,15 @@ pub struct Table {
     pub rows: Vec<Row>,
     pub columns: usize,
     pub headers: usize,
+    /// Column widths as the document sets them, instead of ones measured from the cells.
+    pub widths: Option<Vec<f32>>,
 }
 
 pub struct Row {
     pub style: SharedStyle,
     pub cells: Vec<Cell>,
+    /// The row is exactly its style's height rather than at least it.
+    pub exact: bool,
 }
 
 pub struct Cell {
@@ -442,7 +500,11 @@ impl Builder<'_> {
                 rowspan,
             });
         }
-        Row { style, cells }
+        Row {
+            style,
+            cells,
+            exact: false,
+        }
     }
 
     fn table(&mut self, id: NodeId, style: &SharedStyle) -> Table {
@@ -494,29 +556,38 @@ impl Builder<'_> {
             });
             headers.clear();
         }
-        let mut busy_until: Vec<usize> = Vec::new();
-        let row_count = headers.len();
-        for (r, row) in headers.iter_mut().enumerate() {
-            let mut column = 0;
-            for cell in &mut row.cells {
-                while busy_until.get(column).is_some_and(|until| *until > r) {
-                    column += 1;
-                }
-                cell.column = column;
-                cell.rowspan = cell.rowspan.min(row_count - r);
-                let end = column + cell.colspan;
-                busy_until.resize(busy_until.len().max(end), 0);
-                busy_until[column..end].fill(r + cell.rowspan);
-                column = end;
-            }
-        }
+        let columns = place_cells(&mut headers);
         Table {
             captions,
             rows: headers,
-            columns: busy_until.len(),
+            columns,
             headers: header_count,
+            widths: None,
         }
     }
+}
+
+/// Gives each cell its first column: the next one no cell spanning down from a row above
+/// still holds. Returns the number of columns.
+pub fn place_cells(rows: &mut [Row]) -> usize {
+    let mut busy_until: Vec<usize> = Vec::new();
+    let row_count = rows.len();
+    for (r, row) in rows.iter_mut().enumerate() {
+        let mut column = 0;
+        for cell in &mut row.cells {
+            while busy_until.get(column).is_some_and(|until| *until > r) {
+                column += 1;
+            }
+            cell.column = column;
+            cell.rowspan = cell.rowspan.clamp(1, row_count - r);
+            cell.colspan = cell.colspan.max(1);
+            let end = column + cell.colspan;
+            busy_until.resize(busy_until.len().max(end), 0);
+            busy_until[column..end].fill(r + cell.rowspan);
+            column = end;
+        }
+    }
+    busy_until.len()
 }
 
 fn marker(kind: &ListType, n: i64) -> String {

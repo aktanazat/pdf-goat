@@ -23,11 +23,22 @@ pub struct Asset {
 pub struct Assets {
     agent: ureq::Agent,
     cache: Mutex<HashMap<Url, Option<Arc<Asset>>>>,
+    /// Only `data:` URIs are read: images inside a document package name nothing else
+    /// that may be fetched.
+    offline: bool,
 }
 
 impl Assets {
     pub fn new() -> Self {
         Self::with_stall(STALL)
+    }
+
+    /// Assets that read `data:` URIs only.
+    pub fn offline() -> Self {
+        Self {
+            offline: true,
+            ..Self::new()
+        }
     }
 
     /// Assets fetched with `stall` as the window a fetch may go without progress.
@@ -41,6 +52,7 @@ impl Assets {
         Self {
             agent: config.into(),
             cache: Mutex::new(HashMap::new()),
+            offline: false,
         }
     }
 
@@ -56,6 +68,9 @@ impl Assets {
     }
 
     fn read(&self, url: &Url) -> Option<Asset> {
+        if self.offline && url.scheme() != "data" {
+            return None;
+        }
         match url.scheme() {
             "file" => Some(Asset {
                 url: url.clone(),
