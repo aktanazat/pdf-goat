@@ -12,8 +12,8 @@ use std::collections::{HashMap, HashSet};
 
 use pdf_core::{Dict, Document, Matrix, Object, Page, Point, Rect};
 use pdf_interp::{
-    Device, FillEvent, FontSubtype, GlyphText, Path, PathEl, PdfFont, Provenance, RunOptions,
-    StrokeEvent, TextRun,
+    Device, FillEvent, FontSubtype, GlyphText, ImageNeed, ImagePlacement, Interpreter, Path,
+    PathEl, PdfFont, Provenance, RunOptions, StrokeEvent, TextRun,
 };
 
 use crate::EditError;
@@ -103,7 +103,11 @@ pub struct PlumberPage {
 type Cell = (f64, f64, f64, f64);
 
 /// Runs the page through pdf-interp and builds pdfplumber's objects.
-pub fn plumber_page(doc: &Document, page: &Page) -> Result<PlumberPage, EditError> {
+pub fn plumber_page(
+    doc: &Document,
+    interpreter: &Interpreter,
+    page: &Page,
+) -> Result<PlumberPage, EditError> {
     // pdfminer: coordinates relative to the (raw) MediaBox with /Rotate
     // folded in; pdfplumber: `top = height - y1`.
     let rotation = page.rotation();
@@ -134,7 +138,7 @@ pub fn plumber_page(doc: &Document, page: &Page) -> Result<PlumberPage, EditErro
         annotations: false,
         ..RunOptions::default()
     };
-    pdf_interp::run_page_contents(doc, page, &mut device, &options)?;
+    interpreter.run_page_contents(doc, page, &mut device, &options)?;
     Ok(device.page)
 }
 
@@ -315,6 +319,10 @@ fn font_descriptor(doc: &Document, font: &Dict) -> Option<Dict> {
 }
 
 impl Device for PlumberDevice<'_> {
+    fn wants_image(&mut self, _placement: &ImagePlacement<'_>) -> ImageNeed {
+        ImageNeed::Nothing
+    }
+
     fn fill_path(&mut self, path: &Path, event: &FillEvent<'_>) {
         self.paint(path, &event.ctm, event.source);
     }
@@ -352,6 +360,9 @@ fn glyph_text(unicode: GlyphText, cid: u32) -> String {
     }
     chars.iter().collect()
 }
+
+/// A table as rows of cell text, `None` where the grid has no cell.
+pub type TableRows = Vec<Vec<Option<String>>>;
 
 pub(crate) struct Table {
     pub rect: Rect,
@@ -455,7 +466,7 @@ impl PlumberPage {
 
     /// `page.extract_tables()` with the default settings: rows of cell
     /// text, `None` where the grid has no cell.
-    pub fn extract_tables(&self) -> Vec<Vec<Vec<Option<String>>>> {
+    pub fn extract_tables(&self) -> Vec<TableRows> {
         self.grids()
             .iter()
             .map(|table| self.extract_table(table))

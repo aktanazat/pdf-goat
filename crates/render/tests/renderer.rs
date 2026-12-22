@@ -26,7 +26,13 @@ fn set_resources(doc: &mut Document, resources: Dict) {
 }
 
 fn pixels(doc: &Document) -> pdf_raster::Pixmap {
-    render_page(doc, &doc.page(0).unwrap(), &RenderOptions::default()).unwrap()
+    render_page(
+        doc,
+        &pdf_interp::Interpreter::new(),
+        &doc.page(0).unwrap(),
+        &RenderOptions::default(),
+    )
+    .unwrap()
 }
 
 /// PyMuPDF 1.27.2: the bottom row has 14/15 coverage at 300 dpi.
@@ -36,6 +42,7 @@ fn fractional_dpi_preserves_the_last_subscanline() {
     let doc = document(b"0.5 g 5.25 6.4 29.5 27.3 re f", Dict::new());
     let image = render_page(
         &doc,
+        &pdf_interp::Interpreter::new(),
         &doc.page(0).unwrap(),
         &RenderOptions {
             dpi: 300.0,
@@ -144,6 +151,7 @@ fn alpha_output_keeps_unpainted_pixels_transparent() {
     let doc = document(b"1 0 0 rg 0 0 20 40 re f", Dict::new());
     let image = render_page(
         &doc,
+        &pdf_interp::Interpreter::new(),
         &doc.page(0).unwrap(),
         &RenderOptions {
             alpha: true,
@@ -197,8 +205,13 @@ fn type3_glyphs_paint_but_invisible_text_does_not() {
     let image = pixels(&doc);
     assert_eq!(image.pixel(10, 30), Some([0, 0, 0, 255]));
     assert_eq!(image.pixel(25, 30), Some([255, 255, 255, 255]));
-    let graphics =
-        render_page_graphics(&doc, &doc.page(0).unwrap(), &RenderOptions::default()).unwrap();
+    let graphics = render_page_graphics(
+        &doc,
+        &pdf_interp::Interpreter::new(),
+        &doc.page(0).unwrap(),
+        &RenderOptions::default(),
+    )
+    .unwrap();
     assert_eq!(graphics.pixel(10, 30), Some([255, 255, 255, 255]));
     assert_eq!(graphics.pixel(25, 30), Some([255, 255, 255, 255]));
 }
@@ -402,6 +415,7 @@ fn tiling_cell_edge_inside_a_pixel_keeps_its_coverage_in_every_copy() {
     doc.set(page.id, dict);
     let image = render_page(
         &doc,
+        &pdf_interp::Interpreter::new(),
         &doc.page(0).unwrap(),
         &RenderOptions {
             dpi: 300.0,
@@ -516,8 +530,13 @@ fn graphics_only_omits_text_paint_but_preserves_text_clipping() {
         resources,
     );
     assert!(pixels(&doc).pixel(6, 10).unwrap()[2] < 255);
-    let image =
-        render_page_graphics(&doc, &doc.page(0).unwrap(), &RenderOptions::default()).unwrap();
+    let image = render_page_graphics(
+        &doc,
+        &pdf_interp::Interpreter::new(),
+        &doc.page(0).unwrap(),
+        &RenderOptions::default(),
+    )
+    .unwrap();
     for y in 7..15 {
         for x in 5..13 {
             assert_eq!(image.pixel(x, y), Some([0, 0, 255, 255]));
@@ -604,6 +623,7 @@ fn glyph_above_bitmap_limit_uses_hinted_user_space_outline() {
     doc.set(page.id, dict);
     let image = render_page(
         &doc,
+        &pdf_interp::Interpreter::new(),
         &doc.page(0).unwrap(),
         &RenderOptions {
             dpi: 300.0,
@@ -659,6 +679,7 @@ fn fractional_dpi_shading_box_does_not_leak_into_the_previous_column() {
     doc.set(page.id, dict);
     let image = render_page(
         &doc,
+        &pdf_interp::Interpreter::new(),
         &doc.page(0).unwrap(),
         &RenderOptions {
             dpi: 300.0,
@@ -669,4 +690,29 @@ fn fractional_dpi_shading_box_does_not_leak_into_the_previous_column() {
     // PyMuPDF: float32 12 × (300/72) is exactly 50, not 49.999998.
     assert_eq!(image.pixel(49, 100), Some([255, 255, 255, 255]));
     assert_eq!(image.pixel(50, 100), Some([118, 0, 136, 255]));
+}
+
+/// An image drawn smaller than it is averages the samples under each pixel. Taking one of them
+/// drops the thin strokes of a scanned page.
+#[test]
+fn an_image_drawn_smaller_averages_its_samples() {
+    let mut image = Dict::new();
+    image.insert("Subtype", name("Image"));
+    image.insert("Width", 400);
+    image.insert("Height", 400);
+    image.insert("BitsPerComponent", 8);
+    image.insert("ColorSpace", name("DeviceGray"));
+    // Every other column black.
+    let samples = (0..400 * 400)
+        .map(|at| if at % 2 == 0 { 0 } else { 255 })
+        .collect();
+    let mut objects = Dict::new();
+    objects.insert("Im", Object::Stream(Stream::new(image, samples)));
+    let mut resources = Dict::new();
+    resources.insert("XObject", objects);
+    let shown = pixels(&document(b"40 0 0 40 0 0 cm /Im Do", resources));
+    for x in [5, 6, 20, 21] {
+        let [red, ..] = shown.pixel(x, 20).expect("a pixel of the page");
+        assert!((118..=138).contains(&red), "column {x} is {red}");
+    }
 }

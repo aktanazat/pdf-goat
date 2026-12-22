@@ -10,10 +10,10 @@ use pdf_core::{
 };
 use pdf_interp::{
     AnnotationEvent, Brush, ClipEvent, ClipOrigin, ContentSource, Device, FillEvent, FillRule,
-    FormCall, FormEvent, Glyph, GlyphPos, GroupEvent, ImageEvent, ImageMaskEvent, InterpError,
-    LineCap, LineJoin, Paint, Path, PdfImage, Provenance, RunOptions, Shading, ShadingEvent,
-    SoftMask, StrokeEvent, StrokeStyle, TextRun, TilingPaint, Type3GlyphEvent, UnreadEvent,
-    Unreadable, unrotated_transform,
+    FormCall, FormEvent, Glyph, GlyphPos, GroupEvent, ImageEvent, ImageMaskEvent, ImageNeed,
+    ImagePlacement, InterpError, Interpreter, LineCap, LineJoin, Paint, Path, PdfImage, Provenance,
+    RunOptions, Shading, ShadingEvent, SoftMask, StrokeEvent, StrokeStyle, TextRun, TilingPaint,
+    Type3GlyphEvent, UnreadEvent, Unreadable, unrotated_transform,
 };
 
 use crate::path_redact::Pen;
@@ -278,12 +278,9 @@ impl Device for Probe {
         self.mask(event.soft_mask);
     }
 
-    fn fill_image(&mut self, _event: &ImageEvent<'_>) {
+    fn wants_image(&mut self, _placement: &ImagePlacement<'_>) -> ImageNeed {
         self.found = true;
-    }
-
-    fn fill_image_mask(&mut self, _event: &ImageMaskEvent<'_>) {
-        self.found = true;
+        ImageNeed::Nothing
     }
 
     fn begin_group(&mut self, event: &GroupEvent<'_>) {
@@ -307,6 +304,18 @@ fn may_reach(event: &UnreadEvent<'_>, clip: Rect, rect: Rect) -> bool {
         | Unreadable::Font
         | Unreadable::GlyphProcedure
         | Unreadable::SoftMask => true,
+    }
+}
+
+/// All of an image drawn through `ctm` when one of `rects` meets it, else nothing.
+fn image_need(ctm: Matrix, rects: &[Rect]) -> ImageNeed {
+    if rects
+        .iter()
+        .any(|&rect| image_redact::intersects(ctm, rect))
+    {
+        ImageNeed::Whole
+    } else {
+        ImageNeed::Nothing
     }
 }
 
@@ -496,21 +505,21 @@ impl Device for Collector<'_> {
         }
     }
 
-    fn fill_image(&mut self, event: &ImageEvent<'_>) {
-        self.mask(event.soft_mask);
+    /// Only an image a rectangle meets is decoded.
+    fn wants_image(&mut self, placement: &ImagePlacement<'_>) -> ImageNeed {
+        self.mask(placement.soft_mask);
         if !self.type3.is_empty() {
-            self.glyph_paints(|rect| image_redact::intersects(event.ctm, rect));
-            return;
+            self.glyph_paints(|rect| image_redact::intersects(placement.ctm, rect));
+            return ImageNeed::Nothing;
         }
+        image_need(placement.ctm, self.rects)
+    }
+
+    fn fill_image(&mut self, event: &ImageEvent<'_>) {
         self.image(event.image, event.ctm, event.source);
     }
 
     fn fill_image_mask(&mut self, event: &ImageMaskEvent<'_>) {
-        self.mask(event.brush.soft_mask);
-        if !self.type3.is_empty() {
-            self.glyph_paints(|rect| image_redact::intersects(event.ctm, rect));
-            return;
-        }
         self.image(event.image, event.ctm, event.source);
     }
 
@@ -651,8 +660,11 @@ impl Collector<'_> {
     }
 }
 
+/// Rewrites page `index` without what `rects` cover. It only adds objects a reader of other
+/// pages could have seen and changes none, so `interpreter` serves every page of `doc`.
 pub(crate) fn apply(
     doc: &mut Document,
+    interpreter: &Interpreter,
     index: usize,
     rects: &[Rect],
     policy: &Policy<'_>,
@@ -682,7 +694,7 @@ pub(crate) fn apply(
     let transform = pdf_interp::page_transform(&page)
         .invert()
         .ok_or_else(|| EditError::Message("page has a singular transform".into()))?;
-    pdf_interp::run_page_contents(
+    interpreter.run_page_contents(
         doc,
         &page,
         &mut collector,
@@ -2395,6 +2407,7 @@ const CUT_MARGIN: f64 = 0.01;
 /// `widgets`), or pattern or shading content that cannot be cut.
 pub(crate) fn verify(
     doc: &Document,
+    interpreter: &Interpreter,
     index: usize,
     rects: &[Rect],
     widgets: bool,
@@ -2433,7 +2446,7 @@ pub(crate) fn verify(
     let transform = pdf_interp::page_transform(&page)
         .invert()
         .ok_or_else(|| EditError::Message("page has a singular transform".into()))?;
-    pdf_interp::run_page(
+    interpreter.run_page(
         doc,
         &page,
         &mut checker,
@@ -2586,13 +2599,16 @@ impl Device for Checker<'_> {
         }
     }
 
+    fn wants_image(&mut self, placement: &ImagePlacement<'_>) -> ImageNeed {
+        self.mask(placement.soft_mask);
+        image_need(placement.ctm, self.rects)
+    }
+
     fn fill_image(&mut self, event: &ImageEvent<'_>) {
-        self.mask(event.soft_mask);
         self.image(event.image, event.ctm);
     }
 
     fn fill_image_mask(&mut self, event: &ImageMaskEvent<'_>) {
-        self.mask(event.brush.soft_mask);
         self.image(event.image, event.ctm);
     }
 

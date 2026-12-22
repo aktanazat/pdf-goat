@@ -35,6 +35,12 @@ pub trait Device {
     fn text(&mut self, _run: &TextRun<'_>) {}
     /// `sh`, painted over the current clip.
     fn fill_shading(&mut self, _event: &ShadingEvent<'_>) {}
+    /// An image is about to be painted, not yet decoded: what of its samples the device needs.
+    /// Decoding is most of what reading a scanned page costs, so a device that reads text or
+    /// geometry asks for nothing.
+    fn wants_image(&mut self, _placement: &ImagePlacement<'_>) -> ImageNeed {
+        ImageNeed::Whole
+    }
     /// An image XObject or inline image that is not a stencil mask.
     fn fill_image(&mut self, _event: &ImageEvent<'_>) {}
     /// An `/ImageMask true` image: a stencil painted with the fill brush.
@@ -75,6 +81,34 @@ pub trait Device {
     /// damaged pattern, shading, image, font, glyph procedure or soft mask. A viewer goes on
     /// without it; a device that must account for everything a page can show refuses to.
     fn unread(&mut self, _event: &UnreadEvent<'_>) {}
+}
+
+/// What a device needs of an image about to be painted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageNeed {
+    /// Its placement was enough: it is not decoded, and neither [`Device::fill_image`],
+    /// [`Device::fill_image_mask`] nor [`Device::unread`] follows for it.
+    Nothing,
+    /// Enough samples to paint it in device space: a JPEG or JPEG 2000 image drawn smaller may
+    /// come at a half, a quarter or less of its size, never with fewer samples than pixels.
+    Shown,
+    /// Every sample.
+    Whole,
+}
+
+/// An image as its dictionary and the graphics state describe it, before it is decoded.
+#[derive(Clone, Copy, Debug)]
+pub struct ImagePlacement<'a> {
+    /// The columns and rows the dictionary declares; the encoded data may differ.
+    pub width: u32,
+    pub height: u32,
+    /// The unit square → device space.
+    pub ctm: Matrix,
+    pub bbox: Rect,
+    /// The paint of a stencil mask; `None` for any other image.
+    pub stencil: Option<Brush<'a>>,
+    pub soft_mask: Option<&'a SoftMask<'a>>,
+    pub source: &'a Provenance,
 }
 
 /// What [`Device::unread`] reports could not be read.

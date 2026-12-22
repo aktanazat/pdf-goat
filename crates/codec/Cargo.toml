@@ -19,3 +19,4 @@ hayro-jpeg2000 = { version = "0.4.0", default-features = false, features = ["std
 pdf-codec-jbig2 = { version = "0.3.0", path = "vendor/hayro-jbig2" }
 image-webp = "0.2.4"
 miniz_oxide = "0.9.1"
+zlib-rs = { version = "0.6.8", default-features = false, features = ["rust-allocator"] }

@@ -1,6 +1,7 @@
 //! PDF font dictionaries, encodings, metrics and glyph programs.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pdf_core::{Dict, Document, Matrix, ObjRef, Object, Point, Rect, Stream};
@@ -60,24 +61,64 @@ pub struct GlyphOutline {
 
 #[derive(Clone, Debug)]
 enum UnicodeMap {
-    Stream(Arc<ToUnicodeMap>),
+    Stream(Arc<StreamMap>),
     Collection(CidCollection),
     TrueType,
+}
+
+/// A font's ToUnicode CMap, remembering the codes that stand for one character: text shows the
+/// same few over and over.
+#[derive(Debug)]
+struct StreamMap {
+    map: ToUnicodeMap,
+    /// By code: 0 not looked up yet, [`StreamMap::OTHER`] no single character, else the
+    /// character.
+    single: Vec<AtomicU32>,
+}
+
+impl StreamMap {
+    const OTHER: u32 = u32::MAX;
+
+    fn new(map: ToUnicodeMap) -> StreamMap {
+        // The codes one and two bytes write; longer ones are looked up each time.
+        let end = map.ranges().last().map_or(0, |&(_, hi)| hi.min(0xFFFF) + 1);
+        StreamMap {
+            map,
+            single: (0..end).map(|_| AtomicU32::new(0)).collect(),
+        }
+    }
+
+    fn lookup(&self, code: u32) -> Option<GlyphText> {
+        let slot = self.single.get(code as usize);
+        let known = slot.map_or(0, |slot| slot.load(Ordering::Relaxed));
+        if let Some(c) = char::from_u32(known).filter(|&c| c != '\0') {
+            return Some(GlyphText::new(&[c]));
+        }
+        let text = self.map.lookup(code)?;
+        let mut chars = ['\0'; 8];
+        let mut len = 0;
+        for (slot, c) in chars.iter_mut().zip(text.chars()) {
+            *slot = c;
+            len += 1;
+        }
+        if known == 0
+            && let Some(slot) = slot
+        {
+            let single = if len == 1 && chars[0] != '\0' {
+                u32::from(chars[0])
+            } else {
+                Self::OTHER
+            };
+            slot.store(single, Ordering::Relaxed);
+        }
+        (len != 0).then(|| GlyphText::new(&chars[..len]))
+    }
 }
 
 impl UnicodeMap {
     fn lookup(&self, code: u32, cid: u32) -> Option<GlyphText> {
         match self {
-            Self::Stream(map) => {
-                let text = map.lookup(code)?;
-                let mut chars = ['\0'; 8];
-                let mut len = 0;
-                for (slot, c) in chars.iter_mut().zip(text.chars()) {
-                    *slot = c;
-                    len += 1;
-                }
-                (len != 0).then(|| GlyphText::new(&chars[..len]))
-            }
+            Self::Stream(map) => map.lookup(code),
             Self::Collection(c) => c.cid_to_unicode(cid, false).map(|c| GlyphText::new(&[c])),
             Self::TrueType => TRUETYPE_UCS2
                 .get(cid as usize)
@@ -1372,7 +1413,7 @@ fn load_unicode(doc: &Document, object: Option<&Object>) -> Option<UnicodeMap> {
     let bytes = doc.decode_stream(&stream).ok()?.data;
     ToUnicodeMap::parse(&bytes)
         .ok()
-        .map(|m| UnicodeMap::Stream(Arc::new(m)))
+        .map(|m| UnicodeMap::Stream(Arc::new(StreamMap::new(m))))
 }
 fn collection_map(name: &str) -> Option<UnicodeMap> {
     CidCollection::from_ordering(name.strip_prefix("Adobe-")?).map(UnicodeMap::Collection)

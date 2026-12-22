@@ -679,6 +679,21 @@ impl Document {
         }
     }
 
+    /// Object `num` becomes `object`, or goes when `None`: the page tree stays unless it was
+    /// read from it.
+    fn page_tree_meets(&mut self, num: u32, object: Option<&Object>) {
+        let tree = self
+            .page_tree
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if tree
+            .as_ref()
+            .is_some_and(|tree| !tree.outlives(num, object))
+        {
+            *tree = None;
+        }
+    }
+
     pub(crate) fn invalidate_pages(&mut self) {
         *self
             .page_tree
@@ -1102,17 +1117,18 @@ impl Document {
 
     /// Replace (or create) object `id`.
     pub fn set(&mut self, id: ObjRef, object: impl Into<Object>) {
+        let object = object.into();
+        self.page_tree_meets(id.num, Some(&object));
         self.changes.insert(
             id.num,
             Change::Set {
                 generation: id.generation,
-                object: Arc::new(object.into()),
+                object: Arc::new(object),
             },
         );
         self.next_num = self.next_num.max(id.num.saturating_add(1));
         self.modified = true;
         self.forget_chains();
-        self.invalidate_pages();
     }
 
     /// Add `object` under a new number (generation 0).
@@ -1137,10 +1153,10 @@ impl Document {
             (None, Some(XrefEntry::Offset { generation, .. })) => *generation,
             _ => 0,
         };
+        self.page_tree_meets(id.num, None);
         self.changes.insert(id.num, Change::Deleted { generation });
         self.modified = true;
         self.forget_chains();
-        self.invalidate_pages();
     }
 
     /// True after any change through this API.

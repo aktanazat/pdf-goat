@@ -284,7 +284,7 @@ pub fn decode_image_file(data: &[u8], page: u32) -> Result<DecodedImage> {
             })
         }
         ImageFormat::Jpeg2000 => {
-            let img = crate::jpx::decode_jpx(data)?;
+            let img = crate::jpx::decode_jpx(data, None)?;
             let colour = img.info.color_space.channels();
             let layout = match (colour, img.info.has_alpha) {
                 (1, false) => PixelLayout::Gray,

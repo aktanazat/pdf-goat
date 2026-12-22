@@ -2,8 +2,10 @@
 
 use clap::{Arg, ArgMatches, Command};
 use goat_common::args::{int_value, required};
+use goat_common::pool::map_open;
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use pdf_core::Document;
+use pdf_text::TextReader;
 use serde_json::{Map, Value, json};
 
 use crate::doc::{self, Lib, LinkKind};
@@ -46,12 +48,13 @@ fn info(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatErro
     let document = &opened.doc;
     let locked = document.needs_password();
     let pages = doc::pages(document)?;
+    let reader = TextReader::new(document);
     let mut has_text = false;
     let mut sizes: Vec<(f64, f64)> = Vec::with_capacity(pages.len());
     for page in &pages {
         let (width, height) = doc::page_size(page);
         sizes.push((doc::round1(width), doc::round1(height)));
-        if !has_text && !doc::page_text(document, page.index)?.0.trim().is_empty() {
+        if !has_text && !doc::page_text(&reader, page.index)?.0.trim().is_empty() {
             has_text = true;
         }
     }
@@ -93,11 +96,12 @@ fn info(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatErro
 
 /// `_page_inventory(page, index)`.
 fn inventory(
-    document: &Document,
+    reader: &TextReader<&Document>,
     page: &pdf_core::Page,
     rules: &[(i64, pdf_core::Dict)],
 ) -> Result<Value, GoatError> {
-    let (text, words) = doc::page_text(document, page.index)?;
+    let document = reader.document();
+    let (text, words) = doc::page_text(reader, page.index)?;
     let (width, height) = doc::page_size(page);
     let annots = doc::page_annots(document, page);
     Ok(json!({
@@ -115,7 +119,7 @@ fn inventory(
     }))
 }
 
-fn inspect(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+fn inspect(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let opened = doc::open_unlocked(required::<String>(matches, "file")?, "inspect")?;
     let document = &opened.doc;
     let pages = doc::pages(document)?;
@@ -138,10 +142,13 @@ fn inspect(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatE
         .saturating_add(usize::try_from(limit).unwrap_or(usize::MAX))
         .min(page_count);
     let rules = doc::page_label_rules(document);
-    let inventories = pages[start..end]
-        .iter()
-        .map(|page| inventory(document, page, &rules))
-        .collect::<Result<Vec<_>, _>>()?;
+    let selected: Vec<usize> = (start..end).collect();
+    let inventories = map_open(
+        &selected,
+        &ctx.pool()?,
+        || TextReader::new(document),
+        |reader, index| inventory(reader, &pages[index], &rules),
+    )?;
     let mut result = doc::result("inspect", opened.inputs(), Vec::new());
     result.insert("total_pages".to_owned(), json!(page_count));
     result.insert("start_page".to_owned(), json!(start_page));

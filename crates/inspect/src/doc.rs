@@ -14,6 +14,7 @@ use pdf_core::{
     Dict, Document, Encryption, Error as PdfError, ObjRef, Object, Page, PdfString, SaveOptions,
     Stream,
 };
+use pdf_text::TextReader;
 use serde_json::{Map, Value};
 
 /// The Python library that opened the file in the reference CLI; it decides the text of
@@ -320,9 +321,12 @@ pub(crate) fn pages(doc: &Document) -> Result<Vec<Page>, GoatError> {
     doc.pages().map_err(pdf_error)
 }
 
-/// `pdf_text.page_text_and_words`: the page text and its words.
-pub(crate) fn page_text(doc: &Document, index: usize) -> Result<(String, usize), GoatError> {
-    let (text, words) = pdf_text::page_text_and_words(doc, index).map_err(GoatError::from)?;
+/// The page text and its words.
+pub(crate) fn page_text(
+    reader: &TextReader<&Document>,
+    index: usize,
+) -> Result<(String, usize), GoatError> {
+    let (text, words) = reader.text_and_words(index)?;
     Ok((text, words.len()))
 }
 

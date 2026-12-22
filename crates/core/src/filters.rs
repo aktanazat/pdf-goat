@@ -5,8 +5,9 @@
 
 use std::borrow::Cow;
 
-use miniz_oxide::inflate::stream::{InflateState, inflate};
-use miniz_oxide::{DataFormat, MZFlush, MZStatus};
+use zlib_rs::{
+    DeflateConfig, Inflate, InflateFlush, ReturnCode, Status, compress_bound, compress_slice,
+};
 
 use crate::error::{Error, Result};
 use crate::lexer::is_whitespace;
@@ -137,7 +138,13 @@ fn room(out: &mut Vec<u8>, more: usize) -> Result<()> {
 
 /// zlib-compress at the default level.
 pub fn flate_encode(data: &[u8]) -> Vec<u8> {
-    miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
+    let mut out = vec![0u8; compress_bound(data.len())];
+    let (packed, code) = compress_slice(&mut out, data, DeflateConfig::default());
+    // The buffer holds deflate's worst case, the only thing that can run out.
+    assert_eq!(code, ReturnCode::Ok, "deflate into a buffer of its bound");
+    let length = packed.len();
+    out.truncate(length);
+    out
 }
 
 /// Inflate zlib (or raw deflate) data. Corrupt or truncated input returns
@@ -152,32 +159,43 @@ pub fn flate_decode(data: &[u8]) -> Result<Vec<u8>> {
     let zlib_header = body.len() >= 2
         && body[0] & 0x0F == 8
         && body[0] >> 4 <= 7
-        && (u16::from(body[0]) << 8 | u16::from(body[1])) % 31 == 0;
+        && (u16::from(body[0]) << 8 | u16::from(body[1])) % 31 == 0
+        // A stream that needs a preset dictionary cannot be read as one.
+        && body[1] & 0x20 == 0;
     if zlib_header {
-        let (out, ok) = inflate_all(body, DataFormat::ZLibIgnoreChecksum)?;
+        let (out, ok) = inflate_all(&body[2..])?;
         if ok || !out.is_empty() {
             return Ok(out);
         }
     }
-    let (raw, _) = inflate_all(body, DataFormat::Raw)?;
+    let (raw, _) = inflate_all(body)?;
     Ok(raw)
 }
 
-/// Returns the output and whether the stream ended cleanly.
-fn inflate_all(data: &[u8], format: DataFormat) -> Result<(Vec<u8>, bool)> {
-    let mut state = InflateState::new_boxed(format);
-    let mut out = Vec::with_capacity(data.len());
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut input = data;
+/// Inflates a raw deflate stream: the output, and whether the stream ended cleanly.
+fn inflate_all(data: &[u8]) -> Result<(Vec<u8>, bool)> {
+    let mut state = Inflate::new(false, 15);
+    let mut out = Vec::new();
+    let mut written = 0;
+    // Text and content streams inflate three to five times over.
+    let mut size = data.len().saturating_mul(4).max(1024);
     loop {
-        let result = inflate(&mut state, input, &mut buf, MZFlush::None);
-        input = input.get(result.bytes_consumed..).unwrap_or(&[]);
-        room(&mut out, result.bytes_written)?;
-        out.extend_from_slice(&buf[..result.bytes_written]);
-        match result.status {
-            Ok(MZStatus::StreamEnd) => return Ok((out, true)),
-            Ok(MZStatus::Ok) if result.bytes_consumed > 0 || result.bytes_written > 0 => {}
-            _ => return Ok((out, false)),
+        let more = size - out.len();
+        room(&mut out, more)?;
+        out.resize(size, 0);
+        let read = state.total_in() as usize;
+        let status = state.decompress(&data[read..], &mut out[written..], InflateFlush::NoFlush);
+        let before = std::mem::replace(&mut written, state.total_out() as usize);
+        let moved = written > before || state.total_in() as usize > read;
+        match status {
+            Ok(Status::Ok | Status::BufError) if moved => {}
+            ended => {
+                out.truncate(written);
+                return Ok((out, ended == Ok(Status::StreamEnd)));
+            }
+        }
+        if written == size {
+            size = size.saturating_mul(2);
         }
     }
 }

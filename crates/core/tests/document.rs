@@ -433,3 +433,91 @@ fn a_stream_whose_endstream_follows_a_hundred_spaces_keeps_its_declared_length()
     assert_eq!(doc.decode_stream(&stream)?.data, b"hello");
     Ok(())
 }
+
+/// The page list is kept from one call to the next, so each change to the tree has to reach it.
+#[test]
+fn pages_are_the_tree_as_it_stands_after_every_kind_of_edit() -> TestResult {
+    let widths = |doc: &Document| -> Result<Vec<f64>, pdf_core::Error> {
+        (0..doc.page_count()?)
+            .map(|index| Ok(doc.page(index)?.media_box().width()))
+            .collect()
+    };
+    let mut doc = Document::new();
+    for (at, width) in [(0, 10.0), (1, 30.0), (1, 20.0)] {
+        doc.insert_blank_page(at, Rect::new(0.0, 0.0, width, 50.0))?;
+        doc.page_count()?;
+    }
+    assert_eq!(widths(&doc)?, [10.0, 20.0, 30.0]);
+
+    // A page changed in place, through `set`.
+    let page = doc.page(1)?;
+    let mut dict = page.dict;
+    dict.insert("MediaBox", Rect::new(0.0, 0.0, 25.0, 50.0).to_object());
+    doc.set(page.id, dict);
+    assert_eq!(widths(&doc)?, [10.0, 25.0, 30.0]);
+
+    doc.remove_page(0)?;
+    assert_eq!(widths(&doc)?, [25.0, 30.0]);
+
+    // The tree rewritten under the pages: a box they inherit, and their order.
+    let root = doc.catalog()?.get_ref(b"Pages").ok_or("no page tree")?;
+    let last = doc.page(1)?;
+    let mut dict = last.dict;
+    dict.remove(b"MediaBox");
+    doc.set(last.id, dict);
+    let mut tree = doc.get(root)?.as_dict().cloned().ok_or("no tree")?;
+    tree.insert("MediaBox", Rect::new(0.0, 0.0, 77.0, 50.0).to_object());
+    let kids = tree.get(b"Kids").and_then(Object::as_array).ok_or("kids")?;
+    let turned: Vec<Object> = kids.iter().rev().cloned().collect();
+    tree.insert("Kids", turned);
+    doc.set(root, tree);
+    assert_eq!(widths(&doc)?, [77.0, 25.0]);
+    let saved = Document::load(doc.save_to_bytes(&SaveOptions::default())?)?;
+    assert_eq!(widths(&saved)?, [77.0, 25.0]);
+    Ok(())
+}
+
+/// Numbers in page content are read by a short path of their own; it must give what the
+/// standard parser gives, to the last bit.
+#[test]
+fn content_numbers_are_read_exactly() -> TestResult {
+    let numbers = [
+        "0",
+        "-0",
+        "7",
+        "-17",
+        "+4",
+        "123456789",
+        "2147483647",
+        "-2147483648",
+        "0.1",
+        "-.5",
+        "4.",
+        "00012.500",
+        "595.276",
+        "0.000001",
+        "123456.789012",
+        "3.14159265358979",
+        "9007199254740993",
+        "0.30000000000000004",
+        "99999999999999999999.5",
+    ];
+    for text in numbers {
+        let operations = pdf_core::parse_content(format!("{text} w").as_bytes())?;
+        let [operation] = operations.as_slice() else {
+            return Err(format!("{text}: {operations:?}").into());
+        };
+        let read = operation.operands[0].as_f64().ok_or("not a number")?;
+        let expected: f64 = text.parse()?;
+        assert_eq!(
+            read.to_bits() & !(1 << 63),
+            expected.to_bits() & !(1 << 63),
+            "{text}"
+        );
+        assert_eq!(read < 0.0, expected < 0.0, "{text}");
+    }
+    let long = "x".repeat(300);
+    let operations = pdf_core::parse_content(format!("1 {long} 2 w").as_bytes())?;
+    assert_eq!(operations[0].operator.as_ref(), long.as_bytes());
+    Ok(())
+}

@@ -1,6 +1,7 @@
 use goat_common::GoatError;
 use pdf_core::{Document, Object, Rect};
-use pdf_text::{Block, FontInfo, TextFlags};
+use pdf_render::{Budget, RenderOptions};
+use pdf_text::{Block, FontInfo, TextFlags, TextReader};
 
 use crate::{EditError, plumber};
 
@@ -161,10 +162,16 @@ fn finish_line(
     }
 }
 
-pub(crate) fn page(doc: &Document, index: usize) -> Result<Page, GoatError> {
+/// Page `index` as Word lays it out; rendering its graphics waits for room in `budget`.
+pub(crate) fn page(
+    reader: &TextReader<&Document>,
+    budget: &Budget,
+    index: usize,
+) -> Result<Page, GoatError> {
+    let (doc, interpreter) = (reader.document(), reader.interpreter());
     let mut page = doc.page(index).map_err(EditError::from)?;
     page.dict.insert("Rotate", 0);
-    let text = pdf_text::extract_page(doc, index, TextFlags::DICT)?;
+    let text = reader.page(index, TextFlags::DICT)?;
 
     // Word, unlike pdfplumber's public table exports, uses unrotated crop-space
     // points. Keep that conversion here rather than changing the CSV contract.
@@ -177,7 +184,7 @@ pub(crate) fn page(doc: &Document, index: usize) -> Result<Page, GoatError> {
             .map(Object::Real)
             .collect::<Vec<_>>(),
     );
-    let mut grids = plumber::plumber_page(doc, &table_page)?.table_layouts();
+    let mut grids = plumber::plumber_page(doc, interpreter, &table_page)?.table_layouts();
     let unit = page.user_unit();
     if unit != 1.0 {
         let scale = pdf_core::Matrix::scale(unit, unit);
@@ -283,16 +290,14 @@ pub(crate) fn page(doc: &Document, index: usize) -> Result<Page, GoatError> {
 
     // One faithful, transparent graphics layer retains clipping, paths, images,
     // shading and compositing without baking the editable body text into pixels.
-    let pixels = pdf_render::render_page_graphics(
-        doc,
-        &page,
-        &pdf_render::RenderOptions {
-            dpi: 144.0,
-            alpha: true,
-            annotations: false,
-        },
-    )
-    .map_err(|error| GoatError::message(error.to_string()))?;
+    let options = RenderOptions {
+        dpi: 144.0,
+        alpha: true,
+        annotations: false,
+    };
+    let _reservation = budget.reserve_page(&page, options.dpi);
+    let pixels = pdf_render::render_page_graphics(doc, interpreter, &page, &options)
+        .map_err(|error| GoatError::message(error.to_string()))?;
     let background = if pixels
         .data()
         .as_chunks::<4>()
@@ -306,7 +311,7 @@ pub(crate) fn page(doc: &Document, index: usize) -> Result<Page, GoatError> {
                 pixels.width(),
                 pixels.height(),
                 pdf_codec::PngColor::Rgba,
-                Some((144.0, 144.0)),
+                Some((options.dpi, options.dpi)),
             )
             .map_err(|error| GoatError::message(error.to_string()))?,
         )

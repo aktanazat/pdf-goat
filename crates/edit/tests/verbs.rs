@@ -1097,8 +1097,13 @@ fn region_removal_deletes_touched_widgets_with_their_captions_icons_and_options(
     assert_streams_omit(&candidate, b"SECRET");
     // What shows in each region is the fill, not a widget drawn over it.
     let page = candidate.page(0).expect("page");
-    let pixels = pdf_render::render_page(&candidate, &page, &pdf_render::RenderOptions::default())
-        .expect("render");
+    let pixels = pdf_render::render_page(
+        &candidate,
+        &pdf_interp::Interpreter::new(),
+        &page,
+        &pdf_render::RenderOptions::default(),
+    )
+    .expect("render");
     for (x, y) in [(200, 242), (200, 442)] {
         assert_eq!(pixels.pixel(x, y), Some([0, 0, 0, 255]), "({x}, {y})");
     }
@@ -1589,8 +1594,13 @@ fn soft_mask_groups_lose_the_text_a_region_covers_and_keep_masking_elsewhere() {
     assert_eq!(result["removed"]["glyphs"], "SECRET-SMASK".len());
     // Outside the region the blue fill still shows through the white of the mask.
     let page = candidate.page(0).expect("page");
-    let pixels = pdf_render::render_page(&candidate, &page, &pdf_render::RenderOptions::default())
-        .expect("render");
+    let pixels = pdf_render::render_page(
+        &candidate,
+        &pdf_interp::Interpreter::new(),
+        &page,
+        &pdf_render::RenderOptions::default(),
+    )
+    .expect("render");
     assert_eq!(pixels.pixel(50, 50), Some([0, 0, 255, 255]));
 }
 
@@ -1775,9 +1785,13 @@ fn paths_in_a_region_are_cut_at_its_edges_whatever_the_order_of_the_regions() {
             assert!(points.contains(&kept), "{order:?}: {kept:?} lost");
         }
         let page = candidate.page(0).expect("page");
-        let pixels =
-            pdf_render::render_page(&candidate, &page, &pdf_render::RenderOptions::default())
-                .expect("render");
+        let pixels = pdf_render::render_page(
+            &candidate,
+            &pdf_interp::Interpreter::new(),
+            &page,
+            &pdf_render::RenderOptions::default(),
+        )
+        .expect("render");
         // On the polyline's kept start (x 105, y 530) and the fill's kept side (x 112, y 460).
         assert_eq!(pixels.pixel(105, 262), Some([0, 0, 0, 255]), "{order:?}");
         assert_eq!(pixels.pixel(112, 332), Some([0, 0, 153, 255]), "{order:?}");
@@ -1825,7 +1839,13 @@ fn a_cut_dashed_line_keeps_its_dashes_where_they_were() {
     }
     let render = |doc: &Document| {
         let page = doc.page(0).expect("page");
-        pdf_render::render_page(doc, &page, &pdf_render::RenderOptions::default()).expect("render")
+        pdf_render::render_page(
+            doc,
+            &pdf_interp::Interpreter::new(),
+            &page,
+            &pdf_render::RenderOptions::default(),
+        )
+        .expect("render")
     };
     let (before, after) = (
         render(&Document::open(&src).expect("source")),
@@ -2035,8 +2055,13 @@ fn redaction_keeps_optional_content_bound_to_its_layer() {
     assert!(!copy.as_dict().expect("dict").contains_key(b"ActualText"));
     assert_eq!(tags[2].as_name(), Some(b"P1".as_slice()));
     // The layer stays off: nothing shows where its line outside the region is.
-    let pixels = pdf_render::render_page(&candidate, &page, &pdf_render::RenderOptions::default())
-        .expect("render");
+    let pixels = pdf_render::render_page(
+        &candidate,
+        &pdf_interp::Interpreter::new(),
+        &page,
+        &pdf_render::RenderOptions::default(),
+    )
+    .expect("render");
     for x in (100..300).step_by(4) {
         for y in (470..500).step_by(2) {
             assert_eq!(pixels.pixel(x, y), Some([255, 255, 255, 255]), "({x}, {y})");
@@ -2375,8 +2400,13 @@ fn a_redacted_words_letters_leave_the_subset_fonts_that_drew_them() {
         // The kept line draws as it did.
         let render = |doc: &Document| {
             let page = doc.page(0).expect("page");
-            pdf_render::render_page(doc, &page, &pdf_render::RenderOptions::default())
-                .expect("render")
+            pdf_render::render_page(
+                doc,
+                &pdf_interp::Interpreter::new(),
+                &page,
+                &pdf_render::RenderOptions::default(),
+            )
+            .expect("render")
         };
         let (before, after) = (render(&source_doc), render(&candidate));
         for y in 66..104 {
@@ -2470,7 +2500,13 @@ fn an_encoding_two_fonts_share_keeps_the_names_the_other_font_still_shows() {
     );
     let render = |doc: &Document| {
         let page = doc.page(0).expect("page");
-        pdf_render::render_page(doc, &page, &pdf_render::RenderOptions::default()).expect("render")
+        pdf_render::render_page(
+            doc,
+            &pdf_interp::Interpreter::new(),
+            &page,
+            &pdf_render::RenderOptions::default(),
+        )
+        .expect("render")
     };
     let (before, after) = (
         render(&Document::open(&src).expect("source")),
@@ -2672,7 +2708,13 @@ fn a_cid_keyed_font_keeps_the_outline_of_every_glyph_it_still_shows() {
         .collect();
     let render = |doc: &Document| {
         let page = doc.page(0).expect("page");
-        pdf_render::render_page(doc, &page, &pdf_render::RenderOptions::default()).expect("render")
+        pdf_render::render_page(
+            doc,
+            &pdf_interp::Interpreter::new(),
+            &page,
+            &pdf_render::RenderOptions::default(),
+        )
+        .expect("render")
     };
     let before = render(&Document::open(&src).expect("source"));
     let after = render(&Document::open(output(&result)).expect("candidate"));
@@ -3053,7 +3095,13 @@ fn a_simple_subset_font_is_renumbered_around_the_letters_left() {
     }
     let render = |doc: &Document| {
         let page = doc.page(0).expect("page");
-        pdf_render::render_page(doc, &page, &pdf_render::RenderOptions::default()).expect("render")
+        pdf_render::render_page(
+            doc,
+            &pdf_interp::Interpreter::new(),
+            &page,
+            &pdf_render::RenderOptions::default(),
+        )
+        .expect("render")
     };
     let (before, after) = (
         render(&Document::open(&src).expect("source")),

@@ -508,6 +508,19 @@ impl raster::Shader for TileShader<'_> {
     }
 }
 
+/// How to sample `image` drawn through `ctm`. `/Interpolate` asks for smooth edges between
+/// samples drawn larger than a pixel; an image drawn smaller is always smoothed, or samples
+/// that fall between pixels would be lost and a scan's thin strokes break up.
+fn filter(image: &interp::PdfImage, ctm: &Matrix) -> raster::Filter {
+    let shrunk = f64::from(image.width()) > ctm.a.hypot(ctm.b)
+        || f64::from(image.height()) > ctm.c.hypot(ctm.d);
+    if image.interpolate() || shrunk {
+        raster::Filter::Bilinear
+    } else {
+        raster::Filter::Nearest
+    }
+}
+
 impl interp::Device for RasterDevice {
     fn fill_path(&mut self, source: &interp::Path, event: &interp::FillEvent<'_>) {
         self.apply(|this| {
@@ -651,6 +664,10 @@ impl interp::Device for RasterDevice {
         });
     }
 
+    fn wants_image(&mut self, _placement: &interp::ImagePlacement<'_>) -> interp::ImageNeed {
+        interp::ImageNeed::Shown
+    }
+
     fn fill_image(&mut self, event: &interp::ImageEvent<'_>) {
         self.apply(|this| {
             let pixels = event.image.decode_rgb()?;
@@ -671,11 +688,7 @@ impl interp::Device for RasterDevice {
                 &image,
                 &transform(ctm),
                 &raster::ImageOptions {
-                    filter: if event.image.interpolate() {
-                        raster::Filter::Bilinear
-                    } else {
-                        raster::Filter::Nearest
-                    },
+                    filter: filter(event.image, &event.ctm),
                     soft_mask: alpha,
                     composite: raster::Composite {
                         alpha: event.alpha,
@@ -694,11 +707,7 @@ impl interp::Device for RasterDevice {
             let pixels = event.image.decode_stencil()?;
             let mask = raster::MaskImage::new(pixels.width, pixels.height, &pixels.data)?;
             let ctm = transform(Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 1.0).concat(&event.ctm));
-            let filter = if event.image.interpolate() {
-                raster::Filter::Bilinear
-            } else {
-                raster::Filter::Nearest
-            };
+            let filter = filter(event.image, &event.ctm);
             this.paint(
                 event.brush,
                 |canvas| {

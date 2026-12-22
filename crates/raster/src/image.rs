@@ -149,6 +149,15 @@ impl<'a> MaskImage<'a> {
         })
     }
 
+    /// A mask over `data`, which holds exactly `width * height` bytes.
+    pub(crate) fn reduced(width: u32, height: u32, data: &'a [u8]) -> MaskImage<'a> {
+        MaskImage {
+            width,
+            height,
+            data,
+        }
+    }
+
     pub fn width(&self) -> u32 {
         self.width
     }
@@ -305,46 +314,45 @@ impl Shader for ImageShader<'_> {
     }
 }
 
-/// Box-filters an image (with its soft mask folded into alpha) by integer
-/// factors, returning premultiplied RGBA8.
-pub(crate) fn reduce(
-    image: &Image<'_>,
-    soft_mask: Option<&MaskImage<'_>>,
-    kx: u32,
-    ky: u32,
-) -> Pixels<'static> {
+/// Box-filters an image by integer factors, returning premultiplied RGBA8.
+pub(crate) fn reduce(image: &Image<'_>, kx: u32, ky: u32) -> Pixels<'static> {
     let w = image.width.div_ceil(kx);
     let h = image.height.div_ceil(ky);
+    let width = image.width as usize;
     let mut data = Vec::with_capacity(w as usize * h as usize * 4);
+    let mut sums = vec![[0u64; 4]; w as usize];
     for by in 0..h {
         let y0 = by * ky;
         let y1 = (y0 + ky).min(image.height);
-        for bx in 0..w {
-            let x0 = bx * kx;
-            let x1 = (x0 + kx).min(image.width);
-            let mut sum = [0u64; 4];
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let mut p = image.fetch(x as usize, y as usize);
-                    if let Some(m) = soft_mask {
-                        let mx = ((u64::from(x) * 2 + 1) * u64::from(m.width)
-                            / (u64::from(image.width) * 2))
-                            as usize;
-                        let my = ((u64::from(y) * 2 + 1) * u64::from(m.height)
-                            / (u64::from(image.height) * 2))
-                            as usize;
-                        let mv = u32::from(
-                            m.data[my.min(m.height as usize - 1) * m.width as usize
-                                + mx.min(m.width as usize - 1)],
-                        );
-                        p = p.map(|c| mul255(u32::from(c), mv) as u8);
+        sums.fill([0; 4]);
+        for y in y0 as usize..y1 as usize {
+            if image.format == ImageFormat::Rgb8 {
+                let row = &image.data[y * width * 3..][..width * 3];
+                for (sum, block) in sums.iter_mut().zip(row.chunks(kx as usize * 3)) {
+                    for p in block.as_chunks::<3>().0 {
+                        for k in 0..3 {
+                            sum[k] += u64::from(p[k]);
+                        }
                     }
+                }
+                continue;
+            }
+            for (bx, sum) in sums.iter_mut().enumerate() {
+                let x0 = bx * kx as usize;
+                for x in x0..(x0 + kx as usize).min(width) {
+                    let p = image.fetch(x, y);
                     for k in 0..4 {
                         sum[k] += u64::from(p[k]);
                     }
                 }
             }
-            let n = u64::from(x1 - x0) * u64::from(y1 - y0);
+        }
+        for (bx, sum) in (0..w).zip(&mut sums) {
+            let columns = (image.width - bx * kx).min(kx);
+            let n = u64::from(columns) * u64::from(y1 - y0);
+            if image.format == ImageFormat::Rgb8 {
+                sum[3] = 255 * n;
+            }
             data.extend(sum.map(|s| ((s + n / 2) / n) as u8));
         }
     }

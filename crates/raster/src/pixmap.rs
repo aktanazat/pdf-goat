@@ -261,12 +261,15 @@ impl Pixmap {
 
     /// RGB8 composited over an opaque `background`.
     pub fn to_rgb8(&self, background: [u8; 3]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.data.len() / 4 * 3);
-        for p in self.data.as_chunks::<4>().0 {
-            let inv = 255 - u32::from(p[3]);
-            for c in 0..3 {
-                let v = u32::from(p[c]) + mul255(u32::from(background[c]), inv);
-                out.push(v.min(255) as u8);
+        let mut out = vec![0; self.data.len() / 4 * 3];
+        let pixels = self.data.as_chunks::<4>().0;
+        for (to, p) in out.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
+            *to = [p[0], p[1], p[2]];
+            if p[3] != 255 {
+                let inv = 255 - u32::from(p[3]);
+                for (v, ground) in to.iter_mut().zip(background) {
+                    *v = (u32::from(*v) + mul255(u32::from(ground), inv)).min(255) as u8;
+                }
             }
         }
         out

@@ -539,7 +539,11 @@ fn a_cache_miss_reconciles_the_actual_page_count_before_returning_results() {
     let expected =
         run(dir, &["search", &source, "target", "--first", "--no-cache"]).expect("last page hit");
     let doc = pdf_core::Document::load(fs::read(&source).expect("PDF bytes")).expect("PDF");
-    let first = PageEntry::Words(pdf_text::page_words(&doc, 0).expect("first-page words"));
+    let first = PageEntry::Words(
+        pdf_text::TextReader::new(&doc)
+            .words(0)
+            .expect("first-page words"),
+    );
     let key = document_key(Path::new(&source)).expect("file key");
     Cache::open(dir.join("home/cache.sqlite"), 1 << 20).write(
         &key,

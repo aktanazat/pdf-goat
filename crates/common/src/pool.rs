@@ -1,4 +1,4 @@
-//! Adaptive page-parallel map with independently opened worker handles.
+//! Adaptive page-parallel map, each worker reading through a handle of its own.
 //!
 //! Pages run one by one on the caller's handle. Once the run has taken longer than
 //! [`PoolTuning::switch_after`] and at least [`PoolTuning::min_pages`] pages remain, the rest
@@ -175,6 +175,35 @@ pub fn map_pages<T: PageTask>(
     tuning: &PoolTuning,
 ) -> Result<Vec<T::Value>, GoatError> {
     map_with_store(task, doc, indices, tuning, &Discard, &())
+}
+
+/// [`map_pages`] over a document that is already open: `reader` makes a thread's own handle
+/// over it, and `page` computes one page with that handle.
+pub fn map_open<R, V: Send>(
+    indices: &[usize],
+    tuning: &PoolTuning,
+    reader: impl Fn() -> R + Sync,
+    page: impl Fn(&R, usize) -> Result<V, GoatError> + Sync,
+) -> Result<Vec<V>, GoatError> {
+    struct Open<F, G>(F, G);
+    impl<R, V: Send, F, G> PageTask for Open<F, G>
+    where
+        F: Fn() -> R + Sync,
+        G: Fn(&R, usize) -> Result<V, GoatError> + Sync,
+    {
+        type Doc = R;
+        type Value = V;
+
+        fn open(&self) -> Result<R, GoatError> {
+            Ok(self.0())
+        }
+
+        fn page(&self, doc: &mut R, index: usize) -> Result<V, GoatError> {
+            self.1(doc, index)
+        }
+    }
+    let mut own = reader();
+    map_pages(&Open(reader, page), &mut own, indices, tuning)
 }
 
 pub(crate) fn map_with_store<T: PageTask, S: Store<T::Value>>(

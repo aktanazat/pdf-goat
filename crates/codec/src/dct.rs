@@ -15,6 +15,9 @@ pub struct DctParams {
     /// YCCK→CMYK (4 components). Ignored when the data carries an Adobe
     /// APP14 marker, whose transform flag wins (ISO 32000-1 Table 13).
     pub color_transform: Option<u32>,
+    /// Decode at the smallest of an eighth, a quarter, a half or all of the size that has
+    /// these columns and rows; all of it when `None`.
+    pub at_least: Option<(u32, u32)>,
 }
 
 /// Metadata read from JPEG marker segments without decoding scans.
@@ -275,6 +278,17 @@ pub fn decode_dct(data: &[u8], params: &DctParams) -> Result<DctImage> {
     if info.components > 1 {
         decoder.set_color_transform(transform);
     }
+    if let Some((columns, rows)) = params.at_least {
+        let part = [8, 4, 2].into_iter().find(|part| {
+            info.width.div_ceil(*part) >= columns && info.height.div_ceil(*part) >= rows
+        });
+        if let Some(part) = part {
+            let of = |length: u32| u16::try_from(length.div_ceil(part)).unwrap_or(u16::MAX);
+            decoder
+                .scale(of(info.width), of(info.height))
+                .map_err(map_error)?;
+        }
+    }
     let mut pixels = decoder.decode().map_err(map_error)?;
     let decoded = decoder
         .info()
@@ -392,6 +406,7 @@ mod tests {
             &jpeg,
             &DctParams {
                 color_transform: Some(0),
+                at_least: None,
             },
         )
         .unwrap();
@@ -445,6 +460,7 @@ mod tests {
                 &bare,
                 DctParams {
                     color_transform: Some(0),
+                    at_least: None,
                 },
                 false,
             ),
@@ -480,7 +496,7 @@ mod tests {
             Err(CodecError::Malformed { .. })
         ));
         assert!(matches!(
-            crate::jpx::decode_jpx(b"\x00\x00\x00\x0cjP  \r\n\x87\nxx"),
+            crate::jpx::decode_jpx(b"\x00\x00\x00\x0cjP  \r\n\x87\nxx", None),
             Err(CodecError::Malformed { .. })
         ));
     }

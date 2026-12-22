@@ -393,7 +393,8 @@ fn convert_ocr(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, Go
         None => new_output(&default_out(&src_text, "ocr", "pdf")?)?,
     };
     let force = flag(matches, "force")?;
-    let mut ocr = ocr::ocr_document(read_source(&src)?, force).map_err(GoatError::message)?;
+    let mut ocr =
+        ocr::ocr_document(read_source(&src)?, force, &ctx.pool()?).map_err(GoatError::message)?;
     write_new(ctx, &out, Access::Default, &ocr.data)?;
     if !ocr.recompiled.is_empty() {
         let command = format!(

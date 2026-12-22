@@ -4,13 +4,16 @@
 
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
+use pdf_core::Page;
+
 /// Bytes one pixel costs while its page renders and saves: the RGBA pixmap (4) with its
 /// RGB copy (3), then, once the pixmap is dropped, the RGB copy with the filtered PNG rows
 /// (3) and the compressed stream (at most 3) or its copy into the file's bytes (3), with
 /// room to spare.
 pub(crate) const BYTES_PER_PIXEL: u64 = 11;
 
-pub(crate) struct Budget {
+/// See the module: what threads rendering pages at once may hold between them.
+pub struct Budget {
     capacity: u64,
     state: Mutex<State>,
     changed: Condvar,
@@ -26,7 +29,7 @@ struct State {
 
 /// Bytes held until this drops.
 #[must_use]
-pub(crate) struct Reservation<'a> {
+pub struct Reservation<'a> {
     budget: &'a Budget,
     bytes: u64,
 }
@@ -34,7 +37,7 @@ pub(crate) struct Reservation<'a> {
 impl Budget {
     /// A budget of the memory available when the command starts: pages wait for each other
     /// within it, and one bigger than all of it renders alone and fails saying what it needs.
-    pub(crate) fn of_available_memory() -> Budget {
+    pub fn of_available_memory() -> Budget {
         Budget::new(pdf_host::memory::available())
     }
 
@@ -72,6 +75,12 @@ impl Budget {
             budget: self,
             bytes,
         }
+    }
+
+    /// Waits until rendering and saving all of `page` at `dpi` fits.
+    pub fn reserve_page(&self, page: &Page, dpi: f64) -> Reservation<'_> {
+        let (width, height) = crate::area_size(page, dpi, None);
+        self.reserve(width.saturating_mul(height).saturating_mul(BYTES_PER_PIXEL))
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

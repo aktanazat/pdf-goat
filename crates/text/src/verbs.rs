@@ -1,4 +1,5 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use goat_common::args::{flag, int_value, optional, required};
@@ -9,7 +10,7 @@ use goat_common::{Ctx, GoatError, Registry, Verb};
 use pdf_core::Document;
 use serde_json::{Map, Value, json};
 
-use crate::{TextFlags, extract_page, hit_pattern, mask_text, page_text_and_words, page_words};
+use crate::{TextFlags, TextReader, hit_pattern, mask_text};
 
 pub fn register(registry: &mut Registry) {
     registry.command(Verb::new(
@@ -109,12 +110,52 @@ pub(crate) fn object(value: Value) -> Result<Map<String, Value>, GoatError> {
     }
 }
 
+/// An open document as one thread reads it.
 pub(crate) struct OpenDoc {
-    pub doc: Document,
+    pub reader: TextReader<Arc<Document>>,
     pub count: usize,
 }
 
+/// A source opened once for every thread that reads it.
+pub(crate) struct Source<'a> {
+    path: &'a Path,
+    opened: OnceLock<(Arc<Document>, usize)>,
+}
+
+impl<'a> Source<'a> {
+    pub fn new(path: &'a Path) -> Source<'a> {
+        Source {
+            path,
+            opened: OnceLock::new(),
+        }
+    }
+
+    /// A reader of its own over the one document.
+    pub fn open(&self) -> Result<OpenDoc, GoatError> {
+        if let Some((doc, count)) = self.opened.get() {
+            return Ok(OpenDoc {
+                reader: TextReader::new(Arc::clone(doc)),
+                count: *count,
+            });
+        }
+        let (doc, count) = load(self.path, None)?;
+        let _ = self.opened.set((Arc::clone(&doc), count));
+        Ok(OpenDoc {
+            reader: TextReader::new(doc),
+            count,
+        })
+    }
+}
+
 pub(crate) fn open(source: &Path, command: Option<&str>) -> Result<OpenDoc, GoatError> {
+    let (doc, count) = load(source, command)?;
+    Ok(OpenDoc {
+        reader: TextReader::new(doc),
+        count,
+    })
+}
+
+fn load(source: &Path, command: Option<&str>) -> Result<(Arc<Document>, usize), GoatError> {
     let bytes = pdf_host::file::read(source).map_err(|e| GoatError::os(&e, source))?;
     let doc = Document::load(bytes).map_err(|_| {
         GoatError::exception(
@@ -131,32 +172,32 @@ pub(crate) fn open(source: &Path, command: Option<&str>) -> Result<OpenDoc, Goat
     let count = doc
         .page_count()
         .map_err(|e| GoatError::message(e.to_string()))?;
-    Ok(OpenDoc { doc, count })
+    Ok((Arc::new(doc), count))
 }
 
 struct CachedPages<'a> {
-    source: &'a Path,
+    source: Source<'a>,
     form: Form,
 }
 impl PageTask for CachedPages<'_> {
     type Doc = OpenDoc;
     type Value = PageEntry;
     fn open(&self) -> Result<OpenDoc, GoatError> {
-        open(self.source, None)
+        self.source.open()
     }
     fn page(&self, doc: &mut OpenDoc, index: usize) -> Result<PageEntry, GoatError> {
         match self.form {
             Form::Text => Ok(PageEntry::Text(
-                extract_page(&doc.doc, index, TextFlags::TEXT)?.text(),
+                doc.reader.page(index, TextFlags::TEXT)?.text(),
             )),
             Form::Count => {
-                let (text, words) = page_text_and_words(&doc.doc, index)?;
+                let (text, words) = doc.reader.text_and_words(index)?;
                 Ok(PageEntry::Count {
                     chars: i64::try_from(text.chars().count()).unwrap_or(i64::MAX),
                     words: i64::try_from(words.len()).unwrap_or(i64::MAX),
                 })
             }
-            Form::Words => Ok(PageEntry::Words(page_words(&doc.doc, index)?)),
+            Form::Words => Ok(PageEntry::Words(doc.reader.words(index)?)),
         }
     }
 }
@@ -174,7 +215,10 @@ pub(crate) fn cached(
     ctx: &Ctx,
 ) -> Result<(usize, Vec<PageEntry>), GoatError> {
     cached_page_entries(
-        &CachedPages { source, form },
+        &CachedPages {
+            source: Source::new(source),
+            form,
+        },
         source,
         form,
         pages,
@@ -216,7 +260,7 @@ fn text(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError
     let mut result = json!({"verb":"text","inputs":[path_value(&source)],"outputs":output.iter().map(|p|path_value(p)).collect::<Vec<_>>()});
     if flag(matches, "layout")? {
         let task = LayoutTask {
-            source: source.clone(),
+            source: Source::new(&source),
         };
         let mut doc = task.open()?;
         let indices = selected(spec, doc.count)?;
@@ -282,17 +326,17 @@ fn selected(spec: Option<&str>, count: usize) -> Result<Vec<usize>, GoatError> {
     }
 }
 
-struct LayoutTask {
-    source: PathBuf,
+struct LayoutTask<'a> {
+    source: Source<'a>,
 }
-impl PageTask for LayoutTask {
+impl PageTask for LayoutTask<'_> {
     type Doc = OpenDoc;
     type Value = Value;
     fn open(&self) -> Result<OpenDoc, GoatError> {
-        open(&self.source, None)
+        self.source.open()
     }
     fn page(&self, doc: &mut OpenDoc, index: usize) -> Result<Value, GoatError> {
-        Ok(crate::layout::extract_page_layout(&doc.doc, index)?)
+        Ok(crate::layout::extract_page_layout(&doc.reader, index)?)
     }
 }
 
@@ -331,7 +375,7 @@ fn text_blocks(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, G
     let mut blocks = Vec::new();
     let mut skip = start;
     'pages: for index in indices {
-        for block in extract_page(&doc.doc, index, TextFlags::BLOCKS)?.blocks(true) {
+        for block in doc.reader.page(index, TextFlags::BLOCKS)?.blocks(true) {
             if block.kind != 0 || goat_common::py::strip(&block.text).is_empty() {
                 continue;
             }

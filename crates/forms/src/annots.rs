@@ -742,10 +742,17 @@ fn markup(matches: &ArgMatches, ctx: &Ctx, kind: &str) -> ResultMap {
             optional::<String>(matches, "pages")?.map(String::as_str),
             doc.page_count().map_err(error)?,
         )?;
-        for index in pages {
-            for quad in
-                pdf_text::extract_page(&doc, index, pdf_text::TextFlags::SEARCH_FOR)?.search(find)
-            {
+        let found = goat_common::pool::map_open(
+            &pages,
+            &ctx.pool()?,
+            || pdf_text::TextReader::new(&doc),
+            |reader, index| {
+                let page = reader.page(index, pdf_text::TextFlags::SEARCH_FOR)?;
+                Ok(page.search(find))
+            },
+        )?;
+        for (index, quads) in pages.into_iter().zip(found) {
+            for quad in quads {
                 selected.push((index, [quad.ul, quad.ur, quad.ll, quad.lr]));
             }
         }

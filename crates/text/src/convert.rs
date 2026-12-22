@@ -11,7 +11,7 @@ use goat_common::pool::{PageTask, map_pages};
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use serde_json::{Map, Value, json};
 
-use crate::verbs::{OpenDoc, file, object, open, path_value, texts};
+use crate::verbs::{OpenDoc, Source, file, object, path_value, texts};
 
 pub fn register(registry: &mut Registry) {
     registry.family_verb(
@@ -50,27 +50,32 @@ fn out_path(
 }
 
 struct HtmlTask<'a> {
-    source: &'a Path,
+    source: Source<'a>,
 }
 impl PageTask for HtmlTask<'_> {
     type Doc = OpenDoc;
     type Value = String;
     fn open(&self) -> Result<OpenDoc, GoatError> {
-        open(self.source, None)
+        self.source.open()
     }
     fn page(&self, doc: &mut OpenDoc, index: usize) -> Result<String, GoatError> {
-        let page = crate::load_page(&doc.doc, index)?;
+        let page = crate::load_page(doc.reader.document(), index)?;
         let media = page.media_box();
         let crop = page.crop_box();
         let rect = crate::Rect::new(crop.x0, media.y1 - crop.y1, crop.x1, media.y1 - crop.y0);
-        Ok(crate::extract(&doc.doc, &page, rect, crate::TextFlags::HTML)?.html(0))
+        Ok(doc
+            .reader
+            .extract(&page, rect, crate::TextFlags::HTML)?
+            .html(0))
     }
 }
 
 fn html(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let source = resolve(required::<String>(matches, "file")?)?;
     let out = out_path(matches, &source, "from-pdf", "html")?;
-    let task = HtmlTask { source: &source };
+    let task = HtmlTask {
+        source: Source::new(&source),
+    };
     let mut doc = task.open()?;
     let indices: Vec<usize> = (0..doc.count).collect();
     let pages = map_pages(&task, &mut doc, &indices, &ctx.pool()?)?;

@@ -138,15 +138,15 @@ pub(crate) fn sorted_text(words: &[Word]) -> String {
     text
 }
 
-pub(crate) fn extract_page_layout(
-    doc: &pdf_core::Document,
+pub(crate) fn extract_page_layout<D: std::ops::Deref<Target = pdf_core::Document>>(
+    reader: &crate::TextReader<D>,
     index: usize,
 ) -> Result<Value, crate::TextError> {
-    let mut page = doc.page(index)?;
+    let mut page = reader.document().page(index)?;
     let displayed = pdf_interp::page_bounds(&page);
     page.dict.insert("Rotate", 0_i64);
     let rect = pdf_interp::page_bounds(&page);
-    let mut text = crate::extract(doc, &page, rect, crate::TextFlags::TEXT)?;
+    let mut text = reader.extract(&page, rect, crate::TextFlags::TEXT)?;
     // The reference uses displayed width for column detection, while
     // extraction rectangles remain in unrotated crop coordinates.
     text.rect = displayed;

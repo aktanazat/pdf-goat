@@ -14,7 +14,7 @@ use crate::{Intent, InterpError, Lenient, RunOptions, page_transform};
 use pdf_core::{
     Dict, Document, Matrix, ObjRef, Object, Operation, Page, Point, Rect, Stream, parse_content,
 };
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{
@@ -39,18 +39,70 @@ struct LoadedFont {
     unread: Option<Arc<str>>,
 }
 
+/// Values kept while consecutive pages use them: one no page used since the page before the
+/// current one is dropped, so a run over a whole book holds two pages' worth.
+struct Recent<K, V> {
+    now: HashMap<K, V>,
+    before: HashMap<K, V>,
+}
+
+impl<K, V> Default for Recent<K, V> {
+    fn default() -> Self {
+        Recent {
+            now: HashMap::new(),
+            before: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash + Copy, V: Clone> Recent<K, V> {
+    fn get(&mut self, key: &K) -> Option<V> {
+        if let Some(value) = self.now.get(key) {
+            return Some(value.clone());
+        }
+        let value = self.before.remove(key)?;
+        self.now.insert(*key, value.clone());
+        Some(value)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        self.now.insert(key, value);
+    }
+
+    fn next_page(&mut self) {
+        self.before = std::mem::take(&mut self.now);
+    }
+}
+
+/// An image object as decoded: with the colour parameters and default colour spaces it is
+/// converted under, and the size it is drawn at when it may come smaller.
+type ImageKey = (ObjRef, ColorParams, u64, Option<(u32, u32)>);
+
 #[derive(Default)]
 pub(crate) struct Cache {
     fonts: RefCell<HashMap<ObjRef, LoadedFont>>,
     direct_fonts: RefCell<Vec<(Dict, LoadedFont)>>,
     fallback: RefCell<Option<Arc<PdfFont>>>,
-    /// Decoded images by object, with the colour parameters and default
-    /// colour spaces they were converted under.
-    images: RefCell<HashMap<(ObjRef, ColorParams, u64), Arc<PdfImage>>>,
-    contents: RefCell<HashMap<ObjRef, Arc<[Operation]>>>,
+    /// Decoded images.
+    images: RefCell<Recent<ImageKey, Arc<PdfImage>>>,
+    contents: RefCell<Recent<ObjRef, Arc<[Operation]>>>,
     shadings: RefCell<HashMap<ObjRef, Arc<Shading>>>,
     colors: ColorSpaceCache,
     output_intent: OnceCell<Option<Arc<ColorSpace>>>,
+    /// The page being read.
+    page: Cell<Option<ObjRef>>,
+}
+
+impl Cache {
+    /// Turns to `page`: once it is another page, forgets the images and streams the last two
+    /// pages did not use.
+    pub(crate) fn turn_to(&self, page: ObjRef) {
+        if self.page.replace(Some(page)) == Some(page) {
+            return;
+        }
+        self.images.borrow_mut().next_page();
+        self.contents.borrow_mut().next_page();
+    }
 }
 
 pub(crate) struct Run<'a> {
@@ -839,7 +891,7 @@ impl<'r, 'd> Engine<'r, 'd> {
         device: &mut dyn Device,
     ) -> Result<(), InterpError> {
         self.run.whole_so_far()?;
-        let cached = id.and_then(|id| self.run.cache.contents.borrow().get(&id).cloned());
+        let cached = id.and_then(|id| self.run.cache.contents.borrow_mut().get(&id));
         let ops = if let Some(ops) = cached {
             ops
         } else {
@@ -1556,6 +1608,55 @@ impl<'r, 'd> Engine<'r, 'd> {
         result
     }
 
+    /// Asks `device` what it needs of the image `dict` describes.
+    fn image_wanted(
+        &self,
+        dict: &Dict,
+        ctm: Matrix,
+        bbox: Rect,
+        device: &mut dyn Device,
+    ) -> Result<ImageNeed, InterpError> {
+        let get = |long: &[u8], short: &[u8]| -> Result<Object, InterpError> {
+            let value = dict.get(long).or_else(|| dict.get(short));
+            Ok(value
+                .map(|object| self.run.doc.resolve(object).lenient())
+                .transpose()?
+                .flatten()
+                .unwrap_or(Object::Null))
+        };
+        let size = |value: Object| {
+            value
+                .as_i64()
+                .and_then(|size| u32::try_from(size).ok())
+                .unwrap_or(0)
+        };
+        let placement = ImagePlacement {
+            width: size(get(b"Width", b"W")?),
+            height: size(get(b"Height", b"H")?),
+            ctm,
+            bbox,
+            stencil: None,
+            soft_mask: None,
+            source: &self.source,
+        };
+        Ok(if get(b"ImageMask", b"IM")?.as_bool() == Some(true) {
+            self.with_brush(&self.state.fill, |brush| {
+                device.wants_image(&ImagePlacement {
+                    stencil: Some(brush),
+                    soft_mask: brush.soft_mask,
+                    ..placement
+                })
+            })
+        } else {
+            self.with_mask(|soft_mask| {
+                device.wants_image(&ImagePlacement {
+                    soft_mask,
+                    ..placement
+                })
+            })
+        })
+    }
+
     fn image(
         &self,
         id: Option<ObjRef>,
@@ -1565,14 +1666,27 @@ impl<'r, 'd> Engine<'r, 'd> {
         if self.hidden != 0 {
             return Ok(());
         }
+        let ctm = Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 1.0).concat(&self.state.ctm);
+        let bbox = Rect::new(0.0, 0.0, 1.0, 1.0).transform(&ctm);
+        let shown = match self.image_wanted(&stream.dict, ctm, bbox, device)? {
+            ImageNeed::Nothing => return Ok(()),
+            // The unit square's sides in pixels: how many columns and rows can show.
+            ImageNeed::Shown => image::reduced(
+                self.run.doc,
+                &stream.dict,
+                ctm.a.hypot(ctm.b).ceil() as u32,
+                ctm.c.hypot(ctm.d).ceil() as u32,
+            )?,
+            ImageNeed::Whole => None,
+        };
         // pdf_show_image_imp: the image's own /Intent replaces the fill's.
         let mut params = self.state.params;
         if let Some(intent) = image::image_intent(&stream.dict) {
             params.intent = intent;
         }
         let defaults = self.defaults();
-        let key = id.map(|id| (id, params, defaults.key()));
-        let cached = key.and_then(|key| self.run.cache.images.borrow().get(&key).cloned());
+        let key = id.map(|id| (id, params, defaults.key(), shown));
+        let cached = key.and_then(|key| self.run.cache.images.borrow_mut().get(&key));
         let image = if let Some(image) = cached {
             image
         } else {
@@ -1582,6 +1696,7 @@ impl<'r, 'd> Engine<'r, 'd> {
                 cache: &self.run.cache.colors,
                 params,
                 defaults,
+                shown,
             };
             let image = match PdfImage::load(context, id, stream) {
                 Ok(image) => image,
@@ -1601,8 +1716,6 @@ impl<'r, 'd> Engine<'r, 'd> {
             }
             image
         };
-        let ctm = Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 1.0).concat(&self.state.ctm);
-        let bbox = Rect::new(0.0, 0.0, 1.0, 1.0).transform(&ctm);
         if image.is_mask() {
             self.with_brush(&self.state.fill, |brush| {
                 device.fill_image_mask(&ImageMaskEvent {

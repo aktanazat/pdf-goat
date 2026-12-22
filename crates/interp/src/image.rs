@@ -72,6 +72,36 @@ pub struct PdfImage {
     defaults: Arc<DefaultSpaces>,
 }
 
+/// The size the image `dict` describes is decoded at to show `columns` by `rows` pixels: the
+/// smallest of a half, a quarter and so on that has them, which JPEG and JPEG 2000 can decode
+/// straight to. `None` is all of it. Every size drawn is a copy to hold, so there are few.
+pub(crate) fn reduced(
+    doc: &Document,
+    dict: &Dict,
+    columns: u32,
+    rows: u32,
+) -> Result<Option<(u32, u32)>, InterpError> {
+    let filter = doc.resolve_key(dict, b"Filter")?;
+    let filter = filter.as_array().map_or(Some(&filter), <[Object]>::last);
+    let scales = filter
+        .and_then(Object::as_name)
+        .is_some_and(|name| matches!(name, b"DCTDecode" | b"JPXDecode"));
+    if !scales {
+        return Ok(None);
+    }
+    let length = |key: &[u8]| -> Result<u32, InterpError> {
+        let length = doc.resolve_key(dict, key)?.as_i64();
+        Ok(length
+            .and_then(|length| u32::try_from(length).ok())
+            .unwrap_or(0))
+    };
+    let (width, height) = (length(b"Width")?, length(b"Height")?);
+    Ok([32, 16, 8, 4, 2]
+        .into_iter()
+        .map(|part| (width.div_ceil(part), height.div_ceil(part)))
+        .find(|&(width, height)| width >= columns && height >= rows))
+}
+
 /// The image dictionary's /Intent when it names one of the four intents
 /// (`pdf_load_image_imp`: any other name leaves the fill's intent).
 pub(crate) fn image_intent(dict: &Dict) -> Option<Intent> {
@@ -83,6 +113,10 @@ pub(crate) fn image_intent(dict: &Dict) -> Option<Intent> {
         _ => None,
     }
 }
+
+/// How many of the colours last converted an image keeps, and the shift that picks one's place.
+const MET: usize = 1 << 12;
+const MET_SHIFT: u32 = u64::BITS - MET.ilog2();
 
 impl PdfImage {
     pub fn width(&self) -> u32 {
@@ -128,6 +162,20 @@ impl PdfImage {
     /// spaces.
     pub fn decode_rgb(&self) -> Result<ImagePixels, InterpError> {
         let space = self.defaults.substitute(&self.color_space);
+        if space.is_page_rgb()
+            && self.sample_bits == 8
+            && self.components == 3
+            && self.decode.iter().all(|range| *range == [0.0, 1.0])
+            && self.matte.is_empty()
+            && self.color_key.is_empty()
+        {
+            return Ok(ImagePixels {
+                width: self.width,
+                height: self.height,
+                rgb: self.samples.iter().map(|&s| s as u8).collect(),
+                alpha: self.alpha.clone(),
+            });
+        }
         let mut pixmap = PixmapConversion::new(&self.defaults);
         let (rgb, alpha) = self.convert(3, |bytes| {
             let [r, g, b] = pixmap.rgb(space, bytes, self.params);
@@ -184,11 +232,25 @@ impl PdfImage {
         } else {
             Vec::new()
         };
+        // Neighbouring pixels repeat a few colours, and a colour takes a profile's table to
+        // convert: each is converted once while it stays among the last ones met.
+        let repeats = self.matte.is_empty() && self.sample_bits <= 8 && (2..=4).contains(&n);
+        let mut met = vec![(u64::MAX, [0u8; 4]); if repeats { MET } else { 0 }];
         for (i, samples) in self.samples.chunks_exact(n).enumerate() {
-            let converted = table
-                .get(usize::from(samples[0]))
-                .copied()
-                .unwrap_or_else(|| pixel(samples, alpha_of(i)));
+            let converted = if repeats {
+                let key = samples.iter().fold(0, |key, &s| key << 8 | u64::from(s));
+                let slot =
+                    &mut met[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> MET_SHIFT) as usize];
+                if slot.0 != key {
+                    *slot = (key, pixel(samples, 1.0));
+                }
+                slot.1
+            } else {
+                table
+                    .get(usize::from(samples[0]))
+                    .copied()
+                    .unwrap_or_else(|| pixel(samples, alpha_of(i)))
+            };
             out.extend_from_slice(&converted[..n_out]);
             if let Some(a) = &mut color_alpha {
                 let transparent = samples
@@ -264,6 +326,8 @@ pub(crate) struct ImageContext<'a> {
     pub(crate) cache: &'a ColorSpaceCache,
     pub(crate) params: ColorParams,
     pub(crate) defaults: &'a Arc<DefaultSpaces>,
+    /// The columns and rows it is drawn over, when that many samples will do.
+    pub(crate) shown: Option<(u32, u32)>,
 }
 
 /// `masking`: the images this one is loaded as a mask of, nearest last.
@@ -279,6 +343,7 @@ fn load(
         cache,
         params,
         defaults,
+        shown,
     } = context;
     if object.is_some_and(|id| masking.contains(&id)) {
         return Err(InterpError::invalid(
@@ -327,6 +392,9 @@ fn load(
     let filter = chain
         .last()
         .map(|(n, _)| pdf_core::filters::canonical_filter_name(n.as_bytes()).to_vec());
+    let mask = doc.resolve_key(d, b"Mask")?;
+    // A colour key names exact samples, which a smaller image does not keep.
+    let at_least = shown.filter(|_| mask.as_array().is_none());
     let decoded = pdf_core::filters::decode(stream.raw(), &chain)?;
     let mut data = decoded.data;
     let mut sample_bits = bpc;
@@ -340,6 +408,7 @@ fn load(
                     &data,
                     &DctParams {
                         color_transform: parms.get_i64(b"ColorTransform").map(|v| v as u32),
+                        at_least,
                     },
                 )
                 .map_err(codec)?;
@@ -357,7 +426,7 @@ fn load(
                 data = image.data;
             }
             b"JPXDecode" => {
-                let image = pdf_codec::decode_jpx(&data).map_err(codec)?;
+                let image = pdf_codec::decode_jpx(&data, at_least).map_err(codec)?;
                 width = image.info.width;
                 height = image.info.height;
                 bpc = image.info.bit_depth;
@@ -454,7 +523,6 @@ fn load(
         }
     }
     let smask = doc.resolve_key(d, b"SMask")?;
-    let mask = doc.resolve_key(d, b"Mask")?;
     let mut matte = Vec::new();
     if let Some(s) = smask.as_stream() {
         let image = load(context, d.get_ref(b"SMask"), s.clone(), &masked)?;
@@ -556,6 +624,7 @@ mod tests {
             cache: &cache,
             params: ColorParams::DEFAULT,
             defaults: &defaults,
+            shown: None,
         };
         PdfImage::load(context, None, Stream::new(dict, data)).expect("image loads")
     }

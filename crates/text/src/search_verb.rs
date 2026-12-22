@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::hits::{round, rounded, union};
 use crate::verbs::{cached, file, no_cache, object, open, path_value, toggle};
-use crate::{HitPattern, Rect, hit_pattern, page_hits, page_words, pyre};
+use crate::{HitPattern, Rect, hit_pattern, page_hits, pyre};
 
 pub fn register(registry: &mut Registry) {
     registry.command(Verb::new(Command::new("search").about("find text and return PDF-point rectangles").arg(file()).arg(Arg::new("query").required(true))
@@ -149,7 +149,7 @@ fn limited(
                         let opened = doc
                             .as_ref()
                             .ok_or_else(|| GoatError::message("search document was not opened"))?;
-                        let value = PageEntry::Words(page_words(&opened.doc, index)?);
+                        let value = PageEntry::Words(opened.reader.words(index)?);
                         pending.insert(index, value.clone());
                         if pending.len() >= 64 {
                             if let Some(key) = &key {

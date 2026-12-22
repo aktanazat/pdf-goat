@@ -52,6 +52,7 @@ impl Inherited {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct PageEntry {
     pub id: ObjRef,
     /// Page tree nodes from the root down to the page's parent.
@@ -60,13 +61,21 @@ pub(crate) struct PageEntry {
     pub inherited: Inherited,
 }
 
-/// The flattened page tree, rebuilt after any change to the document.
+/// The flattened page tree, kept until an object it was read from changes: editing a page's
+/// content or dictionary leaves it as it is, so a run over every page builds it once.
+#[derive(Clone)]
 pub(crate) struct PageTree {
     pub root: ObjRef,
     /// What a page placed directly under the root inherits.
     pub root_inherited: Inherited,
     pub pages: Vec<PageEntry>,
     pub index: HashMap<u32, usize>,
+    /// Numbers of the objects other than pages the tree was read from: the catalog, the nodes,
+    /// `/Kids` arrays of their own, and kids left out because they are not dictionaries.
+    read: HashSet<u32>,
+    /// Whether the tree says exactly where each page hangs. Not when a kid is listed twice or
+    /// a reference leads to another reference: then any change rebuilds it.
+    plain: bool,
 }
 
 impl PageTree {
@@ -83,7 +92,11 @@ impl PageTree {
             root_inherited: Inherited::default().under(&root_dict),
             pages: Vec::new(),
             index: HashMap::new(),
+            read: HashSet::from([root.num]),
+            plain: true,
         };
+        tree.read.insert(doc.catalog_ref()?.num);
+        tree.plain &= !doc.is_alias(root) && !doc.is_alias(doc.catalog_ref()?);
         if root_dict.has_type(b"Page") {
             // A catalog whose /Pages is a single page.
             tree.index.insert(root.num, 0);
@@ -103,6 +116,43 @@ impl PageTree {
         walker.walk(root, &root_dict, &Inherited::default())?;
         Ok(walker.tree)
     }
+
+    /// Whether the tree reads the same once object `num` is `object`, or gone when `None`.
+    pub(crate) fn outlives(&self, num: u32, object: Option<&Object>) -> bool {
+        self.plain
+            && !self.read.contains(&num)
+            && (!self.index.contains_key(&num)
+                || matches!(object, Some(Object::Dict(dict)) if !is_page_tree_node(dict)))
+    }
+
+    /// The tree after `pages`, none of them in it, were put at `index` under the parent of the
+    /// page there, or of the last page when `index` is past the end.
+    fn insert(&mut self, index: usize, pages: &[ObjRef]) {
+        let beside = &self.pages[index.min(self.pages.len() - 1)];
+        let entries: Vec<PageEntry> = pages
+            .iter()
+            .map(|&id| PageEntry {
+                id,
+                ancestors: beside.ancestors.clone(),
+                inherited: beside.inherited.clone(),
+            })
+            .collect();
+        self.pages.splice(index..index, entries);
+        self.reindex(index);
+    }
+
+    /// The tree after the page at `index` was taken out.
+    fn remove(&mut self, index: usize) {
+        let gone = self.pages.remove(index);
+        self.index.remove(&gone.id.num);
+        self.reindex(index);
+    }
+
+    fn reindex(&mut self, from: usize) {
+        for (index, entry) in self.pages.iter().enumerate().skip(from) {
+            self.index.insert(entry.id.num, index);
+        }
+    }
 }
 
 /// Depth-first walk of the page tree in `/Kids` order.
@@ -121,7 +171,13 @@ impl Walker<'_> {
         let here = inherited.under(dict);
         self.ancestors.push(node);
         let kids = match dict.get(b"Kids") {
-            Some(kids) => self.doc.resolve_array(kids)?.unwrap_or_default(),
+            Some(kids) => {
+                if let Object::Reference(id) = kids {
+                    self.tree.read.insert(id.num);
+                    self.tree.plain &= !self.doc.is_alias(*id);
+                }
+                self.doc.resolve_array(kids)?.unwrap_or_default()
+            }
             None => Vec::new(),
         };
         for kid in &kids {
@@ -129,12 +185,16 @@ impl Walker<'_> {
                 continue;
             };
             if !self.visited.insert(kid_ref.num) {
+                self.tree.plain = false;
                 continue;
             }
+            self.tree.plain &= !self.doc.is_alias(*kid_ref);
             let Some(kid_dict) = self.doc.resolve_dict(kid)? else {
+                self.tree.read.insert(kid_ref.num);
                 continue;
             };
             if is_page_tree_node(&kid_dict) {
+                self.tree.read.insert(kid_ref.num);
                 self.walk(*kid_ref, &kid_dict, &here)?;
             } else {
                 let tree = &mut self.tree;
@@ -237,6 +297,30 @@ fn out_of_range(index: usize, count: usize) -> Error {
 }
 
 impl Document {
+    /// Whether object `id` is itself a reference.
+    fn is_alias(&self, id: ObjRef) -> bool {
+        matches!(self.fetch(id.num, None), Ok(Some(object)) if object.as_reference().is_some())
+    }
+
+    /// Takes the page tree out while the nodes it was read from change, `None` when it cannot
+    /// be carried over a change to them.
+    fn take_plain_tree(&mut self) -> Option<PageTree> {
+        let tree = self
+            .page_tree
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .filter(|tree| tree.plain)?;
+        Some(Arc::unwrap_or_clone(tree))
+    }
+
+    fn keep_tree(&mut self, tree: PageTree) {
+        *self
+            .page_tree
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(tree));
+    }
+
     pub(crate) fn page_tree(&self) -> Result<Arc<PageTree>> {
         if let Some(tree) = self
             .page_tree
@@ -379,22 +463,40 @@ impl Document {
         let parent = *ancestors
             .last()
             .ok_or_else(|| Error::invalid("the page tree root is a page"))?;
+        drop(tree);
+        // Pages put beside a page the tree has hang where it does.
+        let distinct: HashSet<u32> = pages.iter().map(|id| id.num).collect();
+        let mut kept = self.take_plain_tree().filter(|tree| {
+            anchor.is_some()
+                && distinct.len() == pages.len()
+                && distinct.is_disjoint(&tree.read)
+                && !pages.iter().any(|&id| self.is_alias(id))
+        });
         let added: Vec<Object> = pages.iter().map(|id| Object::Reference(*id)).collect();
         self.update_kids(parent, |kids| {
-            let at = anchor
-                .and_then(|(id, after)| {
-                    kids.iter()
-                        .position(|k| k.as_reference().is_some_and(|r| r.num == id.num))
-                        .map(|i| i + usize::from(after))
-                })
-                .unwrap_or(kids.len());
+            let at = anchor.and_then(|(id, after)| {
+                kids.iter()
+                    .position(|k| k.as_reference().is_some_and(|r| r.num == id.num))
+                    .map(|i| i + usize::from(after))
+            });
+            if at.is_none() {
+                kept = None;
+            }
+            let at = at.unwrap_or(kids.len());
             kids.splice(at..at, added);
         })?;
         self.adjust_counts(&ancestors, i64::try_from(pages.len()).unwrap_or(i64::MAX))?;
         for id in pages {
             let mut dict = self.page_dict(*id)?;
             dict.insert("Parent", parent);
+            if is_page_tree_node(&dict) {
+                kept = None;
+            }
             self.set(*id, dict);
+        }
+        if let Some(mut tree) = kept {
+            tree.insert(index, pages);
+            self.keep_tree(tree);
         }
         Ok(context)
     }
@@ -442,20 +544,29 @@ impl Document {
             .ok_or_else(|| out_of_range(index, tree.pages.len()))?;
         let id = entry.id;
         let ancestors = entry.ancestors.clone();
+        drop(tree);
         let Some(&parent) = ancestors.last() else {
             return Err(Error::Unsupported(
                 "removing the only page of a tree whose root is a page".into(),
             ));
         };
+        let mut kept = self.take_plain_tree();
         self.update_kids(parent, |kids| {
-            if let Some(at) = kids
+            match kids
                 .iter()
                 .position(|k| k.as_reference().is_some_and(|r| r.num == id.num))
             {
-                kids.remove(at);
+                Some(at) => {
+                    kids.remove(at);
+                }
+                None => kept = None,
             }
         })?;
         self.adjust_counts(&ancestors, -1)?;
+        if let Some(mut tree) = kept {
+            tree.remove(index);
+            self.keep_tree(tree);
+        }
         Ok(id)
     }
 
@@ -472,6 +583,7 @@ impl Document {
             .get(from)
             .ok_or_else(|| out_of_range(from, count))?;
         let (id, own) = (entry.id, entry.inherited.clone());
+        drop(tree);
         let mut dict = self.page_dict(id)?;
         own.fill(&mut dict);
         self.set(id, dict);
@@ -546,13 +658,7 @@ impl Document {
             return Err(out_of_range(index, count));
         }
         let tree = source.page_tree()?;
-        let mut copier = Copier {
-            source,
-            source_pages: tree.pages.iter().map(|p| p.id.num).collect(),
-            page_map: HashMap::new(),
-            memo: HashMap::new(),
-            queue: Vec::new(),
-        };
+        let mut copier = Copier::new(source)?;
         let mut jobs = Vec::with_capacity(pages.len());
         for &i in pages {
             let entry = tree
@@ -572,14 +678,7 @@ impl Document {
             let copied = copier.copy(self, Object::Dict(dict))?;
             self.set(*target, copied);
         }
-        while let Some((num, target)) = copier.queue.pop() {
-            let object = source
-                .fetch(num, None)?
-                .map(|o| o.as_ref().clone())
-                .unwrap_or_default();
-            let copied = copier.copy(self, object)?;
-            self.set(target, copied);
-        }
+        copier.drain(self)?;
         let targets: Vec<ObjRef> = jobs.iter().map(|(_, target)| *target).collect();
         let context = self.insert_page_refs(index, &targets)?;
         for target in &targets {
@@ -589,10 +688,12 @@ impl Document {
     }
 }
 
-/// Deep copy of objects from another document with references renumbered.
-struct Copier<'s> {
+/// Deep copy of objects from another document with references renumbered. What several copies
+/// share is copied once for as long as the copier lives. References to pages become null, and
+/// the source's page tree and catalog are never copied.
+pub struct Copier<'s> {
     source: &'s Document,
-    source_pages: HashSet<u32>,
+    source_tree: Arc<PageTree>,
     /// Source page number to the first copy made of it.
     page_map: HashMap<u32, ObjRef>,
     /// Source object number to its copy.
@@ -601,7 +702,38 @@ struct Copier<'s> {
     queue: Vec<(u32, ObjRef)>,
 }
 
-impl Copier<'_> {
+impl<'s> Copier<'s> {
+    pub fn new(source: &'s Document) -> Result<Copier<'s>> {
+        Ok(Copier {
+            source,
+            source_tree: source.page_tree()?,
+            page_map: HashMap::new(),
+            memo: HashMap::new(),
+            queue: Vec::new(),
+        })
+    }
+
+    /// `dict`, a dictionary of the source, as one of `target` with everything it refers to.
+    pub fn dict(&mut self, target: &mut Document, dict: Dict) -> Result<Dict> {
+        let copied = self.copy_dict(target, dict)?;
+        self.drain(target)?;
+        Ok(copied)
+    }
+
+    /// Copies the objects the ones copied so far refer to.
+    fn drain(&mut self, target: &mut Document) -> Result<()> {
+        while let Some((num, copy)) = self.queue.pop() {
+            let object = self
+                .source
+                .fetch(num, None)?
+                .map(|o| o.as_ref().clone())
+                .unwrap_or_default();
+            let copied = self.copy(target, object)?;
+            target.set(copy, copied);
+        }
+        Ok(())
+    }
+
     fn copy(&mut self, target: &mut Document, object: Object) -> Result<Object> {
         pdf_host::stack::check().map_err(|_| Error::nesting("objects"))?;
         Ok(match object {
@@ -635,7 +767,7 @@ impl Copier<'_> {
         if let Some(copy) = self.page_map.get(&id.num) {
             return Ok(Object::Reference(*copy));
         }
-        if self.source_pages.contains(&id.num) {
+        if self.source_tree.index.contains_key(&id.num) {
             return Ok(Object::Null);
         }
         if let Some(copy) = self.memo.get(&id.num) {

@@ -42,7 +42,7 @@ fn rounded(values: [f64; 4]) -> Value {
 
 /// Rectangles `search` reports for `query` on the first page.
 fn search(doc: &Document, query: &str) -> Vec<Value> {
-    let words = pdf_text::page_words(doc, 0).expect("page words");
+    let words = pdf_text::TextReader::new(doc).words(0).expect("page words");
     pdf_text::page_hits(&words, &pdf_text::hit_pattern(query).expect("pattern"))
         .expect("hits")
         .into_iter()
@@ -61,6 +61,7 @@ fn colors(doc: &Document, points: &[(u32, u32)]) -> Vec<[u8; 3]> {
     let page = doc.page(0).expect("page");
     let pixmap = pdf_render::render_page(
         doc,
+        &pdf_interp::Interpreter::new(),
         &page,
         &pdf_render::RenderOptions {
             dpi: 72.0,

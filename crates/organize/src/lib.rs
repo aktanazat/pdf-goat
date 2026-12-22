@@ -16,6 +16,7 @@ mod links;
 mod open;
 mod outline;
 mod pages;
+mod prune;
 mod select;
 mod show;
 mod stamp;

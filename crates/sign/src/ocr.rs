@@ -7,15 +7,20 @@
 //! page is read, recognizer models macOS compiled wrongly for this program
 //! are moved aside to be compiled again, each named in the warnings.
 
+use std::time::Duration;
+
+use goat_common::GoatError;
+use goat_common::pool::{PoolTuning, map_open};
+use pdf_core::filters::flate_encode;
 use pdf_core::{
     Dict, Document, Encryption, Matrix, ObjRef, Object, Operation, Page, Rect, SaveOptions, Stream,
     parse_content,
 };
 use pdf_inspect::PdfaLevel;
-use pdf_interp::{Device, ImageEvent, ImageMaskEvent, RunOptions};
+use pdf_interp::{Device, ImageNeed, ImagePlacement, Interpreter, RunOptions};
 use pdf_ocr::{Bitmap, OcrOptions, PixelFormat};
 use pdf_raster::Pixmap;
-use pdf_render::{RenderOptions, render_page};
+use pdf_render::{Budget, RenderOptions, render_page};
 
 mod font;
 mod layout;
@@ -47,49 +52,45 @@ pub struct OcrOutput {
     pub recompiled: Vec<std::path::PathBuf>,
 }
 
-pub fn ocr_document(data: Vec<u8>, force: bool) -> Result<OcrOutput, String> {
+/// Reads `data`'s pages, as many at once as `tuning` allows: recognizing one keeps a part of the
+/// machine busy, and the system runs several requests side by side.
+pub fn ocr_document(data: Vec<u8>, force: bool, tuning: &PoolTuning) -> Result<OcrOutput, String> {
     let mut doc = Document::load(data).map_err(|e| e.to_string())?;
     if doc.needs_password() {
         return Err("the document is encrypted".to_owned());
     }
     let mut fonts = font::Fonts::default();
-    let ocr = OcrOptions::default();
-    let mut repair = None;
     let pages = doc.pages().map_err(|e| e.to_string())?;
-    let progress = goat_common::pool::Progress::start(pages.len());
-    for page in pages {
-        if !force && page_has_text(&doc, &page) {
-            progress.page_done();
-            continue;
-        }
-        // Before the first page is read, while no recognizer model is loaded.
-        repair.get_or_insert_with(pdf_ocr::repair_model_cache);
-        let dpi = page_dpi(&doc, &page);
-        let options = RenderOptions {
-            dpi,
-            alpha: false,
-            annotations: false,
-        };
-        let pixmap = render_page(&doc, &page, &options).map_err(|e| e.to_string())?;
-        let gray = pixmap.to_gray8(255);
-        let bitmap = Bitmap {
-            width: pixmap.width(),
-            height: pixmap.height(),
-            stride: pixmap.width() as usize,
-            format: PixelFormat::Gray8,
-            data: &gray,
-        };
-        let lines = pdf_ocr::recognize(&bitmap, &ocr).map_err(|e| format!("{e:?}"))?;
-        let scan = Scan {
-            pixmap: &pixmap,
-            gray: &gray,
-            dpi,
-        };
-        apply_page(&mut doc, &page, &scan, &lines, force, &mut fonts)?;
-        progress.page_done();
+    let every: Vec<usize> = (0..pages.len()).collect();
+    let told = |error: GoatError| error.to_string();
+    let unread: Vec<usize> = if force {
+        every
+    } else {
+        let blank = |doc: &&Document, index: usize| Ok(!page_has_text(doc, &pages[index]));
+        let blank = map_open(&every, tuning, || &doc, blank).map_err(told)?;
+        every.into_iter().filter(|&index| blank[index]).collect()
+    };
+    // Before the first page is read, while no recognizer model is loaded.
+    let repair = if unread.is_empty() {
+        None
+    } else {
+        pdf_ocr::repair_model_cache()
+    };
+    // Reading a page takes far longer than starting a thread.
+    let tuning = PoolTuning {
+        min_pages: 1,
+        switch_after: Duration::ZERO,
+        ..*tuning
+    };
+    let budget = Budget::of_available_memory();
+    let read = |interpreter: &Interpreter, index: usize| {
+        read_page(&doc, interpreter, &pages[index], &budget, force).map_err(GoatError::message)
+    };
+    let reads = map_open(&unread, &tuning, Interpreter::new, read).map_err(told)?;
+    for (index, read) in unread.into_iter().zip(reads) {
+        apply_page(&mut doc, &pages[index], read, &mut fonts)?;
     }
-    drop(progress);
-    let (mut warnings, recompiled) = match repair.flatten() {
+    let (mut warnings, recompiled) = match repair {
         Some(repair) => {
             let recompiled = pdf_ocr::damaged_models()
                 .into_iter()
@@ -226,7 +227,7 @@ fn object_maps_to_unicode(object: &Object) -> bool {
 
 /// The resolution to read `page` at: its scan's own, clamped to
 /// [`MIN_DPI`]..=[`MAX_DPI`], when one image covers [`SCAN_COVER`] of it.
-fn page_dpi(doc: &Document, page: &Page) -> f64 {
+fn page_dpi(doc: &Document, interpreter: &Interpreter, page: &Page) -> f64 {
     let bounds = pdf_interp::page_bounds(page);
     let mut scan = ScanImage {
         page: bounds,
@@ -236,7 +237,10 @@ fn page_dpi(doc: &Document, page: &Page) -> f64 {
         annotations: false,
         ..RunOptions::default()
     };
-    if pdf_interp::run_page_contents(doc, page, &mut scan, &options).is_err() {
+    if interpreter
+        .run_page_contents(doc, page, &mut scan, &options)
+        .is_err()
+    {
         return DPI;
     }
     let Some((_, dpi)) = scan.best else {
@@ -279,60 +283,81 @@ impl ScanImage {
 }
 
 impl Device for ScanImage {
-    fn fill_image(&mut self, event: &ImageEvent<'_>) {
+    fn wants_image(&mut self, placement: &ImagePlacement<'_>) -> ImageNeed {
         self.see(
-            event.image.width(),
-            event.image.height(),
-            &event.ctm,
-            &event.bbox,
+            placement.width,
+            placement.height,
+            &placement.ctm,
+            &placement.bbox,
         );
-    }
-
-    fn fill_image_mask(&mut self, event: &ImageMaskEvent<'_>) {
-        self.see(
-            event.image.width(),
-            event.image.height(),
-            &event.ctm,
-            &event.bbox,
-        );
+        ImageNeed::Nothing
     }
 }
 
-/// One page as Vision read it: the raster forced OCR keeps, the gray bitmap
-/// behind recognition, and their resolution.
-struct Scan<'a> {
-    pixmap: &'a Pixmap,
-    gray: &'a [u8],
-    dpi: f64,
+/// What reading a page found.
+struct PageRead {
+    words: Vec<Placed>,
+    /// The raster's pixels → the page.
+    to_page: Matrix,
+    /// The page's look, which forced OCR puts in place of its content.
+    raster: Option<Stream>,
 }
 
 /// A word's text, whether a space follows it on its line, and its box.
-struct Placed<'a> {
-    text: &'a str,
+struct Placed {
+    text: String,
     space: bool,
     place: layout::WordBox,
 }
 
-fn apply_page(
-    doc: &mut Document,
+/// Renders `page` at its scan's resolution and recognizes its text.
+fn read_page(
+    doc: &Document,
+    interpreter: &Interpreter,
     page: &Page,
-    scan: &Scan<'_>,
+    budget: &Budget,
+    force: bool,
+) -> Result<PageRead, String> {
+    let options = RenderOptions {
+        dpi: page_dpi(doc, interpreter, page),
+        alpha: false,
+        annotations: false,
+    };
+    let _reservation = budget.reserve_page(page, options.dpi);
+    let pixmap = render_page(doc, interpreter, page, &options).map_err(|e| e.to_string())?;
+    let gray = pixmap.to_gray8(255);
+    let bitmap = Bitmap {
+        width: pixmap.width(),
+        height: pixmap.height(),
+        stride: pixmap.width() as usize,
+        format: PixelFormat::Gray8,
+        data: &gray,
+    };
+    let lines =
+        pdf_ocr::recognize(&bitmap, &OcrOptions::default()).map_err(|e| format!("{e:?}"))?;
+    page_read(page, &pixmap, &gray, options.dpi, &lines, force)
+}
+
+/// What `lines`, recognized on `pixmap` (in gray `gray`), a rendering of `page` at `dpi`, put on
+/// the page.
+fn page_read(
+    page: &Page,
+    pixmap: &Pixmap,
+    gray: &[u8],
+    dpi: f64,
     lines: &[pdf_ocr::Line],
     force: bool,
-    fonts: &mut font::Fonts,
-) -> Result<(), String> {
-    let pixmap = scan.pixmap;
-    let to_pixels =
-        pdf_interp::page_transform(page).concat(&Matrix::scale(scan.dpi / 72.0, scan.dpi / 72.0));
+) -> Result<PageRead, String> {
+    let to_pixels = pdf_interp::page_transform(page).concat(&Matrix::scale(dpi / 72.0, dpi / 72.0));
     let to_page = to_pixels
         .invert()
         .ok_or("the OCR page transform is singular")?;
     let ink = layout::Ink {
         width: pixmap.width() as usize,
         height: pixmap.height() as usize,
-        gray: scan.gray,
+        gray,
     };
-    let words: Vec<Placed<'_>> = lines
+    let words = lines
         .iter()
         .flat_map(|line| {
             let count = line.words.len();
@@ -342,14 +367,47 @@ fn apply_page(
                 .enumerate()
                 .filter_map(move |(index, (word, place))| {
                     let place = place?;
-                    (!word.text.is_empty()).then_some(Placed {
-                        text: &word.text,
+                    (!word.text.is_empty()).then(|| Placed {
+                        text: word.text.clone(),
                         space: index + 1 < count,
                         place,
                     })
                 })
         })
         .collect();
+    let raster = force.then(|| {
+        let mut image = Dict::new();
+        image.insert("Type", Object::name("XObject"));
+        image.insert("Subtype", Object::name("Image"));
+        image.insert("Width", i64::from(pixmap.width()));
+        image.insert("Height", i64::from(pixmap.height()));
+        image.insert("ColorSpace", Object::name("DeviceRGB"));
+        image.insert("BitsPerComponent", 8);
+        image.insert("Filter", Object::name("FlateDecode"));
+        // Packed here, on the page's own thread, and small to hold until the document is saved.
+        Stream::new(image, flate_encode(&pixmap.to_rgb8([255; 3])))
+    });
+    Ok(PageRead {
+        words,
+        to_page,
+        raster,
+    })
+}
+
+/// Puts what was read on `page`: an invisible text layer over its content, or over the raster
+/// that replaces it.
+fn apply_page(
+    doc: &mut Document,
+    page: &Page,
+    read: PageRead,
+    fonts: &mut font::Fonts,
+) -> Result<(), String> {
+    let PageRead {
+        words,
+        to_page,
+        raster,
+    } = read;
+    let force = raster.is_some();
     if !force && words.is_empty() {
         return Ok(());
     }
@@ -363,27 +421,11 @@ fn apply_page(
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
     let mut ops = Vec::new();
-    if force {
-        let mut image = Dict::new();
-        image.insert("Type", Object::name("XObject"));
-        image.insert("Subtype", Object::name("Image"));
-        image.insert("Width", i64::from(pixmap.width()));
-        image.insert("Height", i64::from(pixmap.height()));
-        image.insert("ColorSpace", Object::name("DeviceRGB"));
-        image.insert("BitsPerComponent", 8);
-        xobjects.insert(
-            "GoatRaster",
-            doc.add(Stream::new(image, pixmap.to_rgb8([255; 3]))),
-        );
-        let placement = Matrix::new(
-            f64::from(pixmap.width()),
-            0.0,
-            0.0,
-            -f64::from(pixmap.height()),
-            0.0,
-            f64::from(pixmap.height()),
-        )
-        .concat(&to_page);
+    if let Some(raster) = raster {
+        let side = |key: &[u8]| raster.dict.get_i64(key).unwrap_or(0) as f64;
+        let (width, height) = (side(b"Width"), side(b"Height"));
+        let placement = Matrix::new(width, 0.0, 0.0, -height, 0.0, height).concat(&to_page);
+        xobjects.insert("GoatRaster", doc.add(raster));
         ops.push(operation(b"q", Vec::new()));
         ops.push(matrix_operation(b"cm", placement));
         ops.push(operation(b"Do", vec![Object::name("GoatRaster")]));
@@ -443,7 +485,7 @@ fn apply_page(
 /// mapped back through the renderer's exact crop/rotation/UserUnit transform.
 /// CID codes preserve every Unicode scalar.
 fn text_layer(
-    words: &[Placed<'_>],
+    words: &[Placed],
     fonts: &font::PageFonts,
     to_page: Matrix,
 ) -> Result<Vec<u8>, String> {
@@ -511,10 +553,7 @@ fn text_layer(
 }
 
 fn operation(operator: &[u8], operands: Vec<Object>) -> Operation {
-    Operation {
-        operator: operator.to_vec(),
-        operands,
-    }
+    Operation::new(operator, operands)
 }
 
 fn matrix_operation(operator: &[u8], matrix: Matrix) -> Operation {

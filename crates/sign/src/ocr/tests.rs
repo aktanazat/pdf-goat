@@ -43,6 +43,7 @@ fn forced_ocr_replaces_existing_text_instead_of_keeping_two_layers() {
     let page = doc.page(0).expect("page");
     let raster = render_page(
         &doc,
+        &Interpreter::new(),
         &page,
         &RenderOptions {
             dpi: DPI,
@@ -52,22 +53,13 @@ fn forced_ocr_replaces_existing_text_instead_of_keeping_two_layers() {
     )
     .expect("raster");
     let gray = raster.to_gray8(255);
-    let scan = Scan {
-        pixmap: &raster,
-        gray: &gray,
-        dpi: DPI,
-    };
-    apply_page(
-        &mut doc,
-        &page,
-        &scan,
-        &recognized("replacement"),
-        true,
-        &mut font::Fonts::default(),
-    )
-    .expect("apply OCR");
+    let read =
+        page_read(&page, &raster, &gray, DPI, &recognized("replacement"), true).expect("place");
+    apply_page(&mut doc, &page, read, &mut font::Fonts::default()).expect("apply OCR");
     let doc = reopen(&doc);
-    let (text, _) = pdf_text::page_text_and_words(&doc, 0).expect("extract text");
+    let (text, _) = pdf_text::TextReader::new(&doc)
+        .text_and_words(0)
+        .expect("extract text");
     assert_eq!(text.trim(), "replacement");
 }
 
@@ -91,22 +83,13 @@ fn unicode_ocr_stays_over_rotated_cropped_userunit_pages() {
         )
         .expect("bitmap");
         let gray = raster.to_gray8(255);
-        let scan = Scan {
-            pixmap: &raster,
-            gray: &gray,
-            dpi: DPI,
-        };
-        apply_page(
-            &mut doc,
-            &page,
-            &scan,
-            &recognized("caféΩЖ"),
-            false,
-            &mut font::Fonts::default(),
-        )
-        .expect("apply Unicode OCR");
+        let read =
+            page_read(&page, &raster, &gray, DPI, &recognized("caféΩЖ"), false).expect("place");
+        apply_page(&mut doc, &page, read, &mut font::Fonts::default()).expect("apply Unicode OCR");
         let doc = reopen(&doc);
-        let (text, words) = pdf_text::page_text_and_words(&doc, 0).expect("extract text");
+        let (text, words) = pdf_text::TextReader::new(&doc)
+            .text_and_words(0)
+            .expect("extract text");
         assert_eq!(text.trim(), "caféΩЖ", "rotation {rotation}");
         let word = words
             .iter()
@@ -194,5 +177,8 @@ fn a_scan_is_read_at_its_own_resolution_while_memory_holds_it() {
         .page(1000.0, 1000.0)
         .image_xobject([0.0, 0.0, 1000.0, 1000.0], Stream::new(image, rows));
     let doc = fixture.build();
-    assert_eq!(page_dpi(&doc, &doc.page(0).expect("page")), MAX_DPI);
+    assert_eq!(
+        page_dpi(&doc, &Interpreter::new(), &doc.page(0).expect("page")),
+        MAX_DPI
+    );
 }

@@ -3,11 +3,11 @@
 
 use crate::object::{Name, PdfString};
 
-pub(crate) fn is_whitespace(byte: u8) -> bool {
+pub(crate) const fn is_whitespace(byte: u8) -> bool {
     matches!(byte, 0 | 9 | 10 | 12 | 13 | 32)
 }
 
-pub(crate) fn is_delimiter(byte: u8) -> bool {
+pub(crate) const fn is_delimiter(byte: u8) -> bool {
     matches!(
         byte,
         b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
@@ -15,8 +15,23 @@ pub(crate) fn is_delimiter(byte: u8) -> bool {
 }
 
 pub(crate) fn is_regular(byte: u8) -> bool {
-    !is_whitespace(byte) && !is_delimiter(byte)
+    const REGULAR: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut byte = 0;
+        while byte < 256 {
+            table[byte] = !is_whitespace(byte as u8) && !is_delimiter(byte as u8);
+            byte += 1;
+        }
+        table
+    };
+    REGULAR[usize::from(byte)]
 }
+
+/// Powers of ten a double holds exactly.
+const POWERS: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
 
 fn hex_value(byte: u8) -> Option<u8> {
     match byte {
@@ -168,10 +183,15 @@ impl<'a> Lexer<'a> {
         let int_digits = p - digits_start;
         let mut is_real = false;
         let mut frac_digits = 0;
+        // The digits with the point left out, while they fit.
+        let mut digits = (!overflow).then_some(int_value);
         if data.get(p) == Some(&b'.') {
             is_real = true;
             p += 1;
-            while data.get(p).is_some_and(|b| b.is_ascii_digit()) {
+            while let Some(&b) = data.get(p).filter(|b| b.is_ascii_digit()) {
+                digits = digits
+                    .and_then(|v| v.checked_mul(10))
+                    .and_then(|v| v.checked_add(u64::from(b - b'0')));
                 p += 1;
                 frac_digits += 1;
             }
@@ -190,6 +210,7 @@ impl<'a> Lexer<'a> {
                     q += 1;
                 }
                 is_real = true;
+                digits = None;
                 p = q;
             }
         }
@@ -200,8 +221,17 @@ impl<'a> Lexer<'a> {
         {
             return Token::Integer(if negative { -value } else { value });
         }
-        let text = std::str::from_utf8(&data[digits_start..p]).unwrap_or("0");
-        let value: f64 = text.parse().unwrap_or(0.0);
+        // A quotient of two numbers doubles hold exactly rounds as reading the text would.
+        let exact = digits
+            .filter(|&digits| digits < 1 << 53)
+            .zip(POWERS.get(frac_digits));
+        let value = match exact {
+            Some((digits, power)) => digits as f64 / power,
+            None => std::str::from_utf8(&data[digits_start..p])
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(0.0),
+        };
         Token::Real(if negative { -value } else { value })
     }
 

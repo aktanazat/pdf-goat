@@ -262,7 +262,7 @@ pub fn parse_transcript(path: &Path, conferred: Option<&str>) -> Result<Value, G
     let mut pages = Vec::with_capacity(doc.count);
     let mut lines = Vec::new();
     for index in 0..doc.count {
-        let mut page = crate::layout::extract_page_layout(&doc.doc, index)?;
+        let mut page = crate::layout::extract_page_layout(&doc.reader, index)?;
         page["page"] = (index + 1).into();
         if let Some(order) = page["reading_order"].as_array() {
             for (i, line) in order.iter().enumerate() {

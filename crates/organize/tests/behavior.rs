@@ -793,3 +793,129 @@ fn reordering_drops_the_only_child_bookmark_that_points_nowhere() {
         json!([{"level": 1, "title": "parent", "page": 1}])
     );
 }
+
+/// A split part holds what its own pages use. The names a form without resources of its own
+/// takes from its page are used by the page, and a page keeps what its parent lends it.
+#[test]
+fn split_parts_keep_what_their_pages_draw_and_nothing_else() {
+    let case = Case::new();
+    let mut builder = PdfBuilder::new();
+    builder.page(100.0, 100.0).raw_content(b"/Own1 Do /Form Do");
+    builder.page(100.0, 100.0).raw_content(b"/Own2 Do");
+    let mut doc = builder.build();
+    let mut image = |byte: u8| {
+        let mut dict = Dict::new();
+        dict.insert("Subtype", Object::name("Image"));
+        dict.insert("Width", 1);
+        dict.insert("Height", 1);
+        dict.insert("BitsPerComponent", 8);
+        dict.insert("ColorSpace", Object::name("DeviceGray"));
+        doc.add(pdf_core::Stream::new(dict, vec![byte]))
+    };
+    let mut objects = Dict::new();
+    objects.insert("Own1", image(1));
+    objects.insert("Own2", image(2));
+    objects.insert("Borrowed", image(3));
+    let mut form = Dict::new();
+    form.insert("Subtype", Object::name("Form"));
+    form.insert("BBox", Rect::new(0.0, 0.0, 100.0, 100.0).to_object());
+    objects.insert(
+        "Form",
+        doc.add(pdf_core::Stream::new(form, b"/Borrowed Do".to_vec())),
+    );
+    let mut resources = Dict::new();
+    resources.insert("XObject", objects);
+    let shared = doc.add(resources);
+    for index in 0..2 {
+        let page = doc.page(index).expect("page");
+        let mut dict = page.dict;
+        dict.insert("Resources", shared);
+        doc.set(page.id, dict);
+    }
+    let input = case.path("shared.pdf");
+    doc.save(&input, &pdf_core::SaveOptions::default())
+        .expect("save input");
+    let out = case.path("parts");
+    let result = case
+        .run(&[
+            "split",
+            &input.to_string_lossy(),
+            "--outdir",
+            &out.to_string_lossy(),
+        ])
+        .expect("split");
+    let images = |at: usize| {
+        let part = load(Path::new(result["outputs"][at].as_str().expect("part")));
+        let mut bytes: Vec<u8> = part
+            .object_ids()
+            .into_iter()
+            .filter_map(|id| part.get(id).ok()?.as_stream().cloned())
+            .filter(|stream| stream.dict.get_name(b"Subtype") == Some(b"Image"))
+            .map(|stream| part.decode_stream(&stream).expect("image").data[0])
+            .collect();
+        bytes.sort_unstable();
+        bytes
+    };
+    assert_eq!(images(0), [1, 3]);
+    assert_eq!(images(1), [2]);
+}
+
+/// A colour space may be built on another the page names, and a shading on one too.
+#[test]
+fn an_extract_keeps_the_colour_spaces_others_are_built_on() {
+    let case = Case::new();
+    let mut builder = PdfBuilder::new();
+    builder
+        .page(100.0, 100.0)
+        .raw_content(b"/Paint cs 1 sc 0 0 50 100 re f /Fade sh");
+    let mut doc = builder.build();
+    let mut spaces = Dict::new();
+    spaces.insert(
+        "Paint",
+        vec![
+            Object::name("Indexed"),
+            Object::name("Base"),
+            Object::Integer(1),
+            pdf_core::PdfString::hex(vec![0, 255]).into(),
+        ],
+    );
+    spaces.insert("Base", vec![Object::name("DeviceGray")]);
+    spaces.insert("Ramp", vec![Object::name("DeviceGray")]);
+    spaces.insert("Idle", vec![Object::name("DeviceRGB")]);
+    let mut function = Dict::new();
+    function.insert("FunctionType", 2);
+    function.insert("Domain", vec![Object::Integer(0), Object::Integer(1)]);
+    function.insert("N", 1);
+    let mut fade = Dict::new();
+    fade.insert("ShadingType", 2);
+    fade.insert("ColorSpace", Object::name("Ramp"));
+    fade.insert("Coords", [50, 0, 100, 0].map(Object::from).to_vec());
+    fade.insert("Function", function);
+    let mut shadings = Dict::new();
+    shadings.insert("Fade", fade);
+    let mut resources = Dict::new();
+    resources.insert("ColorSpace", spaces);
+    resources.insert("Shading", shadings);
+    let page = doc.page(0).expect("page");
+    let mut dict = page.dict;
+    dict.insert("Resources", resources);
+    doc.set(page.id, dict);
+    let input = case.path("spaces.pdf");
+    doc.save(&input, &pdf_core::SaveOptions::default())
+        .expect("save input");
+    let result = case
+        .run(&["extract", &input.to_string_lossy(), "--pages", "1"])
+        .expect("extract");
+    let page = case.output(&result).page(0).expect("page");
+    let kept = page
+        .resources
+        .get(b"ColorSpace")
+        .and_then(Object::as_dict)
+        .expect("colour spaces");
+    let mut names: Vec<String> = kept
+        .iter()
+        .map(|(name, _)| String::from_utf8_lossy(name.as_bytes()).into_owned())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Base", "Paint", "Ramp"]);
+}

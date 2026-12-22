@@ -2,8 +2,8 @@
 //!
 //! A buffer whose size the input decides claims its bytes first. The claim succeeds when the
 //! memory the system can give without swapping, less what the process's other live claims
-//! hold, covers it, and the system is not short of memory because this process grew; otherwise
-//! it fails with a [`Shortfall`] naming both numbers. Live claims count against each other, so
+//! hold, covers it, and the system is not short of memory because this process grew by more
+//! than is left; otherwise it fails with a [`Shortfall`] naming both numbers. Live claims count against each other, so
 //! threads claiming at the same moment cannot both spend the same free memory.
 
 use std::fmt;
@@ -121,10 +121,11 @@ impl Ledger {
         }
         let (now, first) = read();
         // The system was not short of memory when the process first looked, it is now, and the
-        // process has grown since: this process is the one pressing it.
+        // process has taken more since than is left: this process is the one pressing it. One
+        // that took less is a bystander on a busy machine, and what it asks for is there.
         let pressed = now.pressure >= Pressure::Warning
             && first.pressure < Pressure::Warning
-            && now.footprint > first.footprint;
+            && now.footprint.saturating_sub(first.footprint) > now.available;
         let mut held = self.0.load(Ordering::SeqCst);
         loop {
             let left = now.available.saturating_sub(held);
@@ -167,7 +168,7 @@ fn reading() -> (Reading, Reading) {
 
 /// Claims `bytes` for a buffer that lives as long as the claim: granted when the memory the
 /// system can give without swapping, less what the process's other claims hold, covers them,
-/// and the system is not short of memory because this process grew.
+/// and the system is not short of memory because this process grew by more than is left.
 pub fn claim(bytes: u64) -> Result<Claim, Shortfall> {
     CLAIMED.claim(bytes, reading)
 }
@@ -423,15 +424,15 @@ mod tests {
         static LEDGER: Ledger = Ledger(AtomicU64::new(0));
         let first = calm(8 * GIB);
         let pressed = Reading {
-            available: 6 * GIB,
+            available: 2 * GIB,
             pressure: Pressure::Warning,
-            footprint: 2 * GIB,
+            footprint: 6 * GIB,
         };
         let shortfall = LEDGER
             .claim(GIB, || (pressed, first))
             .expect_err("the system is short of memory because this process grew");
         assert!(shortfall.pressed);
-        assert_eq!((shortfall.needed, shortfall.available), (GIB, 6 * GIB));
+        assert_eq!((shortfall.needed, shortfall.available), (GIB, 2 * GIB));
         assert!(
             shortfall.to_string().contains("ran short of memory"),
             "{shortfall}"
@@ -452,11 +453,11 @@ mod tests {
                 .claim(GIB, || (warning(2 * GIB), warning(100 << 20)))
                 .expect("pressure from before"),
         );
-        // Pressed since, while the process has not grown.
+        // Pressed since, while the process took far less than there still is.
         drop(
             LEDGER
-                .claim(GIB, || (warning(100 << 20), calm(8 * GIB)))
-                .expect("the process did not grow"),
+                .claim(GIB, || (warning(2 * GIB), calm(8 * GIB)))
+                .expect("the process took less than is left"),
         );
     }
 

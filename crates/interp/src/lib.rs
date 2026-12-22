@@ -32,8 +32,8 @@ pub use annot::annotation_area;
 pub use device::{
     AnnotationEvent, BlendMode, Brush, ClipEvent, ClipOrigin, ContentSource, Device, FillEvent,
     FormCall, FormEvent, Glyph, GlyphPos, GlyphText, GroupEvent, ImageEvent, ImageMaskEvent,
-    MarkedContentEvent, Paint, Provenance, Quad, Rgb, ShadingEvent, StrokeEvent, TextRun,
-    Type3GlyphEvent, UnreadEvent, Unreadable,
+    ImageNeed, ImagePlacement, MarkedContentEvent, Paint, Provenance, Quad, Rgb, ShadingEvent,
+    StrokeEvent, TextRun, Type3GlyphEvent, UnreadEvent, Unreadable,
 };
 pub use font::{FontFlags, FontSubtype, GlyphOutline, PdfFont};
 pub use image::{AlphaChannel, ColorFamily, ImagePixels, ImageSamples, PdfImage, StencilPixels};
@@ -278,8 +278,10 @@ pub fn run_annotation_appearance(
     Interpreter::new().run_annotation_appearance(doc, page, annot, device, options)
 }
 
-/// The four runs with fonts, colour spaces, functions and images cached
-/// across calls. Use one per document and thread.
+/// The four runs with fonts, colour spaces and functions cached across calls, and decoded
+/// images and parsed forms for as long as consecutive pages use them. Use one per thread and
+/// document, and a new one once an object it may have read changes; objects added to the
+/// document are no matter.
 #[derive(Default)]
 pub struct Interpreter {
     cache: interp::Cache,
@@ -312,6 +314,7 @@ impl Interpreter {
         device: &mut dyn Device,
         options: &RunOptions,
     ) -> Result<(), InterpError> {
+        self.cache.turn_to(page.id);
         whole(|| interp::Run::new(doc, &self.cache, options).page_contents(page, device))
     }
 

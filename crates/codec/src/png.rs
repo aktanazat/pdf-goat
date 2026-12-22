@@ -1,13 +1,11 @@
 //! PNG decoding (every colour type and bit depth, Adam7 interlace, `PLTE`,
 //! `tRNS`, `pHYs`, `iCCP`) and encoding (gray, gray+alpha, RGB, RGBA at 8
-//! bits and 1-bit gray), over `miniz_oxide` for zlib.
+//! bits and 1-bit gray).
 
 use crate::error::{CodecError, Result, check_dimensions};
 use crate::image::{DecodedImage, PixelLayout, check_len, row_stride};
-use miniz_oxide::deflate::core::{
-    CompressorOxide, TDEFLFlush, TDEFLStatus, compress,
-    deflate_flags::{TDEFL_GREEDY_PARSING_FLAG, TDEFL_WRITE_ZLIB_HEADER},
-};
+use zlib_rs::crc32::crc32;
+use zlib_rs::{DeflateConfig, ReturnCode, compress_bound, compress_slice};
 
 const CODEC: &str = "png";
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
@@ -534,14 +532,11 @@ impl PngColor {
     }
 }
 
-/// Deflate effort for `encode_png`: greedy parsing with 192 hash-chain probes.
-/// Measured on text, dense-vector, photo, smooth-gradient and mixed pages at
-/// 144 and 300 dpi, this is the fastest miniz setting whose output stays
-/// within 2% of level 6 (lazy parsing, 128 probes) on every page kind: fewer
-/// probes grow smooth gradients by 4–19%, and lazy parsing with fewer probes
-/// grows them by 5–27%, because the sparse non-zero residuals of filtered
-/// gradient rows need deep chains to reach the previous row's pattern.
-const DEFLATE_FLAGS: u32 = 192 | TDEFL_WRITE_ZLIB_HEADER | TDEFL_GREEDY_PARSING_FLAG;
+/// Deflate effort for `encode_png`. Encoding is most of what rendering a page costs. Against
+/// the old encoder's (miniz_oxide, 192 probes), on text, vector, photo and scan pages at 144
+/// dpi, level 3 takes a quarter of the time for files at most a fifth bigger on text and no
+/// bigger on photos; level 1 saves little more time and grows files by up to a half.
+const DEFLATE_LEVEL: i32 = 3;
 
 /// Encodes packed rows as a non-interlaced PNG, with adaptive per-row
 /// filtering and an optional `pHYs` chunk from `dpi`.
@@ -565,32 +560,31 @@ pub fn encode_png(
     let bpp = if bit_depth == 1 { 1 } else { channels };
 
     let mut raw = Vec::with_capacity((stride + 1) * height as usize);
-    let mut prev = vec![0u8; stride];
+    let first = vec![0u8; stride];
+    let mut prev = first.as_slice();
     let mut candidates: [Vec<u8>; 5] = std::array::from_fn(|_| vec![0u8; stride]);
     for row in data.chunks_exact(stride) {
-        let filter = if bit_depth == 1 {
-            0
-        } else {
-            for (kind, buf) in candidates.iter_mut().enumerate() {
-                apply_filter(kind as u8, row, &prev, bpp, buf);
-            }
-            // Heuristic from the PNG spec: the smallest sum of absolute values.
-            (0..5)
-                .min_by_key(|&k| {
-                    candidates[k]
-                        .iter()
-                        .map(|&b| u64::from((b as i8).unsigned_abs()))
-                        .sum::<u64>()
-                })
-                .unwrap_or(0)
-        };
-        raw.push(filter as u8);
         if bit_depth == 1 {
+            raw.push(0);
             raw.extend_from_slice(row);
-        } else {
-            raw.extend_from_slice(&candidates[filter]);
+            continue;
         }
-        prev.copy_from_slice(row);
+        if row == prev {
+            // All zeros under the "up" filter: blank paper and flat fills.
+            raw.push(2);
+            raw.resize(raw.len() + stride, 0);
+            continue;
+        }
+        for (kind, buf) in candidates.iter_mut().enumerate() {
+            apply_filter(kind as u8, row, prev, bpp, buf);
+        }
+        // Heuristic from the PNG spec: the smallest sum of absolute values.
+        let filter = (0..5)
+            .min_by_key(|&k| magnitude(&candidates[k]))
+            .unwrap_or(0);
+        raw.push(filter as u8);
+        raw.extend_from_slice(&candidates[filter]);
+        prev = row;
     }
     let compressed = deflate_zlib(&raw);
     drop(raw);
@@ -615,78 +609,68 @@ pub fn encode_png(
     Ok(out)
 }
 
-/// Compresses `raw` as a zlib stream with [`DEFLATE_FLAGS`]; the same loop as
-/// `miniz_oxide::deflate::compress_to_vec_zlib`, which only exposes the
-/// numbered levels.
+/// Compresses `raw` as a zlib stream at [`DEFLATE_LEVEL`].
 fn deflate_zlib(raw: &[u8]) -> Vec<u8> {
-    let mut compressor = CompressorOxide::new(DEFLATE_FLAGS);
-    // Room for stored blocks, deflate's worst case (5 bytes per 65535), so the buffer is
-    // not doubled and copied mid-stream; untouched zeroed pages cost no memory.
-    let mut out = vec![0u8; raw.len() + raw.len() / 8192 + 64];
-    let mut input = raw;
-    let mut out_pos = 0;
-    loop {
-        let (status, consumed, produced) = compress(
-            &mut compressor,
-            input,
-            &mut out[out_pos..],
-            TDEFLFlush::Finish,
-        );
-        input = &input[consumed..];
-        out_pos += produced;
-        match status {
-            TDEFLStatus::Done => {
-                out.truncate(out_pos);
-                return out;
-            }
-            TDEFLStatus::Okay => {
-                if out.len() - out_pos < 64 {
-                    out.resize(out.len() * 2, 0);
-                }
-            }
-            // Only a reused compressor or a failed output callback reports
-            // these; this compressor is fresh and writes to a slice.
-            TDEFLStatus::BadParam | TDEFLStatus::PutBufFailed => {
-                unreachable!("miniz_oxide compress with Finish into a growing buffer failed")
-            }
-        }
-    }
+    let mut out = vec![0u8; compress_bound(raw.len())];
+    let (packed, code) = compress_slice(&mut out, raw, DeflateConfig::new(DEFLATE_LEVEL));
+    // The buffer holds deflate's worst case, the only thing that can run out.
+    assert_eq!(code, ReturnCode::Ok, "deflate into a buffer of its bound");
+    let length = packed.len();
+    out.truncate(length);
+    out
+}
+
+/// The sum of the bytes' distances from zero, as signed bytes.
+fn magnitude(row: &[u8]) -> u64 {
+    // Sums of 64 KiB fit 32 bits, which add up several at a time.
+    row.chunks(1 << 16)
+        .map(|part| {
+            u64::from(
+                part.iter()
+                    .map(|&b| u32::from((b as i8).unsigned_abs()))
+                    .sum::<u32>(),
+            )
+        })
+        .sum()
 }
 
 /// Writes the filtered row for PNG filter `kind` into `out`. Each filter is
-/// its own loop over the row: one `match` per row instead of per byte, and
-/// the first `bpp` bytes (whose left neighbours are zero) are peeled off so
-/// the main loops have no bounds branches.
+/// its own loop over the row, with the first `bpp` bytes (whose left
+/// neighbours are zero) apart, so the compiler works on many bytes at once.
 fn apply_filter(kind: u8, row: &[u8], prev: &[u8], bpp: usize, out: &mut [u8]) {
+    let (head, tail) = out.split_at_mut(bpp);
+    let left = &row[..row.len() - bpp];
+    let above = &prev[bpp..];
+    let above_left = &prev[..row.len() - bpp];
+    let here = tail.iter_mut().zip(&row[bpp..]);
     match kind {
         0 => out.copy_from_slice(row),
         1 => {
-            out[..bpp].copy_from_slice(&row[..bpp]);
-            for i in bpp..row.len() {
-                out[i] = row[i].wrapping_sub(row[i - bpp]);
+            head.copy_from_slice(&row[..bpp]);
+            for ((o, &x), &a) in here.zip(left) {
+                *o = x.wrapping_sub(a);
             }
         }
         2 => {
-            for ((o, &r), &p) in out.iter_mut().zip(row).zip(prev) {
-                *o = r.wrapping_sub(p);
+            for ((o, &x), &b) in out.iter_mut().zip(row).zip(prev) {
+                *o = x.wrapping_sub(b);
             }
         }
         3 => {
-            for i in 0..bpp {
-                out[i] = row[i].wrapping_sub(prev[i] / 2);
+            for ((o, &x), &b) in head.iter_mut().zip(row).zip(prev) {
+                *o = x.wrapping_sub(b / 2);
             }
-            for i in bpp..row.len() {
-                let avg = ((u16::from(row[i - bpp]) + u16::from(prev[i])) / 2) as u8;
-                out[i] = row[i].wrapping_sub(avg);
+            for (((o, &x), &a), &b) in here.zip(left).zip(above) {
+                *o = x.wrapping_sub(((u16::from(a) + u16::from(b)) / 2) as u8);
             }
         }
         _ => {
             // paeth(0, b, 0) is b.
-            for i in 0..bpp {
-                out[i] = row[i].wrapping_sub(prev[i]);
+            for ((o, &x), &b) in head.iter_mut().zip(row).zip(prev) {
+                *o = x.wrapping_sub(b);
             }
-            for i in bpp..row.len() {
-                out[i] = row[i].wrapping_sub(paeth(row[i - bpp], prev[i], prev[i - bpp]));
+            for ((((o, &x), &a), &b), &c) in here.zip(left).zip(above).zip(above_left) {
+                *o = x.wrapping_sub(paeth(a, b, c));
             }
         }
     }
@@ -696,48 +680,7 @@ fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
     out.extend_from_slice(&(body.len() as u32).to_be_bytes());
     out.extend_from_slice(kind);
     out.extend_from_slice(body);
-    let mut crc = Crc32::new();
-    crc.update(kind);
-    crc.update(body);
-    out.extend_from_slice(&crc.finish().to_be_bytes());
-}
-
-const CRC_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut n = 0;
-    while n < 256 {
-        let mut c = n as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 == 1 {
-                0xEDB8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        table[n] = c;
-        n += 1;
-    }
-    table
-};
-
-struct Crc32(u32);
-
-impl Crc32 {
-    fn new() -> Self {
-        Self(0xFFFF_FFFF)
-    }
-
-    fn update(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = CRC_TABLE[((self.0 ^ u32::from(b)) & 0xFF) as usize] ^ (self.0 >> 8);
-        }
-    }
-
-    fn finish(self) -> u32 {
-        self.0 ^ 0xFFFF_FFFF
-    }
+    out.extend_from_slice(&crc32(crc32(0, kind), body).to_be_bytes());
 }
 
 /// An iCCP chunk's zlib-compressed profile, inflated while the memory available holds each
@@ -894,30 +837,17 @@ mod tests {
         ihdr.extend_from_slice(&(h as u32).to_be_bytes());
         ihdr.extend_from_slice(&[8, 0, 0, 0, 1]);
         chunk(&mut png, b"IHDR", &ihdr);
-        chunk(
-            &mut png,
-            b"IDAT",
-            &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6),
-        );
+        chunk(&mut png, b"IDAT", &deflate_zlib(&raw));
         chunk(&mut png, b"IEND", &[]);
         let decoded = decode_png(&png).unwrap();
         assert_eq!((decoded.width, decoded.height), (w as u32, h as u32));
         assert_eq!(decoded.data, pixels);
     }
 
-    #[test]
-    fn crc_matches_png_reference_value() {
-        // The IEND chunk CRC is fixed by the PNG specification.
-        let mut crc = Crc32::new();
-        crc.update(b"IEND");
-        assert_eq!(crc.finish(), 0xAE42_6082);
-    }
-
     /// A page-like RGB image: flat margin, a smooth diagonal gradient, LCG
     /// noise and anti-aliased diagonal lines, so every filter kind is chosen
     /// somewhere. The encoded length pins the deflate effort
-    /// ([`DEFLATE_FLAGS`]) and the filter heuristic together: level 6
-    /// (the previous setting) encodes it to 13_081 bytes.
+    /// ([`DEFLATE_LEVEL`]) and the filter heuristic together.
     #[test]
     fn encoded_size_pins_deflate_effort_and_filter_choice() {
         let (w, h) = (128u32, 128u32);
@@ -950,6 +880,6 @@ mod tests {
         }
         let png = encode_png(&data, w, h, PngColor::Rgb, None).unwrap();
         assert_eq!(decode_png(&png).unwrap().data, data);
-        assert_eq!(png.len(), 13_119);
+        assert_eq!(png.len(), 13_381);
     }
 }

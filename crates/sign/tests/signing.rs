@@ -466,7 +466,13 @@ fn two_page_pdf(dir: &Path) -> String {
 fn render(file: &str, index: usize) -> Pixmap {
     let doc = Document::load(fs::read(file).expect("file")).expect("load");
     let page = doc.page(index).expect("page");
-    render_page(&doc, &page, &RenderOptions::default()).expect("render")
+    render_page(
+        &doc,
+        &pdf_interp::Interpreter::new(),
+        &page,
+        &RenderOptions::default(),
+    )
+    .expect("render")
 }
 
 /// Every pixel, as (x, y), where `after` differs from `before`.

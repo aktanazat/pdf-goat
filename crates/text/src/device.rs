@@ -640,6 +640,15 @@ impl Device for StextDevice<'_> {
         self.scissors.pop();
     }
 
+    fn wants_image(&mut self, placement: &pdf_interp::ImagePlacement<'_>) -> pdf_interp::ImageNeed {
+        let bbox = R::new(0.0, 0.0, 1.0, 1.0).transform(&M::from_matrix(&placement.ctm));
+        self.actual_bounds(bbox, placement.source);
+        if self.options.contains(TextFlags::PRESERVE_IMAGES) {
+            pdf_interp::ImageNeed::Whole
+        } else {
+            pdf_interp::ImageNeed::Nothing
+        }
+    }
     fn fill_image(&mut self, event: &pdf_interp::ImageEvent<'_>) {
         self.image(event.image, event.ctm, event.alpha, event.source);
     }
@@ -716,11 +725,10 @@ impl StextDevice<'_> {
         alpha: f32,
         source: &GlyphSource,
     ) {
-        let mut bbox = R::new(0.0, 0.0, 1.0, 1.0).transform(&M::from_matrix(&ctm));
-        self.actual_bounds(bbox, source);
-        if !self.options.contains(TextFlags::PRESERVE_IMAGES) || alpha < 0.5 {
+        if alpha < 0.5 {
             return;
         }
+        let mut bbox = R::new(0.0, 0.0, 1.0, 1.0).transform(&M::from_matrix(&ctm));
         if self.options.contains(TextFlags::MEDIABOX_CLIP) {
             bbox = bbox.intersect(self.clip());
         }

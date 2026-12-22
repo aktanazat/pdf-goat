@@ -488,11 +488,20 @@ impl Canvas {
         if !self.unit_square_coverage(&t) {
             return;
         }
+        // The image and its mask may differ in size: each shrinks by its own factors.
         let (kx, ky) = reduction(&t, image.width(), image.height());
-        let (pixels, soft_mask) = if options.filter == Filter::Bilinear && (kx > 1 || ky > 1) {
-            (reduce(image, options.soft_mask.as_ref(), kx, ky), None)
+        let pixels = if options.filter == Filter::Bilinear && (kx > 1 || ky > 1) {
+            reduce(image, kx, ky)
         } else {
-            (Pixels::Borrowed(*image), options.soft_mask)
+            Pixels::Borrowed(*image)
+        };
+        let reduced;
+        let soft_mask = match &options.soft_mask {
+            Some(mask) if options.filter == Filter::Bilinear => {
+                reduced = shrink_mask(mask, &t);
+                Some(reduced.as_ref().map_or(*mask, Shrunk::view))
+            }
+            mask => *mask,
         };
         let shader = ImageShader {
             pixels,
@@ -530,21 +539,11 @@ impl Canvas {
         if !self.unit_square_coverage(&t) {
             return;
         }
-        let (kx, ky) = reduction(&t, mask.width(), mask.height());
-        let reduced;
-        let mask = if filter == Filter::Bilinear && (kx > 1 || ky > 1) {
-            reduced = reduce_mask(mask, kx, ky);
-            match MaskImage::new(
-                mask.width().div_ceil(kx),
-                mask.height().div_ceil(ky),
-                &reduced,
-            ) {
-                Ok(m) => m,
-                Err(_) => *mask,
-            }
-        } else {
-            *mask
+        let reduced = match filter {
+            Filter::Bilinear => shrink_mask(mask, &t),
+            Filter::Nearest => None,
         };
+        let mask = reduced.as_ref().map_or(*mask, Shrunk::view);
         let stencil = Stencil {
             mask,
             inverse,
@@ -1009,8 +1008,26 @@ fn reduction(t: &Transform, width: u32, height: u32) -> (u32, u32) {
     )
 }
 
-fn reduce_mask(mask: &MaskImage<'_>, kx: u32, ky: u32) -> Vec<u8> {
+/// A mask box-filtered to about the size it is drawn at.
+struct Shrunk {
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+}
+
+impl Shrunk {
+    fn view(&self) -> MaskImage<'_> {
+        MaskImage::reduced(self.width, self.height, &self.data)
+    }
+}
+
+/// `mask` shrunk for `t`, `None` when it is drawn at half its size or more.
+fn shrink_mask(mask: &MaskImage<'_>, t: &Transform) -> Option<Shrunk> {
     let (w, h) = (mask.width(), mask.height());
+    let (kx, ky) = reduction(t, w, h);
+    if kx <= 1 && ky <= 1 {
+        return None;
+    }
     let ow = w.div_ceil(kx);
     let oh = h.div_ceil(ky);
     let data = mask.data();
@@ -1033,5 +1050,9 @@ fn reduce_mask(mask: &MaskImage<'_>, kx: u32, ky: u32) -> Vec<u8> {
             out.push(((sum + n / 2) / n) as u8);
         }
     }
-    out
+    Some(Shrunk {
+        width: ow,
+        height: oh,
+        data: out,
+    })
 }

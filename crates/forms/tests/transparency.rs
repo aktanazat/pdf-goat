@@ -58,7 +58,8 @@ fn transparent_page_content_stays_vector_and_unchanged() {
         alpha: false,
         annotations: false,
     };
-    let before = render_page(&doc, &first, &options).expect("render source");
+    let before = render_page(&doc, &pdf_interp::Interpreter::new(), &first, &options)
+        .expect("render source");
 
     let result = flatten(home.path(), source.to_str().expect("path"));
 
@@ -81,7 +82,8 @@ fn transparent_page_content_stays_vector_and_unchanged() {
         .expect("dictionary");
     assert_eq!(fade.get(b"ca"), Some(&Object::Real(0.5)));
     assert!(!page.resources.contains_key(b"XObject"));
-    let after = render_page(&output, &page, &options).expect("render output");
+    let after = render_page(&output, &pdf_interp::Interpreter::new(), &page, &options)
+        .expect("render output");
     assert!(before.data() == after.data(), "high-zoom render changed");
 }
 
@@ -129,6 +131,7 @@ fn flatten_keeps_inactive_link_appearances_and_actions() {
     doc.save(&source, &SaveOptions::default()).expect("save");
     let before = render_page(
         &doc,
+        &pdf_interp::Interpreter::new(),
         &page,
         &RenderOptions {
             dpi: 144.0,
@@ -158,6 +161,7 @@ fn flatten_keeps_inactive_link_appearances_and_actions() {
     );
     let after = render_page(
         &output,
+        &pdf_interp::Interpreter::new(),
         &page,
         &RenderOptions {
             dpi: 144.0,

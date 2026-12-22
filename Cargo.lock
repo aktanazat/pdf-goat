@@ -1646,6 +1646,7 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "pdf-codec-jbig2",
  "pdf-host",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -1689,9 +1690,9 @@ name = "pdf-core"
 version = "0.1.0"
 dependencies = [
  "md-5 0.10.6",
- "miniz_oxide 0.8.9",
  "pdf-crypt",
  "pdf-host",
+ "zlib-rs",
 ]
 
 [[package]]

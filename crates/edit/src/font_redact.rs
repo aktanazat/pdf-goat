@@ -43,8 +43,8 @@ use pdf_core::{
 };
 use pdf_font::{BaseEncoding, Encoding, Font, FontKind, Selection, ToUnicodeMap};
 use pdf_interp::{
-    Brush, ContentSource, Device, FillEvent, FontSubtype, GlyphPos, GroupEvent, ImageEvent,
-    ImageMaskEvent, InterpError, Interpreter, Paint, Path, PathEl, RunOptions, ShadingEvent,
+    Brush, ContentSource, Device, FillEvent, FontSubtype, GlyphPos, GroupEvent, ImageNeed,
+    ImagePlacement, InterpError, Interpreter, Paint, Path, PathEl, RunOptions, ShadingEvent,
     SoftMask, StrokeEvent, TextRun, UnreadEvent, Unreadable,
 };
 
@@ -274,12 +274,13 @@ impl Device for Usage<'_> {
         self.mask(event.soft_mask);
     }
 
-    fn fill_image(&mut self, event: &ImageEvent<'_>) {
-        self.mask(event.soft_mask);
-    }
-
-    fn fill_image_mask(&mut self, event: &ImageMaskEvent<'_>) {
-        self.brush(&event.brush);
+    /// An image shows no glyphs itself; the mask or the paint it is drawn through may.
+    fn wants_image(&mut self, placement: &ImagePlacement<'_>) -> ImageNeed {
+        match &placement.stencil {
+            Some(brush) => self.brush(brush),
+            None => self.mask(placement.soft_mask),
+        }
+        ImageNeed::Nothing
     }
 
     fn begin_group(&mut self, event: &GroupEvent<'_>) {

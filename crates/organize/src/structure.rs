@@ -7,6 +7,7 @@ use clap::{Arg, ArgMatches, Command};
 use goat_common::args::{int_value, many, optional, required};
 use goat_common::parse::parse_pages;
 use goat_common::paths;
+use goat_common::pool::map_open;
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use pdf_core::{Dict, Document, ObjRef, Object};
 use serde_json::{Map, Value};
@@ -14,6 +15,7 @@ use serde_json::{Map, Value};
 use crate::dest;
 use crate::open::{self, Lib, display, one_based, out_path, pdf_error, result, source};
 use crate::outline;
+use crate::prune;
 
 type Output = Result<Map<String, Value>, GoatError>;
 
@@ -122,15 +124,18 @@ fn split(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let count = pdf.page_count().map_err(pdf_error)?;
     let step = usize::try_from(every).unwrap_or(usize::MAX);
     let stem = paths::stem(&display(&src)).to_owned();
-    let mut outputs = Vec::new();
-    for (part, start) in (0..count).step_by(step).enumerate() {
+    let parts: Vec<usize> = (0..count.div_ceil(step)).collect();
+    let write = |pdf: &&Document, part: usize| {
+        let start = part * step;
         let pages: Vec<usize> = (start..count.min(start.saturating_add(step))).collect();
         let mut chunk = Document::new();
-        chunk.import_pages(&pdf, &pages, 0).map_err(pdf_error)?;
+        chunk.import_pages(pdf, &pages, 0).map_err(pdf_error)?;
+        prune::resources(&mut chunk).map_err(pdf_error)?;
         let out = outdir.join(format!("{stem}_{:03}.pdf", part + 1));
         open::save_qpdf_new(ctx, &chunk, &out)?;
-        outputs.push(display(&out));
-    }
+        Ok(display(&out))
+    };
+    let outputs = map_open(&parts, &ctx.pool()?, || &pdf, write)?;
     let parts = outputs.len();
     let mut map = result("split", vec![display(&src)], outputs);
     map.insert("every".to_owned(), Value::from(every));
@@ -148,6 +153,7 @@ fn extract(matches: &ArgMatches, ctx: &Ctx) -> Output {
     let pages = parse_pages(required::<String>(matches, "pages")?, count)?;
     let mut extracted = Document::new();
     extracted.import_pages(&pdf, &pages, 0).map_err(pdf_error)?;
+    prune::resources(&mut extracted).map_err(pdf_error)?;
     open::save_qpdf_new(ctx, &extracted, &out)?;
     let mut map = result("extract", vec![display(&src)], vec![display(&out)]);
     map.insert("pages".to_owned(), one_based(&pages));

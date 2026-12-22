@@ -13,12 +13,75 @@ use crate::serialize;
 /// data the bytes between `ID` and `EI`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Operation {
-    pub operator: Vec<u8>,
+    pub operator: Operator,
     pub operands: Vec<Object>,
 }
 
+/// An operator's bytes, held in place: a page has thousands, one to three bytes long. A
+/// keyword too long to be one is kept whole all the same.
+#[derive(Clone)]
+pub struct Operator(Bytes);
+
+#[derive(Clone)]
+enum Bytes {
+    Short([u8; Operator::SHORT], u8),
+    Long(Box<[u8]>),
+}
+
+impl Operator {
+    /// What fits beside the length in the room a boxed slice takes.
+    const SHORT: usize = 14;
+
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.0 {
+            Bytes::Short(bytes, length) => &bytes[..usize::from(*length)],
+            Bytes::Long(bytes) => bytes,
+        }
+    }
+}
+
+impl<T: AsRef<[u8]>> From<T> for Operator {
+    fn from(operator: T) -> Operator {
+        let operator = operator.as_ref();
+        let mut bytes = [0; Operator::SHORT];
+        Operator(match bytes.get_mut(..operator.len()) {
+            Some(room) => {
+                room.copy_from_slice(operator);
+                Bytes::Short(bytes, operator.len() as u8)
+            }
+            None => Bytes::Long(operator.into()),
+        })
+    }
+}
+
+impl std::ops::Deref for Operator {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for Operator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.escape_ascii())
+    }
+}
+
+impl PartialEq for Operator {
+    fn eq(&self, other: &Operator) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for Operator {
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 impl Operation {
-    pub fn new(operator: impl Into<Vec<u8>>, operands: Vec<Object>) -> Operation {
+    pub fn new(operator: impl Into<Operator>, operands: Vec<Object>) -> Operation {
         Operation {
             operator: operator.into(),
             operands,
@@ -60,7 +123,12 @@ pub fn parse_content(data: &[u8]) -> Result<Vec<Operation>> {
                     vec![Object::Stream(image)],
                 ));
             }
-            Token::Keyword(word) => ops.push(Operation::new(word, std::mem::take(&mut operands))),
+            Token::Keyword(word) => {
+                // A vector of its own size for each: `operands` keeps its room for the next.
+                let mut own = Vec::with_capacity(operands.len());
+                own.append(&mut operands);
+                ops.push(Operation::new(word, own));
+            }
             Token::ArrayClose | Token::DictClose | Token::BraceOpen | Token::BraceClose => {}
             token => match parser.object_from_token(token, start) {
                 Ok(object) => operands.push(object),

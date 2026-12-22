@@ -12,7 +12,7 @@
 //! adds columns and a reading-order view. [`Line::spans`] borrows font metadata
 //! from the same text page.
 //!
-//! [`page_words`], [`hit_pattern`], [`page_hits`], and [`mask_text`] are shared with
+//! [`TextReader`], [`hit_pattern`], [`page_hits`], and [`mask_text`] are shared with
 //! other verb crates. Regex compilation and execution are fallible; callers must
 //! propagate errors rather than treating an invalid mask as an empty match.
 //!
@@ -39,11 +39,12 @@ mod transcript_io;
 mod verbs;
 
 use std::fmt;
+use std::ops::Deref;
 
 use goat_common::GoatError;
 use goat_common::textcache::WordColumns;
 use pdf_core::{Document, Page};
-use pdf_interp::{InterpError, RunOptions};
+use pdf_interp::{InterpError, Interpreter, RunOptions};
 
 pub use hits::{HitPattern, hit_pattern, mask_text, page_hits};
 pub use output::{BlockEntry, Span, Word};
@@ -273,16 +274,82 @@ impl From<TextError> for GoatError {
     }
 }
 
-/// The text page PyMuPDF's `page.get_textpage(flags=...)` builds: the page's
-/// content and annotations run through the stext device, kept within the
-/// page bounds.
+/// Reads the text of a document's pages, keeping the fonts and colour spaces it loads from
+/// one page to the next: most pages of a document share them, and loading them costs more
+/// than reading a page. Use one per thread, over any handle to the document.
+pub struct TextReader<D> {
+    doc: D,
+    interpreter: Interpreter,
+}
+
+impl<D: Deref<Target = Document>> TextReader<D> {
+    pub fn new(doc: D) -> TextReader<D> {
+        TextReader {
+            doc,
+            interpreter: Interpreter::new(),
+        }
+    }
+
+    pub fn document(&self) -> &Document {
+        &self.doc
+    }
+
+    /// What the reader keeps between pages, for reading the same pages some other way.
+    pub fn interpreter(&self) -> &Interpreter {
+        &self.interpreter
+    }
+
+    /// The text page PyMuPDF's `page.get_textpage(flags=...)` builds: the page's
+    /// content and annotations run through the stext device, kept within the
+    /// page bounds.
+    pub fn page(&self, index: usize, flags: TextFlags) -> Result<TextPage, TextError> {
+        let page = load_page(&self.doc, index)?;
+        self.extract(&page, pdf_interp::page_bounds(&page), flags)
+    }
+
+    /// Runs `page` through the stext device with `rect` as the text page's
+    /// area.
+    fn extract(&self, page: &Page, rect: Rect, flags: TextFlags) -> Result<TextPage, TextError> {
+        let mut device = device::StextDevice::new(&self.doc, page, rect, flags);
+        self.interpreter
+            .run_page(&self.doc, page, &mut device, &RunOptions::default())?;
+        device.finish()
+    }
+
+    /// `cli._page_text_and_words`: one `TEXTFLAGS_TEXT` text page read for its
+    /// plain text and its words.
+    pub fn text_and_words(&self, index: usize) -> Result<(String, Vec<Word>), TextError> {
+        let page = self.page(index, TextFlags::TEXT)?;
+        Ok((page.text(), page.words()))
+    }
+
+    /// `cli._page_words`: the page's words (ligatures split, flags 194) as the
+    /// text cache's columns.
+    pub fn words(&self, index: usize) -> Result<WordColumns, TextError> {
+        let page = self.page(
+            index,
+            TextFlags::WORDS.without(TextFlags::PRESERVE_LIGATURES),
+        )?;
+        Ok(word_columns(&page.words()))
+    }
+
+    /// [`TextReader::words`], failing instead when the page draws text that cannot be read: a
+    /// caller that must find every word the page can show, as redaction must, cannot pass over
+    /// it.
+    pub fn every_word(&self, index: usize) -> Result<WordColumns, TextError> {
+        let flags = TextFlags::WORDS.without(TextFlags::PRESERVE_LIGATURES);
+        let page = self.page(index, TextFlags(flags.0 | TextFlags::ALL_CONTENT))?;
+        Ok(word_columns(&page.words()))
+    }
+}
+
+/// [`TextReader::page`] for one page; reading more than one goes through one [`TextReader`].
 pub fn extract_page(
     doc: &Document,
     page_index: usize,
     flags: TextFlags,
 ) -> Result<TextPage, TextError> {
-    let page = load_page(doc, page_index)?;
-    extract(doc, &page, pdf_interp::page_bounds(&page), flags)
+    TextReader::new(doc).page(page_index, flags)
 }
 
 fn load_page(doc: &Document, page_index: usize) -> Result<Page, TextError> {
@@ -294,45 +361,6 @@ fn load_page(doc: &Document, page_index: usize) -> Result<Page, TextError> {
     // Page is a detached dictionary; the document itself stays unchanged.
     page.dict.insert("Rotate", 0_i64);
     Ok(page)
-}
-
-/// Runs `page` through the stext device with `rect` as the text page's
-/// area.
-fn extract(
-    doc: &Document,
-    page: &Page,
-    rect: Rect,
-    flags: TextFlags,
-) -> Result<TextPage, TextError> {
-    let mut device = device::StextDevice::new(doc, page, rect, flags);
-    pdf_interp::run_page(doc, page, &mut device, &RunOptions::default())?;
-    device.finish()
-}
-
-/// `cli._page_text_and_words`: one `TEXTFLAGS_TEXT` text page read for its
-/// plain text and its words.
-pub fn page_text_and_words(doc: &Document, index: usize) -> Result<(String, Vec<Word>), TextError> {
-    let page = extract_page(doc, index, TextFlags::TEXT)?;
-    Ok((page.text(), page.words()))
-}
-
-/// `cli._page_words`: the page's words (ligatures split, flags 194) as the
-/// text cache's columns.
-pub fn page_words(doc: &Document, index: usize) -> Result<WordColumns, TextError> {
-    let page = extract_page(
-        doc,
-        index,
-        TextFlags::WORDS.without(TextFlags::PRESERVE_LIGATURES),
-    )?;
-    Ok(word_columns(&page.words()))
-}
-
-/// [`page_words`], failing instead when the page draws text that cannot be read: a caller that
-/// must find every word the page can show, as redaction must, cannot pass over it.
-pub fn every_page_word(doc: &Document, index: usize) -> Result<WordColumns, TextError> {
-    let flags = TextFlags::WORDS.without(TextFlags::PRESERVE_LIGATURES);
-    let page = extract_page(doc, index, TextFlags(flags.0 | TextFlags::ALL_CONTENT))?;
-    Ok(word_columns(&page.words()))
 }
 
 /// `cli._word_columns`: word texts joined by newlines, four rect floats and

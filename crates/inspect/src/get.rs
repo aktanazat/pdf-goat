@@ -561,8 +561,14 @@ pub(crate) fn decode_samples(
             let color_transform = parms
                 .and_then(|p| p.get_i64(b"ColorTransform"))
                 .and_then(|c| u32::try_from(c).ok());
-            let image =
-                decode_dct(&decoded.data, &DctParams { color_transform }).map_err(codec_error)?;
+            let image = decode_dct(
+                &decoded.data,
+                &DctParams {
+                    color_transform,
+                    at_least: None,
+                },
+            )
+            .map_err(codec_error)?;
             let color = match (usize::from(image.components), &color) {
                 (4, _) => Color::Cmyk,
                 (n, Color::Indexed { .. }) => Color::from_channels(n),
@@ -575,7 +581,7 @@ pub(crate) fn decode_samples(
             })
         }
         b"JPXDecode" => {
-            let image = decode_jpx(&decoded.data).map_err(codec_error)?;
+            let image = decode_jpx(&decoded.data, None).map_err(codec_error)?;
             let channels = usize::from(image.info.channels);
             let (color, data) = match (channels, image.info.has_alpha) {
                 (4, true) => (Color::Rgb, pixels::rgba_to_rgb(&image.data)),

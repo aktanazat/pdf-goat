@@ -394,6 +394,7 @@ fn decode(data: &[u8], ifd: &Ifd) -> Result<DecodedImage> {
                 };
                 let params = DctParams {
                     color_transform: Some(u32::from(info.photometric == 6)),
+                    at_least: None,
                 };
                 let img = decode_dct(&jpeg, &params)?;
                 if usize::from(img.components) != spp {

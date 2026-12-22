@@ -8,11 +8,13 @@ use goat_common::parse::{parse_color, parse_pages, parse_point, parse_rect, sele
 use goat_common::paths::{
     Access, check_new_output, default_out, new_output, out_dir, resolve, write_new,
 };
+use goat_common::pool::map_open;
 use goat_common::py::parse_float;
 use goat_common::{Ctx, GoatError};
 use pdf_core::{Document, ObjRef, Point, Rect, SaveOptions};
 use pdf_forms::WidgetType;
-use pdf_text::{Block, TextFlags};
+use pdf_interp::Interpreter;
+use pdf_text::{Block, TextFlags, TextReader};
 use serde_json::{Map, Value};
 
 use crate::{EditError, edit_text, font_redact, ooxml, place, plumber, pyfmt, redact};
@@ -44,6 +46,16 @@ fn open(src: &Path) -> Result<Document, GoatError> {
         return Err(GoatError::value_error("document closed or encrypted"));
     }
     Ok(doc)
+}
+
+/// Computes every page of `doc` on the page pool, each thread with an interpreter of its own.
+fn every_page<V: Send>(
+    doc: &Document,
+    ctx: &Ctx,
+    page: impl Fn(&Interpreter, usize) -> Result<V, GoatError> + Sync,
+) -> Result<Vec<V>, GoatError> {
+    let pages: Vec<usize> = (0..doc.page_count().map_err(EditError::from)?).collect();
+    map_open(&pages, &ctx.pool()?, Interpreter::new, page)
 }
 
 fn receipt(verb: &str, src: &Path, outputs: &[PathBuf]) -> Map<String, Value> {
@@ -120,9 +132,13 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
             hits[index].push(Rect::new(x0, y0, x1, y1));
         }
     } else if let Some(pattern) = &pattern {
-        for (index, rects) in hits.iter_mut().enumerate() {
-            *rects = pdf_text::page_hits(&pdf_text::every_page_word(&doc, index)?, pattern)?;
-        }
+        let pages: Vec<usize> = (0..page_count).collect();
+        hits = map_open(
+            &pages,
+            &ctx.pool()?,
+            || TextReader::new(&doc),
+            |reader, index| pdf_text::page_hits(&reader.every_word(index)?, pattern),
+        )?;
     }
     // Find mode clears the field values the pattern matches. Region mode deletes the widgets a
     // region touches and clears the value they share with the field's widgets elsewhere.
@@ -184,9 +200,11 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
         strict: true,
     };
     let mut reports = Vec::new();
+    let interpreter = Interpreter::new();
     for (index, rects) in hits.iter().enumerate() {
         if !rects.is_empty() {
-            reports.push((index, redact::apply(&mut doc, index, rects, &policy)?));
+            let report = redact::apply(&mut doc, &interpreter, index, rects, &policy)?;
+            reports.push((index, report));
         }
     }
     // No font keeps a record of glyphs only the removed text used.
@@ -211,7 +229,7 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
             "redacted candidate lost pages when reopened",
         ));
     }
-    for (index, rects) in hits.iter().enumerate() {
+    for index in 0..page_count {
         let before = doc.page(index).map_err(EditError::from)?;
         let after = reopened.page(index).map_err(EditError::from)?;
         if before.crop_box() != after.crop_box()
@@ -235,10 +253,25 @@ pub(crate) fn redact(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
                 }
             }
         }
-        if !rects.is_empty() {
-            redact::verify(&reopened, index, rects, pattern.is_none())?;
-        }
     }
+    let touched: Vec<usize> = (0..page_count)
+        .filter(|&index| !hits[index].is_empty())
+        .collect();
+    map_open(
+        &touched,
+        &ctx.pool()?,
+        Interpreter::new,
+        |interpreter, index| {
+            let whole = pattern.is_none();
+            Ok(redact::verify(
+                &reopened,
+                interpreter,
+                index,
+                &hits[index],
+                whole,
+            )?)
+        },
+    )?;
     let mut removed = redact::Removed::default();
     let mut regions = Vec::new();
     let mut annotations = Vec::new();
@@ -341,9 +374,9 @@ pub(crate) fn edit_text(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, V
     let find = required::<String>(matches, "find")?;
     let replace = required::<String>(matches, "replace")?;
     let mut doc = open(&src)?;
-    let mut count = 0;
-    for index in 0..doc.page_count().map_err(EditError::from)? {
-        let text = pdf_text::extract_page(&doc, index, TextFlags::DICT)?;
+    let pages: Vec<usize> = (0..doc.page_count().map_err(EditError::from)?).collect();
+    let read = |reader: &TextReader<&Document>, index| {
+        let text = reader.page(index, TextFlags::DICT)?;
         let mut edits = Vec::new();
         for block in &text.blocks {
             if let Block::Text(block) = block {
@@ -362,6 +395,12 @@ pub(crate) fn edit_text(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, V
                 }
             }
         }
+        Ok(edits)
+    };
+    let found = map_open(&pages, &ctx.pool()?, || TextReader::new(&doc), read)?;
+    let mut count = 0;
+    let interpreter = Interpreter::new();
+    for (index, edits) in found.into_iter().enumerate() {
         if !edits.is_empty() {
             let rects = edits.iter().map(|edit| edit.rect).collect::<Vec<_>>();
             if count == 0 {
@@ -369,6 +408,7 @@ pub(crate) fn edit_text(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, V
             }
             redact::apply(
                 &mut doc,
+                &interpreter,
                 index,
                 &rects,
                 &redact::Policy {
@@ -395,6 +435,14 @@ pub(crate) fn edit_text(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, V
     Ok(result)
 }
 
+/// The tables of every page.
+fn page_tables(doc: &Document, ctx: &Ctx) -> Result<Vec<Vec<plumber::TableRows>>, GoatError> {
+    every_page(doc, ctx, |interpreter, index| {
+        let page = doc.page(index).map_err(EditError::from)?;
+        Ok(plumber::plumber_page(doc, interpreter, &page)?.extract_tables())
+    })
+}
+
 pub(crate) fn tables(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
     let src = source(matches)?;
     let dir = out_dir(
@@ -404,13 +452,8 @@ pub(crate) fn tables(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Valu
     )?;
     let doc = open(&src)?;
     let mut outputs = Vec::new();
-    for index in 0..doc.page_count().map_err(EditError::from)? {
-        let page = doc.page(index).map_err(EditError::from)?;
-        for (table_index, table) in plumber::plumber_page(&doc, &page)?
-            .extract_tables()
-            .iter()
-            .enumerate()
-        {
+    for (index, tables) in page_tables(&doc, ctx)?.into_iter().enumerate() {
+        for (table_index, table) in tables.iter().enumerate() {
             let path = dir.join(format!("p{}_t{}.csv", index + 1, table_index + 1));
             let mut csv = String::new();
             for row in table {
@@ -446,9 +489,7 @@ pub(crate) fn xlsx(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>
     let doc = open(&src)?;
     let mut sheets = Vec::new();
     let mut cuts = Vec::new();
-    for index in 0..doc.page_count().map_err(EditError::from)? {
-        let page = doc.page(index).map_err(EditError::from)?;
-        let tables = plumber::plumber_page(&doc, &page)?.extract_tables();
+    for (index, tables) in page_tables(&doc, ctx)?.into_iter().enumerate() {
         if !tables.is_empty() {
             let title = format!("page{}", index + 1);
             let mut rows = Vec::new();
@@ -554,10 +595,14 @@ pub(crate) fn docx(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>
     let src = source(matches)?;
     let out = output(matches, &src, "from-pdf", "docx")?;
     let doc = open(&src)?;
-    let mut pages = Vec::new();
-    for index in 0..doc.page_count().map_err(EditError::from)? {
-        pages.push(crate::word::page(&doc, index)?);
-    }
+    let budget = pdf_render::Budget::of_available_memory();
+    let pages: Vec<usize> = (0..doc.page_count().map_err(EditError::from)?).collect();
+    let pages = map_open(
+        &pages,
+        &ctx.pool()?,
+        || TextReader::new(&doc),
+        |reader, index| crate::word::page(reader, &budget, index),
+    )?;
     write(ctx, &out, &ooxml::docx(&pages))?;
     Ok(receipt("convert-docx", &src, &[out]))
 }
@@ -567,20 +612,18 @@ pub(crate) fn pptx(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>
     let out = output(matches, &src, "from-pdf", "pptx")?;
     let dpi = *required::<i64>(matches, "dpi")?;
     let doc = open(&src)?;
-    let mut slides = Vec::new();
-    for index in 0..doc.page_count().map_err(EditError::from)? {
+    let options = pdf_render::RenderOptions {
+        dpi: dpi as f64,
+        alpha: false,
+        annotations: true,
+    };
+    let budget = pdf_render::Budget::of_available_memory();
+    let slides = every_page(&doc, ctx, |interpreter, index| {
         let page = doc.page(index).map_err(EditError::from)?;
         let bounds = pdf_interp::page_bounds(&page);
-        let pixmap = pdf_render::render_page(
-            &doc,
-            &page,
-            &pdf_render::RenderOptions {
-                dpi: dpi as f64,
-                alpha: false,
-                annotations: true,
-            },
-        )
-        .map_err(|e| GoatError::message(e.to_string()))?;
+        let _reservation = budget.reserve_page(&page, options.dpi);
+        let pixmap = pdf_render::render_page(&doc, interpreter, &page, &options)
+            .map_err(|e| GoatError::message(e.to_string()))?;
         let png = pdf_codec::encode_png(
             pixmap.data(),
             pixmap.width(),
@@ -589,12 +632,12 @@ pub(crate) fn pptx(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>
             Some((dpi as f64, dpi as f64)),
         )
         .map_err(|e| GoatError::message(e.to_string()))?;
-        slides.push(ooxml::Slide {
+        Ok(ooxml::Slide {
             width_emu: (bounds.width() / 72.0 * 914400.0) as u64,
             height_emu: (bounds.height() / 72.0 * 914400.0) as u64,
             png,
-        });
-    }
+        })
+    })?;
     write(ctx, &out, &ooxml::pptx(&slides))?;
     let mut result = receipt("convert-pptx", &src, &[out]);
     result.insert("slides".into(), slides.len().into());

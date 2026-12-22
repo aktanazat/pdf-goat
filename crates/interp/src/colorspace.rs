@@ -330,6 +330,11 @@ impl ColorSpace {
         }
     }
 
+    /// Whether 8-bit samples of this space are the page's RGB as they stand.
+    pub(crate) fn is_page_rgb(&self) -> bool {
+        matches!(self.kind, Kind::Rgb)
+    }
+
     /// The default /Decode array of an image in this space. Lab samples
     /// decode to the 8-bit Lab encoding (`pdf_load_image_imp`: 0..100 and
     /// -128..127 whatever the space's /Range).

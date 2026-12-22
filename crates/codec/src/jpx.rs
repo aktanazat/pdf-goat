@@ -65,11 +65,11 @@ pub struct JpxImage {
     pub data: Vec<u8>,
 }
 
-fn settings() -> DecodeSettings {
+fn settings(at_least: Option<(u32, u32)>) -> DecodeSettings {
     DecodeSettings {
         resolve_palette_indices: true,
         strict: false,
-        target_resolution: None,
+        target_resolution: at_least,
     }
 }
 
@@ -111,13 +111,14 @@ fn info_from(image: &Image<'_>, data: &[u8]) -> Result<JpxInfo> {
 
 /// Reads the headers only.
 pub fn jpx_info(data: &[u8]) -> Result<JpxInfo> {
-    let image = Image::new(data, &settings()).map_err(map_error)?;
+    let image = Image::new(data, &settings(None)).map_err(map_error)?;
     info_from(&image, data)
 }
 
-/// Decodes a JP2 file or a raw J2K codestream to interleaved 8-bit samples.
-pub fn decode_jpx(data: &[u8]) -> Result<JpxImage> {
-    let image = Image::new(data, &settings()).map_err(map_error)?;
+/// Decodes a JP2 file or a raw J2K codestream to interleaved 8-bit samples: all of them, or
+/// from the smallest resolution stored that has the columns and rows of `at_least`.
+pub fn decode_jpx(data: &[u8], at_least: Option<(u32, u32)>) -> Result<JpxImage> {
+    let image = Image::new(data, &settings(at_least)).map_err(map_error)?;
     let mut info = info_from(&image, data)?;
     let mut context = DecoderContext::default();
     let decoded = image.decode(&mut context).map_err(map_error)?;

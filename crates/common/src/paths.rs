@@ -529,15 +529,16 @@ impl Output {
             .map_err(|error| GoatError::os_pair(&error, from, &self.path))
     }
 
-    /// Flushes the finished temporary file to disk and gives it its name, noting in `ctx` the
+    /// Gives the finished temporary file its name once its bytes come before the name in the
+    /// order the disk keeps, so a crash leaves the whole file or none. Notes in `ctx` the
     /// warning a receipt carries when that took more than one step.
     pub fn publish(mut self, ctx: &Ctx) -> Result<(), GoatError> {
         // A writer that took the path may have replaced the file the handle names; a file with
         // no name has only the handle.
         let synced = if self.unlinked {
-            self.file.sync_all()
+            order(&self.file)
         } else {
-            fs::File::open(&self.temporary).and_then(|file| file.sync_all())
+            fs::File::open(&self.temporary).and_then(|file| order(&file))
         };
         if let Err(error) = synced {
             return Err(self.fail(&error));
@@ -641,6 +642,26 @@ impl Drop for Output {
             let _ = fs::remove_file(&self.temporary);
         }
     }
+}
+
+/// Makes the disk keep `file`'s bytes before anything written after them. A full flush, which
+/// `sync_all` asks for, also waits for the drive to empty its cache: milliseconds a file, most
+/// of what writing many small ones takes.
+#[cfg(target_os = "macos")]
+fn order(file: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: `file` holds the descriptor open, and F_BARRIERFSYNC takes no argument.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == -1 {
+        // A volume without barriers.
+        return file.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn order(file: &fs::File) -> io::Result<()> {
+    file.sync_all()
 }
 
 /// Publishes `bytes` as a new file at `path` through an [`Output`].

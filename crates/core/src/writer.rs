@@ -391,7 +391,13 @@ impl Document {
             compress: options.compress_streams,
         };
 
-        let mut out = Vec::with_capacity(self.data.len().saturating_add(1024));
+        let streams: usize = plan
+            .objects
+            .iter()
+            .filter_map(|planned| planned.object.as_stream())
+            .map(|stream| stream.raw().len())
+            .sum();
+        let mut out = Vec::with_capacity(streams.saturating_add(1024));
         write_header(&mut out, version);
         let mut entries = BTreeMap::new();
         let mut next = plan.next;

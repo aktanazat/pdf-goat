@@ -12,6 +12,8 @@ use pdf_core::{Document, Matrix, Page, Rect};
 use pdf_interp::{InterpError, Interpreter, RunOptions};
 use pdf_raster::{Pixmap, RasterError};
 
+pub use budget::Budget;
+
 /// How a page is rasterised.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RenderOptions {
@@ -64,13 +66,15 @@ impl From<RasterError> for RenderError {
 }
 
 /// The page as a premultiplied RGBA pixmap at `options.dpi`, crop box and
-/// rotation applied, on white unless `options.alpha`.
+/// rotation applied, on white unless `options.alpha`. `interpreter` keeps what the document's
+/// pages share from one call to the next.
 pub fn render_page(
     doc: &Document,
+    interpreter: &Interpreter,
     page: &Page,
     options: &RenderOptions,
 ) -> Result<Pixmap, RenderError> {
-    render_area(doc, &Interpreter::new(), page, options, None, true).map(|(pixmap, _)| pixmap)
+    render_area(doc, interpreter, page, options, None, true).map(|(pixmap, _)| pixmap)
 }
 
 /// Renders page graphics without painting editable body text. Text clipping
@@ -78,10 +82,11 @@ pub fn render_page(
 /// paint. Use a transparent background to place this behind editable content.
 pub fn render_page_graphics(
     doc: &Document,
+    interpreter: &Interpreter,
     page: &Page,
     options: &RenderOptions,
 ) -> Result<Pixmap, RenderError> {
-    render_area(doc, &Interpreter::new(), page, options, None, false).map(|(pixmap, _)| pixmap)
+    render_area(doc, interpreter, page, options, None, false).map(|(pixmap, _)| pixmap)
 }
 
 /// The page, or its part inside `clip`, with the matrix that maps points on the page as
