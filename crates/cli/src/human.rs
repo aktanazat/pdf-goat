@@ -51,14 +51,14 @@ pub fn render(result: &Map<String, Value>) -> Result<String, GoatError> {
             ));
             out.line(format_args!("out  {}", first(result, "outputs")?));
         }
-        "convert-from-office" => {
+        "convert-from-office" | "office-export" => {
             out.line(format_args!("out  {}", first(result, "outputs")?));
             for warning in list(result, "warnings")? {
                 out.line(format_args!("warn {}", str_value(warning)));
             }
             out.line(format_args!(
-                "engine={}  pages={}",
-                field(result, "engine")?,
+                "format={}  pages={}",
+                field(result, "format")?,
                 field(result, "pages")?
             ));
         }

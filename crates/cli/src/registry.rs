@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use clap::{Arg, ArgAction, Command};
 use goat_common::{Cli, Registry};
 
-use crate::{builtin, office};
+use crate::builtin;
 
 /// Top-level commands in the Python parser's order; `capabilities` and help list them so.
 const ORDER: [&str; 41] = [
@@ -55,10 +55,7 @@ const ORDER: [&str; 41] = [
 /// Each family's help line.
 const FAMILY_HELP: [(&str, &str); 16] = [
     ("transcript", "extract academic transcript data"),
-    (
-        "office",
-        "create, edit, and export with LibreOffice (macOS)",
-    ),
+    ("office", "read, edit, create, and export Office documents"),
     ("form", "form fields"),
     ("annotate", "annotations"),
     ("security", "encryption, signatures, and sanitization"),
@@ -78,7 +75,7 @@ const FAMILY_HELP: [(&str, &str); 16] = [
 /// The composed parser, built once per process.
 static CLI: LazyLock<Cli> = LazyLock::new(|| {
     let mut registry = Registry::new();
-    office::register(&mut registry);
+    pdf_office::register(&mut registry);
     builtin::register(&mut registry);
     pdf_compose::register(&mut registry);
     pdf_sign::register(&mut registry);

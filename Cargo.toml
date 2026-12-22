@@ -28,6 +28,7 @@ pdf-inspect = { path = "crates/inspect" }
 pdf-edit = { path = "crates/edit" }
 pdf-organize = { path = "crates/organize" }
 pdf-forms = { path = "crates/forms" }
+pdf-office = { path = "crates/office" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

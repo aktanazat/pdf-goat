@@ -1773,6 +1773,7 @@ dependencies = [
  "pdf-edit",
  "pdf-forms",
  "pdf-inspect",
+ "pdf-office",
  "pdf-organize",
  "pdf-render",
  "pdf-sign",
@@ -1780,7 +1781,6 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
- "signal-hook",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -1848,6 +1848,22 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation",
  "objc2-vision",
+ "tempfile",
+]
+
+[[package]]
+name = "pdf-office"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "crc32fast",
+ "goat-common",
+ "memchr",
+ "miniz_oxide 0.8.9",
+ "pdf-codec",
+ "pdf-compose",
+ "pdf-host",
+ "serde_json",
  "tempfile",
 ]
 
@@ -2706,16 +2722,6 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
-
-[[package]]
-name = "signal-hook"
-version = "0.3.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
-dependencies = [
- "libc",
- "signal-hook-registry",
-]
 
 [[package]]
 name = "signal-hook-registry"

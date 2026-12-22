@@ -29,15 +29,8 @@ fn usage_errors_are_rejected_before_the_ledger_is_opened() {
         &[],
         &["nope"],
         &["office", "export", "file.docx"],
-        &[
-            "office",
-            "run",
-            "job.py",
-            "--input",
-            "file.docx",
-            "--new",
-            "writer",
-        ],
+        &["office", "edit", "file.docx", "-o", "out.docx"],
+        &["office", "create", "--kind", "odt", "-o", "out.odt"],
         &["jobs", "--limit", "abc"],
     ];
     for args in cases {
@@ -81,30 +74,26 @@ fn a_mistyped_secret_flag_is_neither_echoed_nor_ledgered() {
 }
 
 #[test]
-fn capabilities_exposes_required_and_exclusive_office_inputs() {
+fn capabilities_exposes_required_office_inputs() {
     let home = home();
     let (code, body) = run(home.path(), &["capabilities", "office"]);
     assert_eq!(code, 0);
     let commands = &body["schemas"]["office"]["commands"];
-    let group = &commands["run"]["mutually_exclusive_groups"][0];
-    assert_eq!(group["required"], true);
-    let mut choices: Vec<_> = group["arguments"]
-        .as_array()
-        .expect("exclusive inputs")
-        .iter()
-        .map(|value| value.as_str().expect("argument name"))
-        .collect();
-    choices.sort_unstable();
-    assert_eq!(choices, ["file", "new"]);
-    let mut required: Vec<_> = commands["export"]["arguments"]
-        .as_array()
-        .expect("export arguments")
-        .iter()
-        .filter(|argument| argument["required"] == true)
-        .map(|argument| argument["name"].as_str().expect("argument name"))
-        .collect();
-    required.sort_unstable();
-    assert_eq!(required, ["file", "output"]);
+    let required = |command: &str| {
+        let mut names: Vec<String> = commands[command]["arguments"]
+            .as_array()
+            .expect("arguments")
+            .iter()
+            .filter(|argument| argument["required"] == true)
+            .map(|argument| argument["name"].as_str().expect("argument name").to_owned())
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    assert_eq!(required("export"), ["file", "output"]);
+    assert_eq!(required("edit"), ["file", "ops", "output"]);
+    assert_eq!(required("create"), ["kind", "output"]);
+    assert_eq!(required("read"), ["file"]);
 
     let (code, body) = run(home.path(), &["capabilities", "nope"]);
     assert_eq!(
@@ -114,22 +103,15 @@ fn capabilities_exposes_required_and_exclusive_office_inputs() {
 }
 
 #[test]
-fn office_rejects_a_non_positive_timeout_and_ledgers_the_failure() {
+fn office_failures_are_ledgered_newest_first() {
     let home = home();
-    let script = home.path().join("job.py");
-    std::fs::write(&script, "pass\n").expect("script");
-    let script = script.to_string_lossy().into_owned();
-    for timeout in ["0", "-5"] {
+    let out = home.path().join("out.docx");
+    let out = out.to_string_lossy().into_owned();
+    for ops in ["not json", "[{\"op\": \"explode\"}]"] {
         let (code, body) = run(
             home.path(),
             &[
-                "office",
-                "run",
-                &script,
-                "--new",
-                "writer",
-                "--timeout",
-                timeout,
+                "office", "create", "--kind", "docx", "--ops", ops, "-o", &out,
             ],
         );
         assert_eq!(code, 1);
@@ -138,7 +120,7 @@ fn office_rejects_a_non_positive_timeout_and_ledgers_the_failure() {
     }
     let (code, body) = run(
         home.path(),
-        &["office", "run", "missing.py", "--new", "writer"],
+        &["office", "export", "missing.docx", "-o", "out.pdf"],
     );
     assert_eq!((code, &body["ok"]), (1, &json!(false)));
 
@@ -809,29 +791,32 @@ fn meta_writes_only_a_new_file() {
     );
 }
 
-/// Office jobs need LibreOffice for macOS; where it is missing they cannot run at all.
 #[test]
 fn office_writes_only_a_new_file() {
-    if !Path::new("/Applications/LibreOffice.app/Contents/MacOS/soffice").is_file() {
-        return;
-    }
     let home = home();
-    let script = home.path().join("nothing.py");
-    std::fs::write(&script, "").expect("script");
-    let script = script.to_str().expect("path");
-    let document = home.path().join("document.odt");
-    let made = ["office", "run", script, "--new", "writer", "-o"];
+    let document = home.path().join("document.docx");
+    let ops = r#"[{"op": "insert_paragraph", "text": "A paragraph long enough to need more than one block of output once it is drawn on a page."}]"#;
     let (code, body) = run(
         home.path(),
-        &[&made[..], &[document.to_str().expect("path")]].concat(),
+        &[
+            "office",
+            "create",
+            "--kind",
+            "docx",
+            "--ops",
+            ops,
+            "-o",
+            document.to_str().expect("path"),
+        ],
     );
     assert_eq!(code, 0, "{body}");
     for args in [
-        &["office", "run", script, "--input", "IN", "-o", "OUT.odt"][..],
-        &["office", "export", "IN", "-o", "OUT.pdf"],
+        &["office", "export", "IN", "-o", "OUT.pdf"][..],
+        &["convert", "from-office", "IN", "-o", "OUT.pdf"],
+        &["office", "edit", "IN", "--ops", "[]", "-o", "OUT.docx"],
     ] {
-        // Its own input is refused before LibreOffice starts; so is a name already taken.
-        writes_only_a_new_file(home.path(), &document, args, false);
+        // Its own input is refused; so is a name already taken.
+        writes_only_a_new_file(home.path(), &document, args, true);
         let extension = args
             .last()
             .and_then(|out| out.strip_prefix("OUT"))
@@ -1119,50 +1104,6 @@ fn forty_nested_transparency_groups_render() {
         ],
     );
     assert_eq!(code, 0, "{body}");
-}
-
-#[test]
-fn a_converter_that_writes_much_to_both_streams_finishes() {
-    // A converter writing 256 KiB of messages before its first line of output filled the
-    // pipe of one stream while the other was being read, and waited until it was stopped.
-    let home = home();
-    let tools = home.path().join("tools");
-    std::fs::create_dir(&tools).expect("directory");
-    let converted = two_pages(home.path());
-    let script = tools.join("office2pdf");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nhead -c 262144 /dev/zero | tr '\\0' w >&2\ncp '{}' \"$3\"\necho converted\n",
-            converted.display()
-        ),
-    )
-    .expect("script");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
-    }
-    let document = home.path().join("document.docx");
-    std::fs::write(&document, b"a document").expect("document");
-    let out = home.path().join("converted.pdf");
-    let path = format!(
-        "{}:{}",
-        tools.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let output = Command::new(env!("CARGO_BIN_EXE_pdf-goat"))
-        .args(["--agent", "convert", "from-office"])
-        .arg(&document)
-        .arg("-o")
-        .arg(&out)
-        .env("PDF_GOAT_HOME", home.path())
-        .env("PATH", path)
-        .output()
-        .expect("run pdf-goat");
-    let body: Value = serde_json::from_slice(&output.stdout).expect("JSON on stdout");
-    assert_eq!(body["ok"], true, "{body}");
-    assert_eq!(body["pages"], 2, "{body}");
-    assert_eq!(temporaries(home.path()), Vec::<String>::new());
 }
 
 /// Runs `pdf-goat --agent args...`, waits for a line of its stderr that contains `cue`, sends

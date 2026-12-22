@@ -3,7 +3,6 @@
 
 mod builtin;
 mod human;
-mod office;
 mod registry;
 
 use std::ffi::OsString;

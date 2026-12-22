@@ -650,62 +650,6 @@ pub fn write_new(ctx: &Ctx, path: &Path, access: Access, bytes: &[u8]) -> Result
     output.publish(ctx)
 }
 
-/// Gives the whole of `file`, which may have no name, a new name in `directory` (created,
-/// owner-only, if missing): `{stem}.{token}.{extension}`, `token` sixteen random hex digits.
-/// A clone where the volume clones files, else a copy made a piece at a time; owner-only
-/// either way, and kept: no journal records it, so no later command removes it. Returns the
-/// name.
-pub fn keep_whole(
-    file: &fs::File,
-    directory: &Path,
-    stem: &str,
-    extension: &str,
-) -> io::Result<PathBuf> {
-    use std::hash::{BuildHasher, Hasher};
-    use std::io::Seek;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)?;
-    loop {
-        let token = std::collections::hash_map::RandomState::new()
-            .build_hasher()
-            .finish();
-        let path = directory.join(format!("{stem}.{token:016x}.{extension}"));
-        match clone_new(file, &path) {
-            Ok(()) => {
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-                return Ok(path);
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) if !unsupported(&error) && error.raw_os_error() != Some(libc::EXDEV) => {
-                return Err(error);
-            }
-            Err(_) => {}
-        }
-        let mut copy = match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(copy) => copy,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        };
-        let mut source = file;
-        source.seek(io::SeekFrom::Start(0))?;
-        let copied = io::copy(&mut source, &mut copy).and_then(|_| copy.sync_all());
-        if let Err(error) = copied {
-            let _ = fs::remove_file(&path);
-            return Err(error);
-        }
-        return Ok(path);
-    }
-}
-
 /// Whether the volume holding `directory` clones files, so a file with no name can be given
 /// one whole: APFS.
 #[cfg(target_os = "macos")]

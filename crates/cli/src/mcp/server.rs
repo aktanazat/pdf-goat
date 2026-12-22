@@ -60,8 +60,7 @@ shortened, with the path of a file that holds all of it; so does stderr over \
 {QUOTED_CHARS} characters. A command that writes replaces \
 an existing -o file, except redact, annotate --quad and security encrypt, decrypt and \
 permissions, which refuse one. Those three security commands read passwords from a private \
-pipe that MCP cannot pass, so they fail here. `office run` executes scripts; `setup` \
-downloads models."
+pipe that MCP cannot pass, so they fail here. `setup` downloads models."
     )
 }
 
