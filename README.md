@@ -27,18 +27,11 @@ it does not install packages or build code on first use. Rebuild after pulling
 source changes.
 
 OCR uses Apple's Vision framework and requires macOS. Speech conversion uses
-the macOS speech tools. `convert from-office` needs `office2pdf` on `PATH`; it is
-stopped after 180 seconds without progress, meaning nothing written to its output
-or its messages: a converter that only spins in a loop is stopped, one that keeps
-writing runs as long as it writes. Its messages go to files with no name in the
-state directory, not memory, so one that writes without end is stopped by a full
-disk; the result keeps each distinct `Warning:` line once, and a failure shows the
-last line it wrote. A line longer than the 4,000 characters MCP quotes of stderr
-is named by its length instead, and all the converter wrote to that stream is
-kept, owner-only, in `PDF_GOAT_HOME/converter-output/`, which the result names;
-nothing removes it but you.
-The `office` family uses LibreOffice for macOS, installed with
-`brew install --cask libreoffice` in `/Applications/LibreOffice.app`.
+the macOS speech tools. Office documents need nothing installed: pdf-goat reads,
+edits, creates, and prints them itself on macOS and Linux. Earlier releases
+called LibreOffice for the `office` commands and the `office2pdf` converter for
+`convert from-office`; neither is used now, and `office run`, which ran Python
+scripts inside LibreOffice, is gone.
 Ordinary PDF commands need neither Python, Ghostscript, qpdf, nor Tesseract.
 
 ### Verify a source build
@@ -185,46 +178,44 @@ positions. A large result comes back shortened, with the whole JSON saved to a
 file. [`docs/AGENT_PROTOCOL.md`](docs/AGENT_PROTOCOL.md#mcp-mapping) describes
 the mapping.
 
-## Agent-driven Office editing
+## Office documents
 
-Agents can create, inspect, and edit Writer documents, Calc spreadsheets, and
-Impress slides without opening a window. A trusted Python script gets the
-LibreOffice document model as `document`, plus `desktop`, `uno`, and
-`prop(name, value)` for UNO properties. The script runs inside LibreOffice's
-own Python runtime. The Rust CLI does not supply a Python environment.
+The `office` commands work on Word, Excel, and PowerPoint files without an
+office suite, a converter, or a window:
 
-For example, save this as `edit.py` to replace text in a Writer document:
-
-```python
-replacement = document.createReplaceDescriptor()
-replacement.SearchString = "Draft"
-replacement.ReplaceString = "Reviewed"
-print(document.replaceAll(replacement))
-```
+- `office export FILE -o OUT.pdf` prints a .docx, .xlsx, .pptx, .odt, .ods,
+  .odp, or .rtf file to PDF, as Office prints it: page setup, headers and
+  footers, notes, fields, tables, pictures, shapes, charts, conditional formats,
+  print areas and titles. `convert from-office FILE` does the same and writes
+  beside the input when `-o` is left out. The result's `warnings` lists what the
+  PDF leaves out, such as a chart kind that is not drawn.
+- `office read FILE [--select PART]` prints the document as JSON: Word blocks,
+  runs, tables, headers, notes, and comments; sheets with values, formulas, and
+  formats; slides with shapes and speaker notes. Every part carries the address
+  edits use.
+- `office edit FILE --ops JSON -o OUT` applies a list of operations to a .docx,
+  .xlsx, or .pptx: replace text across runs, insert paragraphs, tables, pictures,
+  and page breaks, format, set headers and footers; set cells, ranges, formats,
+  merges, and sizes, insert and delete rows and columns with every reference
+  moved, add, rename, and delete sheets; add, duplicate, move, and delete slides,
+  set placeholder text, add text boxes, pictures, and tables, write speaker notes.
+- `office create --kind docx|xlsx|pptx --ops JSON -o OUT` builds a new document
+  from the same operations.
 
 ```bash
-pdf-goat --agent capabilities office
-pdf-goat --agent office run edit.py --input report.docx -o reviewed.docx
-pdf-goat --agent office export reviewed.docx -o reviewed.pdf
-pdf-goat --agent office run create.py --new calc -o budget.xlsx
+pdf-goat --agent office create --kind xlsx --ops '[{"op": "set_range", "start": "A1", "values": [["Rent", 1200], ["Power", 250]]}, {"op": "set", "cell": "B3", "formula": "SUM(B1:B2)"}]' -o budget.xlsx
+pdf-goat --agent office edit budget.xlsx --ops '[{"op": "set", "cell": "B2", "value": 300}]' -o budget-2.xlsx
+pdf-goat --agent office read budget-2.xlsx --select 'Sheet1!B3'
+pdf-goat --agent office export budget-2.xlsx -o budget.pdf
 ```
 
-Use `--new writer`, `--new calc`, or `--new impress` to create a document.
-Omit `-o` when a script only inspects a file; its printed output is returned
-in the JSON `stdout` field. To recalculate formulas after editing Calc cells,
-the script can call `document.calculateAll()`.
-
-Writer saves DOCX, ODT, or PDF; Calc saves XLSX, ODS, or PDF; Impress saves
-PPTX, ODP, or PDF. Each job uses a private input copy and a temporary office
-profile. The command refuses an output that aliases its input or script.
-The destination is replaced only after the job succeeds. A timeout or command
-cancellation stops the job's office processes. `--timeout` defaults to 120 seconds.
-
-Only run scripts you trust: this is ordinary local Python, not a sandbox.
-Embedded document macros and automatic link updates are disabled on load;
-the supplied script still has your file and network access. Office format
-round-trips can change layout or unsupported features. Inspect the exported
-PDF before replacing an original. The native PDF viewer does not edit Office files.
+[`.agents/skills/pdf/references/office.md`](.agents/skills/pdf/references/office.md)
+lists every operation and its fields. Every operation is checked before the
+file is written; one that fails writes nothing and names itself. Parts no
+operation changes are copied byte for byte. Changing a cell recalculates the
+formulas that depend on it; a formula pdf-goat cannot evaluate loses its stored
+value, the workbook is marked to recalculate on opening, and `warnings` names
+the cells. OpenDocument and RTF files are exported and read, not edited.
 
 ## Output and verification
 

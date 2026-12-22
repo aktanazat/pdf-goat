@@ -238,10 +238,7 @@ running at that moment, such as the pages `render` writes at once. The next
 command, whatever it is, removes what a run killed outright left: its temporary
 files, whose random names no other file has, and an empty file holding a
 destination's name while it is still empty, so the same command can run again.
-The `office` jobs' working directory (a copy of the input, LibreOffice's profile
-and log) and the directory LibreOffice writes the output into are recorded the
-same way and removed whole. `convert audio` passes the text to `say` through a
-pipe, so no file holds it.
+`convert audio` passes the text to `say` through a pipe, so no file holds it.
 Names, not inodes, identify the files, because exFAT gives a file a new inode when
 it is written. A journal an earlier version wrote names files by device and inode;
 such a file is removed only while it is still that file. Nothing else is ever
@@ -296,33 +293,44 @@ before a new destination is created. Decryption likewise reopens without encrypt
 The ordinary MCP `run` adapter does not provide a private credential descriptor;
 callers must use an existing host-owned private pipe, not put passwords in MCP args.
 
-### Standalone Office commands
+### Office commands
 
-`office run SCRIPT --input FILE [-o OUTPUT]` runs a trusted local Python script
-against a private copy. `--new writer|calc|impress` replaces `--input` when
-creating a document. Without `-o`, the document is loaded read-only and the
-command does not save it. The script receives `document`, `desktop`, `uno`,
-and `prop(name, value)`; its own file runs as `__main__`.
+pdf-goat reads, edits, creates, and prints Office documents in its own process
+on macOS and Linux; nothing else is installed or started.
 
-`office export FILE -o OUTPUT` saves through LibreOffice without an agent script.
-Both commands return `verb`, `inputs`, `outputs`, `stdout`, `stderr`, and
-`ok` in the normal standalone envelope. Script exceptions and timeout failures
-use the normal error envelope and a nonzero exit status. The default timeout
-is 120 seconds. `capabilities office` discloses both argument schemas.
+`office export FILE -o OUTPUT` prints a .docx, .xlsx, .pptx, .odt, .ods, .odp,
+or .rtf file to PDF and returns `format` (the input's kind), `pages`, and
+`warnings`, the things the PDF leaves out (a chart kind it does not draw, an
+embedded object without a preview picture); an empty list means everything was
+drawn. `convert from-office FILE [-o OUTPUT]` is the same export, writing
+`FILE.pdf` beside the input when `-o` is left out.
 
-Outputs are DOCX/ODT/PDF for Writer, XLSX/ODS/PDF for Calc, and PPTX/ODP/PDF
-for Impress. Output aliases of the input or script, including hard links, are
-rejected. Each output is staged in a unique directory beside its destination
-and renamed only after LibreOffice exits successfully. A failed job leaves an
-existing destination unchanged. The input snapshot and temporary profile are
-deleted when the job ends.
+`office read FILE [--select PART]` returns `format` and `document`: Word
+blocks with runs, tables, sections, headers, footers, notes, comments, and
+styles; sheets with cells (value, displayed text, formula, format), merges,
+column widths, and print settings; slides with shapes, text, tables, pictures,
+and notes. Every part carries the address `office edit` takes (`at`, a cell
+reference, a slide number). `--select` returns one part: `body/N`,
+`body/N..M`, a header, note, or comment name, `sections`, `comments`, or
+`styles`; `SHEET` or `SHEET!A1:D20`; `slideN` or `slideN..M`.
 
-This macOS-only family is standalone, not a live-session command or a sandbox.
-Scripts have the caller's file and network access. Document macros and link
-updates are disabled during load; that does not restrict the supplied script.
-LibreOffice's document model is the editing API, including explicit formula
-recalculation through `document.calculateAll()`. Exported PDFs use the existing
-`text`, `search`, and `render` commands for independent inspection.
+`office edit FILE --ops OPS -o OUTPUT` applies a list of operations to a
+.docx, .xlsx, or .pptx; `office create --kind docx|xlsx|pptx --ops OPS -o
+OUTPUT` applies them to an empty document. `OPS` is a JSON list of objects
+with an `op` name and its fields, `@FILE`, or `-` for standard input. Both
+return `format`, `operations` (the count applied), and `warnings`. An unknown
+operation or field, a missing field, or an address the document lacks fails
+the command naming the operation and writes nothing. Parts no operation
+changes are copied byte for byte. After Excel edits every formula that
+depends on a changed cell is recalculated; a formula that cannot be evaluated
+loses its stored value, the workbook is marked to recalculate when opened, and
+`warnings` names the cells. The operations are listed in
+`.agents/skills/pdf/references/office.md`. OpenDocument and RTF inputs are
+refused by `office edit`.
+
+Earlier releases ran `office run` (Python scripts inside LibreOffice),
+`office export` through LibreOffice, and `convert from-office` through the
+`office2pdf` converter. `office run` is gone; the other two are native.
 
 ### Rectangle coordinates
 
@@ -338,7 +346,7 @@ Every `rect` a result carries is `[x0, y0, x1, y1]` in points on the page's crop
 
 `get images` preserves stored compression where possible: `.jpg` for DCT, `.jp2` for JPX, `.tif` for CCITT, `.tiff` for CMYK rasters, and `.png` otherwise. A stencil mask is written with the PDF's sample values, not its painted appearance. Other supported streams are decoded and re-encoded by the native codecs; an unsupported encoding returns an error.
 
-Every command that writes a file writes it the same way: through a new `.pdf-goat.PID.TOKEN.part` file beside the destination, recorded in the same journal, then given the destination's name only if nothing has it. An existing destination is refused, the command's own input among them, so no command writes over its input or another file. `convert audio`'s temporary file ends in the destination's extension (`.pdf-goat.PID.TOKEN.part.aiff`), because `say` picks the format from the name it writes; `convert from-office` has `office2pdf` write into its temporary file, and the `office` jobs copy LibreOffice's file whole into theirs. A command that writes several files into a directory (`split`, `render`, `get images`, `get attachments`, `compare visual`, `convert tables`) refuses a file there that has a name it writes. A failed run leaves neither file; one killed outright leaves the temporary file for the next command to remove.
+Every command that writes a file writes it the same way: through a new `.pdf-goat.PID.TOKEN.part` file beside the destination, recorded in the same journal, then given the destination's name only if nothing has it. An existing destination is refused, the command's own input among them, so no command writes over its input or another file. `convert audio`'s temporary file ends in the destination's extension (`.pdf-goat.PID.TOKEN.part.aiff`), because `say` picks the format from the name it writes. A command that writes several files into a directory (`split`, `render`, `get images`, `get attachments`, `compare visual`, `convert tables`) refuses a file there that has a name it writes. A failed run leaves neither file; one killed outright leaves the temporary file for the next command to remove.
 
 `reorder --order` accepts a full permutation or a partial, ordered subset of a document's pages. Named pages come first, in the requested order; every page the caller does not name follows once, in its original relative order. A full permutation keeps its existing result: the output page order is exactly `--order`. `--order` may not name a page outside the range 1 to the document's page count, may not name the same page twice, and must name at least one page: an empty list is an error rather than a copy of the input. The empty list is an error in `reorder` alone. `delete --pages ""` writes a resaved file with every page kept, and `extract --pages ""` writes a page-less file that most readers refuse. A repeated page also means something different in those two verbs, and neither rejects it: `delete --pages 2,2` drops page 2 once, and `extract --pages 1,1` writes page 1 twice. A page list part whose number cannot be read, such as `x` or `2-`, fails with that part quoted.
 
@@ -733,7 +741,7 @@ Worker-produced text first returns as a file-backed artifact with a digest and s
 | `run` | `command`, `args?` | the words of `command`, then `args`, one token per item | destructive, not idempotent, open world |
 | `render` | `file`, `page?` (1), `dpi?` (96), `clip?`, `marks?` | `render FILE --pages PAGE --dpi DPI [--clip=CLIP] [--mark=MARK]... -o SESSION/render-N` | read-only, idempotent, closed world |
 
-`run` is destructive because `office run` executes scripts, and open world because results carry timestamps and `setup` downloads. `clip` and each of `marks` are `"x0,y0,x1,y1"` strings or `[x0, y0, x1, y1]` arrays, so a `search` `rect` or an edit's `bbox` passes as given, in the frames given under [Rectangle coordinates](#rectangle-coordinates).
+`run` is destructive because the commands it runs write and replace files, and open world because results carry timestamps and `setup` downloads. `clip` and each of `marks` are `"x0,y0,x1,y1"` strings or `[x0, y0, x1, y1]` arrays, so a `search` `rect` or an edit's `bbox` passes as given, in the frames given under [Rectangle coordinates](#rectangle-coordinates).
 
 The resource `pdf-goat://capabilities` and the template `pdf-goat://capabilities/{selector}` return the same JSON as the `capabilities` tool, typed `application/json`. A selector `pdf-goat` rejects returns a resource-not-found error carrying its message.
 

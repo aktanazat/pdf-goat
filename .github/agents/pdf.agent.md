@@ -26,9 +26,10 @@ page and rectangle, and what you checked. Report signature results
 (`pades_level`, `chain_trusted`, `trust_error`, `revocation`) exactly as
 `security verify` returns them.
 
-This environment is Linux. `convert ocr`, `convert audio`, `convert
-from-office`, and the `office` commands fail here: say so instead of working
-around them. `security verify` trusts only certificates given with `--trust`.
+This environment is Linux. `convert ocr` and `convert audio` fail here: say so
+instead of working around them. The `office` commands and `convert from-office`
+work here; fonts Office documents name that are not installed are replaced by
+like faces. `security verify` trusts only certificates given with `--trust`.
 
 Use only pdf-goat to read or write PDF bytes. If it cannot do a step, stop and
 name the missing capability.

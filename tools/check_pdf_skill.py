@@ -39,9 +39,8 @@ Signing uses a throwaway root and signer made with the openssl CLI in the work d
 The password recipes read $PW_ITEM, a login keychain item this script adds with a
 synthetic password and deletes when it ends.
 A command that needs something this machine lacks (macOS for OCR and its fonts, say,
-office2pdf, LibreOffice, openssl, the security command, the meaning model, the network,
-pdf-goat-mcp) is listed as not run with the reason, and so is every command that reads
-its output.
+openssl, the security command, the meaning model, the network, pdf-goat-mcp) is listed
+as not run with the reason, and so is every command that reads its output.
 Exit status 0 means nothing failed. Python standard library only; every PDF is made
 and read by pdf-goat.
 """
@@ -77,7 +76,6 @@ DOCS = [
     "references/document-properties.md",
     "references/office.md",
 ]
-SOFFICE = "/Applications/LibreOffice.app/Contents/MacOS/soffice"
 P12_PASSWORD = "skill-check-pass"
 MCP_TIMEOUT = 600
 
@@ -245,7 +243,7 @@ OCR_REPAIRED = r"^macOS had compiled part of the text recognizer wrongly, .* so 
 # MCP results carry "_content", the content item types of the reply.
 EXPECT = {
     "SKILL": [
-        (r"capabilities$", [("command_count", "=", 106), ("families", "len", 16),
+        (r"capabilities$", [("command_count", "=", 108), ("families", "len", 16),
                             ("commands", "len", 25)]),
         (r"capabilities edit$", [("schemas", "set", None)]),
         (r'info "\$IN"$', [("pages", "=", 1)]),
@@ -460,9 +458,15 @@ EXPECT = {
                              ("@file:outputs.0", "has", "Item,Amount"),
                              ("@file:outputs.0", "has", "Power,250")]),
         (r"convert audio", [("chars", "set", None), ("duration_sec", "set", None)]),
-        (r"convert from-office", [("engine", "=", "office2pdf"), ("warnings", "=", [])]),
-        (r"office run", [("stdout", "has", "41")]),
-        (r'text "\$W/letter.pdf"', [("pages.0.text", "has", "Board minutes 2026-09-30. Motion carried.")]),
+        (r"convert from-office", [("format", "=", "docx"), ("pages", "set", None)]),
+        (r"office create --kind docx", [("format", "=", "docx"), ("operations", "=", 2),
+                                        ("warnings", "=", [])]),
+        (r'office read "\$W/letter-final.docx"', [("document.body.0.text", "=", "Motion carried 5 to 2.")]),
+        (r'text "\$W/letter.pdf"', [("pages.0.text", "has", "Board minutes 2026-09-30\nMotion carried 5 to 2.")]),
+        (r'office read "\$W/budget-2.xlsx"', [("document.sheets.0.cells.0.value", "=", 1500),
+                                              ("document.sheets.0.cells.0.text", "=", "$1,500.00")]),
+        (r'office export "\$W/deck.pptx"', [("format", "=", "pptx"), ("pages", "=", 2),
+                                           ("warnings", "=", ["speaker notes are not drawn; the slides print without them"])]),
     ],
 }
 
@@ -627,10 +631,6 @@ def unavailable(network, identity, models_dir, models_ok):
         reasons["Snell Roundhand"] = "the font ships with macOS"
     if not shutil.which("say"):
         reasons["convert audio"] = "convert audio needs macOS say on PATH"
-    if not shutil.which("office2pdf"):
-        reasons["convert from-office"] = "office2pdf is not on PATH"
-    if not os.path.exists(SOFFICE):
-        reasons["office run"] = reasons["office export"] = "LibreOffice is not in /Applications"
     if identity is None:
         reasons["$P12"] = reasons["$CA"] = "openssl is not on PATH, so there is no signing identity"
     if not models_ok:

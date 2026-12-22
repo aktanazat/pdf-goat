@@ -1,6 +1,6 @@
 ---
 name: pdf
-description: "PDF jobs with pdf-goat (CLI `pdf-goat --agent ...` or MCP capabilities/run/render): read, search, cite page+rect; fill forms; sign paper forms; certificate-sign (PKCS#12, timestamp, LTV, certify) and verify; redact; OCR to PDF/A; compare; organize pages; create from Markdown/HTML/images; metadata, bookmarks, links, attachments, accessibility, encryption, size; Office conversion."
+description: "PDF jobs with pdf-goat (CLI `pdf-goat --agent ...` or MCP capabilities/run/render): read, search, cite page+rect; fill forms; sign paper forms; certificate-sign (PKCS#12, timestamp, LTV, certify) and verify; redact; OCR to PDF/A; compare; organize pages; create from Markdown/HTML/images; metadata, bookmarks, links, attachments, accessibility, encryption, size; Office conversion; read, edit, create, and print Word, Excel, PowerPoint (also OpenDocument and RTF to PDF)."
 hide: true
 ---
 
@@ -60,10 +60,10 @@ F is a PDF, R a page range, `…` a rect `x0,y0,x1,y1`. Every command that write
 - Sign: `security sign F [--p12 FILE --password-env VAR --pss --field N --page N --rect … --appearance-text T --appearance-image IMG --name N --reason T --tsa URL --ltv --timeout N --certify 1|2|3]` · `security verify F [--trust PEM --online --timeout N]`
 - Properties: `meta get F` · `meta set F --set key=value` · `meta strip F` · `bookmarks set F --data JSON` · `bookmarks clear F` · `links add F --page N --rect … (--uri URL | --goto N)` · `links remove F [--pages R --external-only]` · `attach F FILE` · `detach F (--name N | --all)` · `accessibility check F` · `accessibility set F [--title T --lang L]`
 - Create: `from-md FILE [--css CSS]` · `from-html FILE` · `from-images IMAGES…`
-- Convert: `convert ocr F [--force]` · `convert pdfa F` · `convert html F` · `convert tables F` · `convert docx F` · `convert xlsx F` · `convert pptx F [--dpi N]` · `convert audio F [--voice V]` · `convert from-office DOCX|XLSX|PPTX`
+- Convert: `convert ocr F [--force]` · `convert pdfa F` · `convert html F` · `convert tables F` · `convert docx F` · `convert xlsx F` · `convert pptx F [--dpi N]` · `convert audio F [--voice V]` · `convert from-office DOCX|XLSX|PPTX|ODT|ODS|ODP|RTF`
 - Compare: `compare text F OTHERS… [--context N --max-lines N --mask RE]` · `compare visual F OTHER [--dpi N]` · `compare structure F OTHER`
 - Size: `optimize reduce F [--preset screen|ebook|printer|prepress]` · `compress F [--level /screen|/ebook|/printer|/prepress]` · `repair F`
-- Office: `office run SCRIPT [--input FILE | --new writer|calc|impress] [--timeout N]` · `office export FILE [--timeout N]`
+- Office: `office export FILE -o PDF` · `office read FILE [--select PART]` · `office edit FILE --ops JSON|@FILE|- -o OUT` · `office create --kind docx|xlsx|pptx --ops JSON -o OUT`
 - Tooling: `capabilities [SELECTOR]` · `jobs [--limit N]` · `setup status` · `setup meaning [--force]`
 
 ## Verify before you report
@@ -93,7 +93,8 @@ Locate the target (`search`, `get text-blocks`, `form list`, `inspect`), render 
 - `security sanitize` keeps title and author: also `meta strip`.
 - `redact --find` needs text: OCR scans first, or use `--region`. `convert tables` finds ruled tables only.
 - Encrypted input: `info`, `text`, `inspect` fail until `security decrypt`; `preflight` reports `needs_password`.
-- Helpers: `convert from-office` needs `office2pdf`; `office run`/`export` need LibreOffice in /Applications; `convert audio` uses `say`; `search --meaning` needs `setup meaning` once; `convert ocr` needs macOS.
+- Office: `office edit` changes .docx, .xlsx, .pptx only; OpenDocument and RTF are exported and read. Check `warnings` after `office export`: it names what the PDF leaves out.
+- Helpers: `convert audio` uses `say`; `search --meaning` needs `setup meaning` once; `convert ocr` needs macOS.
 
 ## References
 
@@ -107,4 +108,4 @@ Locate the target (`search`, `get text-blocks`, `form list`, `inspect`), render 
 - `references/organize-pages.md`: merge, split, reorder, rotate, impose, stamp, number
 - `references/create-pdfs.md`: Markdown, HTML, images to PDF
 - `references/document-properties.md`: metadata, outline, links, attachments, accessibility, encryption, size
-- `references/office.md`: Word, Excel, PowerPoint, LibreOffice scripts
+- `references/office.md`: Word, Excel, PowerPoint: convert, export, read, edit, create

@@ -58,8 +58,8 @@ Copilot sessions started from the repository's Agents tab first run
 [`copilot-setup-steps.yml`](.github/workflows/copilot-setup-steps.yml), which
 installs `pdf-goat` and `pdf-goat-mcp` on PATH. Choose the
 [`pdf` agent](.github/agents/pdf.agent.md) for PDF work: it adds the MCP
-tools. Those sessions run on Linux, where `convert ocr`, `convert audio`, and
-the `office` commands are unavailable.
+tools. Those sessions run on Linux, where `convert ocr` and `convert audio` are
+unavailable.
 
 Use PDFGoat.app for visual review. Do not automate the app when the CLI exposes
 the operation.

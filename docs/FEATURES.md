@@ -151,15 +151,16 @@ Apple PDFKit supports text, button, and choice widgets. Full Acrobat form parity
 | Images to PDF | Native | 3 | Produces explicit page sizes and orientation |
 | PDF to HTML | Extended | 6 | States whether output targets visual fidelity or semantic structure |
 | PDF to Word, Excel, and PowerPoint | Extended | 6 | Uses the existing local transformer and reports fidelity limits |
-| Office documents to PDF | Extended | 6 | Remains an explicit cold job and does not add an office suite to the app |
+| Office documents to PDF | Extended | 6 | Prints Word, Excel, PowerPoint, OpenDocument, and RTF files natively, naming what the PDF leaves out; does not add an office suite to the app |
 | PDF/A conversion and validation | Extended | 5 | Uses an explicit target conformance level and reports an independent validation result |
 | Audio export | Extended | 4 | Uses system speech and saves page-linked narration metadata |
 | Scanner and Continuity Camera import | Native | 5 | Uses system capture and inserts reviewed pages into the working copy |
 
-The standalone macOS `office` commands already let a trusted agent script
-create and edit Writer, Calc, and Impress files, preserve the source, and
-export Office formats or PDF. This is separate from the native app milestones
-and does not add an interactive office suite to the app.
+The standalone `office` commands already read, edit, create, and print Word,
+Excel, and PowerPoint files in pdf-goat's own process on macOS and Linux, with
+documented operations, formula recalculation, and untouched parts copied byte
+for byte; they also print OpenDocument and RTF files. This is separate from the
+native app milestones and does not add an interactive office suite to the app.
 
 ## Security, quality, and standards
 

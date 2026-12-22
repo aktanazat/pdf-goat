@@ -111,18 +111,19 @@ metadata instead of base64 data.
 
 The MCP adapter is a thin local adapter over the native `pdf-goat` CLI. It does not contain PDF logic. It exposes a small set of workflow tools and discloses detailed command schemas on demand. This avoids loading dozens of feature-specific tool descriptions into every agent turn.
 
-### Standalone Office jobs (current)
+### Office documents (current)
 
-The macOS `office` family runs one headless LibreOffice process per command.
-The CLI owns the process group, timeout, input snapshot, temporary
-profile, and atomic output replacement. LibreOffice loads a private Python
-macro from that profile; the macro opens the snapshot, runs the explicitly
-supplied script, exports a new file, and closes the document. No listener,
-shared profile, or persistent service is used.
-
-This standalone scripting command has the caller's file and network access.
-It is not the restricted app-integrated worker described below and must not
-be dispatched as one. The native PDF viewer is unchanged.
+The `office` family (`export`, `read`, `edit`, `create`) and `convert
+from-office` are Rust code in `crates/office`, run in the CLI's own process on
+macOS and Linux; no office suite, converter, or child process is involved.
+Packages are read from memory with every member size and XML depth checked
+against the memory the machine has. OpenDocument and RTF files are converted in
+memory to Office Open XML and drawn by the same renderers. Word, Excel, and
+PowerPoint pages are laid out by the compose engine (`crates/compose`), which
+also prints HTML and Markdown. Edits change an in-memory copy, copy untouched
+parts byte for byte, recalculate formulas, and write through the usual atomic
+output path; a failed operation writes nothing. Earlier releases ran LibreOffice
+and the `office2pdf` converter as child processes; both are gone.
 
 ### Existing Rust transformer
 
