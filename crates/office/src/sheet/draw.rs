@@ -1856,15 +1856,7 @@ fn paint_cell(
             && let Value::Number(n) = cell.value
         {
             for decimals in (0..10).rev() {
-                let candidate = format!("{:.*}", decimals, n);
-                let candidate = if candidate.contains('.') {
-                    candidate
-                        .trim_end_matches('0')
-                        .trim_end_matches('.')
-                        .to_owned()
-                } else {
-                    candidate
-                };
+                let candidate = numfmt::trimmed(n, decimals);
                 let attempt = printer.laid(composer, &style, &candidate, None);
                 if attempt.width <= placed.w - 2.0 * PAD
                     && candidate

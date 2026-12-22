@@ -48,7 +48,9 @@ pub fn column_name(col: u32) -> String {
     String::from_utf8(name).unwrap_or_default()
 }
 
-/// `"AB12"` as (column, row) from 0; `$` marks are ignored.
+/// `"AB12"` as (column, row) from 0; `$` marks are ignored. Only cells on a sheet's
+/// 16,384 columns (to XFD) and 1,048,576 rows are cells: `Price1` and `Sales2024` are
+/// names.
 pub fn parse_ref(text: &str) -> Option<(u32, u32)> {
     let text = text.trim().replace('$', "");
     let split = text.find(|c: char| c.is_ascii_digit())?;
@@ -63,7 +65,7 @@ pub fn parse_ref(text: &str) -> Option<(u32, u32)> {
             .checked_add(u32::from(ch.to_ascii_uppercase() as u8 - b'A') + 1)?;
     }
     let row: u32 = digits.parse().ok()?;
-    if row == 0 || col == 0 {
+    if row == 0 || col == 0 || row > 1_048_576 || col > 16_384 {
         return None;
     }
     Some((col - 1, row - 1))

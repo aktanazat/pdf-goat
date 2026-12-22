@@ -47,12 +47,16 @@ fn is_cell_ref(text: &str) -> bool {
 
 fn is_row_ref(text: &str) -> bool {
     let t = text.trim_start_matches('$');
-    !t.is_empty() && t.chars().all(|c| c.is_ascii_digit())
+    !t.is_empty()
+        && t.chars().all(|c| c.is_ascii_digit())
+        && crate::sheet::cells::parse_ref(&format!("A{t}")).is_some()
 }
 
 fn is_col_ref(text: &str) -> bool {
     let t = text.trim_start_matches('$');
-    !t.is_empty() && t.len() <= 3 && t.chars().all(|c| c.is_ascii_alphabetic())
+    !t.is_empty()
+        && t.chars().all(|c| c.is_ascii_alphabetic())
+        && crate::sheet::cells::parse_ref(&format!("{t}1")).is_some()
 }
 
 /// Whether `text` (without a sheet prefix) is a reference: a cell, a range of cells, or a
@@ -103,12 +107,19 @@ pub fn tokenize(formula: &str) -> Vec<Token> {
             }
             '#' => {
                 let rest: String = chars[index..].iter().collect();
-                let found = ERRORS
-                    .iter()
-                    .find(|e| rest.to_ascii_uppercase().starts_with(*e));
-                let text = found.map_or_else(|| "#REF!".to_owned(), |e| (*e).to_owned());
-                index += found.map_or(1, |e| e.chars().count());
-                tokens.push(Token::Error(text));
+                let upper = rest.to_ascii_uppercase();
+                match ERRORS.iter().find(|e| upper.starts_with(*e)) {
+                    Some(error) => {
+                        index += error.chars().count();
+                        tokens.push(Token::Error((*error).to_owned()));
+                    }
+                    None => {
+                        // A spill mark (`A1#`) or other `#` this reader does not know:
+                        // kept as written.
+                        index += 1;
+                        tokens.push(Token::Operator("#".into()));
+                    }
+                }
             }
             '(' => {
                 tokens.push(Token::Open);
@@ -225,11 +236,34 @@ pub fn tokenize(formula: &str) -> Vec<Token> {
                 let start = index;
                 while index < chars.len()
                     && (chars[index].is_alphanumeric()
-                        || matches!(
-                            chars[index],
-                            '_' | '.' | '$' | '!' | ':' | '\\' | '?' | '[' | ']'
-                        ))
+                        || matches!(chars[index], '_' | '.' | '$' | '!' | ':' | '\\' | '?' | '['))
                 {
+                    // A bracketed part (a table's columns, `[#This Row]`, or another
+                    // workbook's number) is one piece of the word, to its matching `]`;
+                    // `'` escapes the character after it.
+                    if chars[index] == '[' {
+                        let mut depth = 0usize;
+                        while index < chars.len() {
+                            match chars[index] {
+                                '\'' => {
+                                    index += 2;
+                                    continue;
+                                }
+                                '[' => depth += 1,
+                                ']' => {
+                                    depth = depth.saturating_sub(1);
+                                    if depth == 0 {
+                                        index += 1;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            index += 1;
+                        }
+                        index = index.min(chars.len());
+                        continue;
+                    }
                     // A colon ends the word unless a reference continues after it.
                     if chars[index] == ':' {
                         let mut end = index + 1;
@@ -392,6 +426,33 @@ mod tests {
         assert_eq!(shift("A1", -1, 0), "#REF!");
         assert_eq!(shift("SUM(B:B)", 1, 0), "SUM(C:C)");
         assert_eq!(shift("SUM(2:3)", 0, 1), "SUM(3:4)");
+    }
+
+    #[test]
+    fn names_past_the_last_column_or_row_are_not_cells() {
+        let tokens = tokenize("=A2*Price1+Sales2024+XFD1048576+XFE1+A1048577");
+        assert!(tokens.contains(&Token::Name("Price1".into())));
+        assert!(tokens.contains(&Token::Name("Sales2024".into())));
+        assert!(tokens.contains(&Token::Reference("XFD1048576".into())));
+        assert!(tokens.contains(&Token::Name("XFE1".into())));
+        assert!(tokens.contains(&Token::Name("A1048577".into())));
+        assert_eq!(shift("A2*Price1", 0, 1), "A3*Price1");
+    }
+
+    #[test]
+    fn table_references_and_spill_marks_survive_unchanged() {
+        for formula in [
+            "SUM(Table1[[#This Row],[Amount]])",
+            "Table1[@[Unit Price]]*2",
+            "SUM(Table1[[#Headers],[#Data],[a'[b'] ]])",
+            "[1]Sheet1!A1+A1#",
+        ] {
+            assert_eq!(render(&tokenize(formula)), formula);
+        }
+        assert_eq!(
+            shift("Table1[[#This Row],[Amount]]+A1", 0, 1),
+            "Table1[[#This Row],[Amount]]+A2"
+        );
     }
 
     #[test]

@@ -348,12 +348,12 @@ impl<'a, 'p> Formats<'a, 'p> {
                     }
                 };
                 let a = operand(0)?;
-                let order = |x: &V| compare(&v, x);
+                let order = |x: &V| eval::compare(&v, x);
                 use std::cmp::Ordering::*;
                 match rule.operator.as_deref().unwrap_or("equal") {
                     "between" => {
                         let b = operand(1)?;
-                        let (low, high) = if compare(&a, &b) == Greater {
+                        let (low, high) = if eval::compare(&a, &b) == Greater {
                             (b, a)
                         } else {
                             (a, b)
@@ -362,7 +362,7 @@ impl<'a, 'p> Formats<'a, 'p> {
                     }
                     "notBetween" => {
                         let b = operand(1)?;
-                        let (low, high) = if compare(&a, &b) == Greater {
+                        let (low, high) = if eval::compare(&a, &b) == Greater {
                             (b, a)
                         } else {
                             (a, b)
@@ -467,20 +467,6 @@ impl<'a, 'p> Formats<'a, 'p> {
             "colorScale" | "dataBar" | "iconSet" => matches!(value, Value::Number(_)),
             other => return Err(Unsupported(format!("the rule type {other}"))),
         })
-    }
-}
-
-fn compare(a: &V, b: &V) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    match (a, b) {
-        (V::Num(x), V::Num(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
-        (V::Text(x), V::Text(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
-        (V::Num(_), V::Text(_)) => Ordering::Less,
-        (V::Text(_), V::Num(_)) => Ordering::Greater,
-        (V::Bool(x), V::Bool(y)) => x.cmp(y),
-        (V::Blank, V::Num(y)) => 0.0f64.partial_cmp(y).unwrap_or(Ordering::Equal),
-        (V::Num(x), V::Blank) => x.partial_cmp(&0.0).unwrap_or(Ordering::Equal),
-        _ => Ordering::Equal,
     }
 }
 

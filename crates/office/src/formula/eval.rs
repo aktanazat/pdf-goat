@@ -7,6 +7,7 @@
 use std::rc::Rc;
 
 use super::{Token, tokenize};
+use crate::numfmt::{Rounding, fifteen};
 use crate::sheet::cells::parse_range;
 
 /// A value a formula computes.
@@ -17,12 +18,72 @@ pub enum V {
     Text(Rc<str>),
     Bool(bool),
     Err(&'static str),
-    Array(Rc<Vec<Vec<V>>>),
+    Array(Rc<Table>),
 }
 
 impl V {
     fn text(s: impl Into<Rc<str>>) -> V {
         V::Text(s.into())
+    }
+
+    fn array(rows: Vec<Vec<V>>) -> V {
+        V::Array(Rc::new(Table::full(rows)))
+    }
+}
+
+/// The values of a rectangle `rows` by `cols`: those stored at its top left, and blank
+/// cells past them, which take no memory (a range keeps its declared size past the
+/// sheet's data).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Table {
+    pub rows: usize,
+    pub cols: usize,
+    data: Vec<Vec<V>>,
+}
+
+impl Table {
+    fn full(data: Vec<Vec<V>>) -> Table {
+        Table {
+            rows: data.len(),
+            cols: data.iter().map(Vec::len).max().unwrap_or(0),
+            data,
+        }
+    }
+
+    /// The value at row `r`, column `c` (from 0).
+    pub fn get(&self, r: usize, c: usize) -> V {
+        self.data
+            .get(r)
+            .and_then(|row| row.get(c))
+            .cloned()
+            .unwrap_or(V::Blank)
+    }
+
+    /// The stored values, row by row, with their positions.
+    fn stored(&self) -> impl Iterator<Item = (usize, usize, &V)> {
+        self.data
+            .iter()
+            .enumerate()
+            .flat_map(|(r, row)| row.iter().enumerate().map(move |(c, v)| (r, c, v)))
+    }
+
+    /// The rows and columns that hold stored values.
+    fn stored_size(&self) -> (usize, usize) {
+        (
+            self.data.len(),
+            self.data.iter().map(Vec::len).max().unwrap_or(0),
+        )
+    }
+
+    /// How many cells are blank because nothing is stored for them.
+    fn unstored(&self) -> u64 {
+        let stored: usize = self.data.iter().map(Vec::len).sum();
+        (self.rows as u64 * self.cols as u64).saturating_sub(stored as u64)
+    }
+
+    /// Every value in reading order, blanks past the stored ones included.
+    fn all(&self) -> impl Iterator<Item = V> + '_ {
+        (0..self.rows).flat_map(move |r| (0..self.cols).map(move |c| self.get(r, c)))
     }
 }
 
@@ -64,6 +125,8 @@ enum Expr {
     Percent(Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),
     Array(Vec<Vec<Expr>>),
+    /// A spilled range, `A1#`, which needs the other cells' spills.
+    Spill,
     Missing,
 }
 
@@ -151,10 +214,23 @@ impl Parser {
                 break;
             }
             self.at += 1;
+            self.operand_follows(&op)?;
             let right = self.expression(precedence + 1)?;
             left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
         Ok(left)
+    }
+
+    /// Fails when nothing follows operator `op` before the formula, an argument, or a
+    /// parenthesis ends.
+    fn operand_follows(&mut self, op: &str) -> Result<(), Unsupported> {
+        self.skip_space();
+        match self.peek() {
+            None | Some(Token::Close | Token::Comma | Token::Semicolon | Token::ArrayClose) => {
+                Err(Unsupported(format!("nothing after the operator {op}")))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn unary(&mut self) -> Result<Expr, Unsupported> {
@@ -162,6 +238,7 @@ impl Parser {
             && (op == "-" || op == "+")
         {
             self.at += 1;
+            self.operand_follows(&op)?;
             let inner = self.unary()?;
             return Ok(Expr::Unary(
                 op.chars().next().unwrap_or('+'),
@@ -185,17 +262,24 @@ impl Parser {
             Token::Text(text) => Expr::Text(Rc::from(text)),
             Token::Bool(value) => Expr::Bool(value),
             Token::Error(text) => Expr::Err(error_code(&text)),
-            Token::Reference(text) => match area(&text) {
-                Some(area) => Expr::Ref(area),
-                None => Expr::Err("#REF!"),
-            },
+            Token::Reference(text) => {
+                if matches!(self.peek(), Some(Token::Operator(op)) if op == "#") {
+                    self.at += 1;
+                    return Ok(Expr::Spill);
+                }
+                match area(&text) {
+                    Some(area) => Expr::Ref(area),
+                    None => Expr::Err("#REF!"),
+                }
+            }
             Token::Name(name) => Expr::Name(name),
             Token::Open => {
                 let inner = self.expression(0)?;
                 self.skip_space();
-                if matches!(self.peek(), Some(Token::Close)) {
-                    self.at += 1;
+                if !matches!(self.peek(), Some(Token::Close)) {
+                    return Err(Unsupported("a parenthesis that is never closed".into()));
                 }
+                self.at += 1;
                 inner
             }
             Token::Function(name) => {
@@ -209,7 +293,11 @@ impl Parser {
                             self.at += 1;
                             break;
                         }
-                        None => break,
+                        None => {
+                            return Err(Unsupported(format!(
+                                "{name}( with no closing parenthesis"
+                            )));
+                        }
                         Some(Token::Comma) => {
                             self.at += 1;
                             args.push(Expr::Missing);
@@ -245,7 +333,10 @@ impl Parser {
                 let mut rows = vec![Vec::new()];
                 loop {
                     match self.next() {
-                        Some(Token::ArrayClose) | None => break,
+                        Some(Token::ArrayClose) => break,
+                        None => {
+                            return Err(Unsupported("an array { with no closing }".into()));
+                        }
                         Some(Token::Comma) => {}
                         Some(Token::Semicolon) => rows.push(Vec::new()),
                         Some(_) => {
@@ -273,15 +364,16 @@ fn parse(formula: &str) -> Result<Expr, Unsupported> {
     let tokens = tokenize(formula);
     if tokens
         .iter()
-        .any(|t| matches!(t, Token::Reference(r) if r.contains('[')))
-        || tokens
-            .iter()
-            .any(|t| matches!(t, Token::Name(n) if n.contains('[')))
+        .any(|t| matches!(t, Token::Reference(r) | Token::Name(r) if r.contains('[')))
     {
         return Err(Unsupported(
             "references to other workbooks or tables".into(),
         ));
     }
+    parse_tokens(tokens)
+}
+
+fn parse_tokens(tokens: Vec<Token>) -> Result<Expr, Unsupported> {
     let mut parser = Parser { tokens, at: 0 };
     let expr = parser.expression(0)?;
     parser.skip_space();
@@ -291,27 +383,113 @@ fn parse(formula: &str) -> Result<Expr, Unsupported> {
     Ok(expr)
 }
 
-/// The cell references a formula reads, sheet-qualified when it names a sheet.
-pub fn references(formula: &str) -> Vec<Area> {
-    tokenize(formula)
-        .into_iter()
-        .filter_map(|token| match token {
-            Token::Reference(text) => area(&text),
-            _ => None,
-        })
-        .collect()
+/// Why `formula` (without its `=`) is not a formula a spreadsheet takes: unbalanced
+/// parentheses or quotes, an operator where a value belongs, or nothing at all.
+/// Functions and names this evaluator does not know are fine.
+pub fn syntax(formula: &str) -> Result<(), String> {
+    let (mut in_text, mut in_sheet, mut brackets) = (false, false, 0usize);
+    let mut chars = formula.chars();
+    while let Some(ch) = chars.next() {
+        // A doubled quote closes and reopens, which leaves the state as it was.
+        if in_text {
+            in_text = ch != '"';
+            continue;
+        }
+        if in_sheet {
+            in_sheet = ch != '\'';
+            continue;
+        }
+        match ch {
+            '"' if brackets == 0 => in_text = true,
+            '\'' if brackets == 0 => in_sheet = true,
+            // Inside a table reference `'` escapes the next character.
+            '\'' => {
+                chars.next();
+            }
+            '[' => brackets += 1,
+            ']' => brackets = brackets.saturating_sub(1),
+            _ => {}
+        }
+    }
+    if in_text {
+        return Err("a text value with no closing quote".into());
+    }
+    if in_sheet {
+        return Err("a sheet name with no closing quote".into());
+    }
+    let tokens = tokenize(formula);
+    if tokens.iter().all(|t| *t == Token::Space) {
+        return Err("nothing after the =".into());
+    }
+    parse_tokens(tokens)
+        .map(|_| ())
+        .map_err(|Unsupported(why)| why)
+}
+
+/// What a formula reads.
+#[derive(Debug, Default)]
+pub struct Reads {
+    /// The areas it names, directly or through defined names, sheet-qualified when they
+    /// name a sheet.
+    pub areas: Vec<Area>,
+    /// Whether it also reads cells no area here names: a table, another workbook, a
+    /// spilled range, or a reference INDIRECT or OFFSET computes.
+    pub unknown: bool,
+}
+
+/// The cells `formula` reads; `names` gives the formula text of a defined name.
+pub fn references(formula: &str, names: &dyn Fn(&str) -> Option<String>) -> Reads {
+    let mut reads = Reads::default();
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![formula.to_owned()];
+    while let Some(text) = pending.pop() {
+        for token in tokenize(&text) {
+            match token {
+                Token::Reference(text) | Token::Name(text) if text.contains('[') => {
+                    reads.unknown = true;
+                }
+                Token::Reference(text) => reads.areas.extend(area(&text)),
+                Token::Name(name) => {
+                    if seen.insert(name.to_ascii_uppercase()) {
+                        pending.extend(names(&name));
+                    }
+                }
+                Token::Function(name) => {
+                    let upper = name.to_ascii_uppercase();
+                    if matches!(upper.trim_start_matches("_XLFN."), "INDIRECT" | "OFFSET") {
+                        reads.unknown = true;
+                    }
+                }
+                Token::Operator(op) if op == "#" => reads.unknown = true,
+                _ => {}
+            }
+        }
+    }
+    reads
 }
 
 /// Evaluates `formula` for the cell at `at` (column, row) on the source's current sheet.
 pub fn evaluate(formula: &str, source: &dyn Source, at: (u32, u32)) -> Result<V, Unsupported> {
+    let value = evaluate_array(formula, source, at)?;
+    Ok(match value {
+        V::Array(table) => table.get(0, 0),
+        other => other,
+    })
+}
+
+/// Evaluates `formula` as an array formula: ranges and arrays are kept whole.
+pub fn evaluate_array(
+    formula: &str,
+    source: &dyn Source,
+    at: (u32, u32),
+) -> Result<V, Unsupported> {
     let expr = parse(formula)?;
     let mut context = Context {
         source,
         at,
         depth: 0,
     };
-    let value = context.eval(&expr)?;
-    Ok(context.scalar(value))
+    context.eval(&expr)
 }
 
 struct Context<'s> {
@@ -320,39 +498,64 @@ struct Context<'s> {
     depth: usize,
 }
 
+/// A number written as text the way Excel reads one: `1,000`, `$1,000`, `(100)`, `-5`,
+/// `25%`, `1E3`. Words such as `inf` are not numbers.
+fn parse_number(text: &str) -> Option<f64> {
+    let mut t = text.trim();
+    let mut negative = false;
+    if let Some(inner) = t.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        negative = true;
+        t = inner.trim();
+    }
+    if let Some(rest) = t.strip_prefix('-') {
+        negative = !negative;
+        t = rest.trim_start();
+    } else if let Some(rest) = t.strip_prefix('+') {
+        t = rest.trim_start();
+    }
+    let percent = t.ends_with('%');
+    t = t.trim_end_matches('%').trim_end();
+    if let Some(rest) = t.strip_prefix('$') {
+        t = rest.trim_start();
+        if let Some(rest) = t.strip_prefix('-') {
+            negative = !negative;
+            t = rest;
+        }
+    }
+    if !t.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        || !t
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | 'e' | 'E' | '+' | '-'))
+    {
+        return None;
+    }
+    let value: f64 = t.replace(',', "").parse().ok()?;
+    let value = if percent { value / 100.0 } else { value };
+    value
+        .is_finite()
+        .then_some(if negative { -value } else { value })
+}
+
 /// The number a value stands for in arithmetic.
 fn number(value: &V) -> Result<f64, &'static str> {
     match value {
         V::Num(n) => Ok(*n),
         V::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
         V::Blank => Ok(0.0),
-        V::Text(t) => {
-            let t = t.trim();
-            if let Some(p) = t.strip_suffix('%') {
-                return p
-                    .trim()
-                    .parse::<f64>()
-                    .map(|v| v / 100.0)
-                    .map_err(|_| "#VALUE!");
-            }
-            t.replace(',', "").parse::<f64>().map_err(|_| "#VALUE!")
-        }
+        V::Text(t) => parse_number(t).ok_or("#VALUE!"),
         V::Err(e) => Err(e),
-        V::Array(rows) => rows.first().and_then(|r| r.first()).map_or(Ok(0.0), number),
+        V::Array(table) => number(&table.get(0, 0)),
     }
 }
 
 fn text_of(value: &V) -> Result<String, &'static str> {
     match value {
         V::Text(t) => Ok(t.to_string()),
-        V::Num(n) => Ok(crate::numfmt::general(*n)),
+        V::Num(n) => Ok(crate::numfmt::text15(*n)),
         V::Bool(b) => Ok(if *b { "TRUE" } else { "FALSE" }.into()),
         V::Blank => Ok(String::new()),
         V::Err(e) => Err(e),
-        V::Array(rows) => rows
-            .first()
-            .and_then(|r| r.first())
-            .map_or(Ok(String::new()), text_of),
+        V::Array(table) => text_of(&table.get(0, 0)),
     }
 }
 
@@ -367,15 +570,14 @@ fn truth(value: &V) -> Result<bool, &'static str> {
             _ => Err("#VALUE!"),
         },
         V::Err(e) => Err(e),
-        V::Array(rows) => rows
-            .first()
-            .and_then(|r| r.first())
-            .map_or(Ok(false), truth),
+        V::Array(table) => truth(&table.get(0, 0)),
     }
 }
 
-/// Excel's ordering across types: numbers < text < booleans; text compares without case.
-fn compare(a: &V, b: &V) -> std::cmp::Ordering {
+/// Excel's ordering across types: numbers < text < booleans; text compares without case,
+/// numbers on the 15 digits Excel keeps (`0.1+0.2=0.3`), and an empty cell is 0, empty
+/// text, or FALSE beside what it is compared with. Conditional formats compare so too.
+pub fn compare(a: &V, b: &V) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let rank = |v: &V| match v {
         V::Num(_) | V::Blank => 0,
@@ -386,11 +588,13 @@ fn compare(a: &V, b: &V) -> std::cmp::Ordering {
     match (a, b) {
         (V::Blank, V::Text(t)) => "".cmp(t.to_lowercase().as_str()),
         (V::Text(t), V::Blank) => t.to_lowercase().as_str().cmp(""),
+        (V::Blank, V::Bool(y)) => false.cmp(y),
+        (V::Bool(x), V::Blank) => x.cmp(&false),
         (V::Text(x), V::Text(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
         (V::Bool(x), V::Bool(y)) => x.cmp(y),
         _ if rank(a) == 0 && rank(b) == 0 => {
-            let x = number(a).unwrap_or(0.0);
-            let y = number(b).unwrap_or(0.0);
+            let x = fifteen(number(a).unwrap_or(0.0));
+            let y = fifteen(number(b).unwrap_or(0.0));
             x.partial_cmp(&y).unwrap_or(Ordering::Equal)
         }
         _ => rank(a).cmp(&rank(b)),
@@ -405,7 +609,7 @@ struct Criterion {
 }
 
 impl Criterion {
-    fn parse(value: &V) -> Criterion {
+    fn parse(value: &V, date1904: bool) -> Criterion {
         let V::Text(text) = value else {
             return Criterion {
                 op: "=",
@@ -418,7 +622,7 @@ impl Criterion {
             .unwrap_or(("=", text));
         let operand = if rest.is_empty() {
             V::Blank
-        } else if let Ok(n) = rest.trim().parse::<f64>() {
+        } else if let Some(n) = parse_number(rest).or_else(|| parse_date(rest, date1904)) {
             V::Num(n)
         } else if rest.eq_ignore_ascii_case("TRUE") || rest.eq_ignore_ascii_case("FALSE") {
             V::Bool(rest.eq_ignore_ascii_case("TRUE"))
@@ -447,7 +651,7 @@ impl Criterion {
             }
             (V::Num(_), "=") => {
                 matches!(value, V::Num(_)) && compare(value, &self.operand) == Equal
-                    || matches!(value, V::Text(t) if t.trim().parse::<f64>().ok() == number(&self.operand).ok())
+                    || matches!(value, V::Text(t) if parse_number(t).ok_or("#VALUE!") == number(&self.operand))
             }
             (V::Num(_), "<>") => {
                 !(matches!(value, V::Num(_)) && compare(value, &self.operand) == Equal)
@@ -474,60 +678,153 @@ impl Criterion {
     }
 }
 
-/// Whether `text` matches `pattern` with `*`, `?`, and `~` escapes, ignoring case.
-fn wildcard(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-    fn go(p: &[char], t: &[char]) -> bool {
-        match p.first() {
-            None => t.is_empty(),
-            Some('~') if p.len() > 1 => t.first() == Some(&p[1]) && go(&p[2..], &t[1..]),
-            Some('*') => (0..=t.len()).any(|skip| go(&p[1..], &t[skip..])),
-            Some('?') => !t.is_empty() && go(&p[1..], &t[1..]),
-            Some(c) => t.first() == Some(c) && go(&p[1..], &t[1..]),
-        }
-    }
-    go(&p, &t)
+/// One element of a wildcard pattern.
+#[derive(Clone, Copy, PartialEq)]
+enum Wild {
+    Any,
+    One,
+    Char(char),
 }
 
-/// Days since 1899-12-30 for a civil date, as the 1900 calendar counts after February.
+/// A pattern with `*`, `?`, and `~` escapes, lowercased.
+fn pattern(text: &str) -> Vec<Wild> {
+    let chars: Vec<char> = text.to_lowercase().chars().collect();
+    let mut out = Vec::with_capacity(chars.len());
+    let mut index = 0;
+    while index < chars.len() {
+        out.push(match chars[index] {
+            '~' if index + 1 < chars.len() => {
+                index += 1;
+                Wild::Char(chars[index])
+            }
+            '*' => Wild::Any,
+            '?' => Wild::One,
+            c => Wild::Char(c),
+        });
+        index += 1;
+    }
+    out
+}
+
+/// Whether all of `text` matches `pattern`, in time proportional to their lengths'
+/// product at worst: each `*` restarts from the last one instead of branching.
+fn matches_pattern(pattern: &[Wild], text: &[char]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        match pattern.get(p) {
+            Some(Wild::Any) => {
+                star = Some((p, t));
+                p += 1;
+            }
+            Some(Wild::One) => {
+                p += 1;
+                t += 1;
+            }
+            Some(Wild::Char(c)) if *c == text[t] => {
+                p += 1;
+                t += 1;
+            }
+            _ => match star {
+                Some((sp, st)) => {
+                    p = sp + 1;
+                    t = st + 1;
+                    star = Some((sp, st + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p.min(pattern.len())..]
+        .iter()
+        .all(|w| *w == Wild::Any)
+}
+
+/// Whether `text` matches `pattern` with `*`, `?`, and `~` escapes, ignoring case.
+fn wildcard(pattern: &str, text: &str) -> bool {
+    let text: Vec<char> = text.to_lowercase().chars().collect();
+    matches_pattern(&self::pattern(pattern), &text)
+}
+
+/// The last date Excel holds, 9999-12-31.
+const LAST_DATE: f64 = 2_958_465.0;
+
+/// The serial number of a date, counted in the workbook's calendar: months past 12 or
+/// before 1 roll into other years and days past the month's end into later months, the
+/// 1900 calendar holding the 29 February 1900 Excel counts. Infinite for years no
+/// calendar here reaches.
 pub(crate) fn serial(year: i64, month: i64, day: i64, date1904: bool) -> f64 {
-    // Months past 12 or before 1 roll into the next or previous years.
-    let total = year * 12 + (month - 1);
+    let total = year
+        .saturating_mul(12)
+        .saturating_add(month.saturating_sub(1));
     let (y, m) = (total.div_euclid(12), total.rem_euclid(12) + 1);
+    if !(-1..=10_000).contains(&y) {
+        return f64::INFINITY;
+    }
     let (y2, m2) = if m <= 2 { (y - 1, m + 12) } else { (y, m) };
     let era = y2.div_euclid(400);
     let yoe = y2 - era * 400;
     let doy = (153 * (m2 - 3) + 2) / 5;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days_from_epoch = era * 146_097 + doe - 719_468 + (day - 1);
-    let serial = days_from_epoch + 25_569;
-    let serial = if date1904 {
-        serial - 1462
-    } else if serial < 61 {
+    // The month's first day, from 1970-01-01, then in the workbook's calendar.
+    let first = era * 146_097 + doe - 719_468 + 25_569;
+    let first = if date1904 {
+        first - 1462
+    } else if first < 61 {
         // Before March 1900 the 1900 calendar is one day behind.
-        serial - 1
+        first - 1
     } else {
-        serial
+        first
     };
-    serial as f64
+    first as f64 + day as f64 - 1.0
+}
+
+/// The day of the week of a serial, Sunday 0, as the workbook's calendar counts it.
+fn weekday(value: f64, date1904: bool) -> i64 {
+    let days = value.floor() as i64;
+    if date1904 {
+        // 1 January 1904 was a Friday.
+        (days + 5).rem_euclid(7)
+    } else {
+        // Serial 1 is Sunday 1 January 1900 in the 1900 calendar.
+        (days - 1).rem_euclid(7)
+    }
 }
 
 impl Context<'_> {
     fn scalar(&self, value: V) -> V {
         match value {
-            V::Array(rows) => {
-                // A range in a single cell takes the value in the cell's own row or column.
-                rows.first()
-                    .and_then(|r| r.first())
-                    .cloned()
-                    .unwrap_or(V::Blank)
-            }
+            V::Array(table) => table.get(0, 0),
             other => other,
         }
     }
 
+    /// The value of `expr`; numbers that are not finite become `#NUM!`, as Excel never
+    /// holds one.
     fn eval(&mut self, expr: &Expr) -> Result<V, Unsupported> {
+        let value = self.compute(expr)?;
+        Ok(match value {
+            V::Num(n) if !n.is_finite() => V::Err("#NUM!"),
+            V::Array(table)
+                if table
+                    .stored()
+                    .any(|(_, _, v)| matches!(v, V::Num(n) if !n.is_finite())) =>
+            {
+                let mut table = table.as_ref().clone();
+                for row in &mut table.data {
+                    for v in row {
+                        if matches!(v, V::Num(n) if !n.is_finite()) {
+                            *v = V::Err("#NUM!");
+                        }
+                    }
+                }
+                V::Array(Rc::new(table))
+            }
+            other => other,
+        })
+    }
+
+    fn compute(&mut self, expr: &Expr) -> Result<V, Unsupported> {
         if pdf_host::stack::check().is_err() {
             return Err(Unsupported(
                 "a formula nested deeper than the stack holds".into(),
@@ -539,6 +836,7 @@ impl Context<'_> {
             Expr::Bool(b) => V::Bool(*b),
             Expr::Err(e) => V::Err(e),
             Expr::Missing => V::Blank,
+            Expr::Spill => return Err(Unsupported("a spilled range (#)".into())),
             Expr::Ref(area) => self.range(area)?,
             Expr::Name(name) => {
                 let Some(formula) = self.source.name(name) else {
@@ -563,112 +861,122 @@ impl Context<'_> {
                     }
                     out.push(values);
                 }
-                V::Array(Rc::new(out))
+                V::array(out)
             }
             Expr::Unary(op, inner) => {
                 let v = self.eval(inner)?;
                 self.map1(v, |v| match number(&v) {
                     Ok(n) => V::Num(if *op == '-' { -n } else { n }),
                     Err(e) => V::Err(e),
-                })
+                })?
             }
             Expr::Percent(inner) => {
                 let v = self.eval(inner)?;
                 self.map1(v, |v| match number(&v) {
                     Ok(n) => V::Num(n / 100.0),
                     Err(e) => V::Err(e),
-                })
+                })?
             }
             Expr::Binary(op, a, b) => {
                 let a = self.eval(a)?;
                 let b = self.eval(b)?;
-                self.map2(a, b, |a, b| binary(op, &a, &b))
+                self.map2(a, b, |a, b| binary(op, &a, &b))?
             }
             Expr::Func(name, args) => self.call(name, args)?,
         })
     }
 
-    fn map1(&self, value: V, f: impl Fn(V) -> V) -> V {
+    /// An array of `rows` by `cols` values from `f`, after checking it fits in memory.
+    fn build(rows: usize, cols: usize, f: impl Fn(usize, usize) -> V) -> Result<V, Unsupported> {
+        pdf_host::memory::check_items(rows as u64 * cols as u64, 32)
+            .map_err(|shortfall| Unsupported(format!("an array whose values {shortfall}")))?;
+        Ok(V::array(
+            (0..rows)
+                .map(|r| (0..cols).map(|c| f(r, c)).collect())
+                .collect(),
+        ))
+    }
+
+    fn map1(&self, value: V, f: impl Fn(V) -> V) -> Result<V, Unsupported> {
         match value {
-            V::Array(rows) => V::Array(Rc::new(
-                rows.iter()
-                    .map(|row| row.iter().cloned().map(&f).collect())
-                    .collect(),
-            )),
-            other => f(other),
+            V::Array(table) => Self::build(table.rows, table.cols, |r, c| f(table.get(r, c))),
+            other => Ok(f(other)),
         }
     }
 
-    fn map2(&self, a: V, b: V, f: impl Fn(V, V) -> V) -> V {
+    fn map2(&self, a: V, b: V, f: impl Fn(V, V) -> V) -> Result<V, Unsupported> {
+        // A single row or column stretches across the other operand, as Excel's arrays do.
+        let pick = |t: &Table, r: usize, c: usize| {
+            let r = if t.rows == 1 { 0 } else { r };
+            let c = if t.cols == 1 { 0 } else { c };
+            if r < t.rows && c < t.cols {
+                t.get(r, c)
+            } else {
+                V::Err("#N/A")
+            }
+        };
         match (a, b) {
             (V::Array(x), V::Array(y)) => {
-                let rows = x.len().max(y.len());
-                let cols = x.iter().chain(y.iter()).map(Vec::len).max().unwrap_or(0);
-                let pick = |m: &Vec<Vec<V>>, r: usize, c: usize| {
-                    let row = m.get(r).or_else(|| (m.len() == 1).then(|| &m[0]));
-                    row.and_then(|row| row.get(c).or_else(|| (row.len() == 1).then(|| &row[0])))
-                        .cloned()
-                        .unwrap_or(V::Err("#N/A"))
-                };
-                V::Array(Rc::new(
-                    (0..rows)
-                        .map(|r| {
-                            (0..cols)
-                                .map(|c| f(pick(&x, r, c), pick(&y, r, c)))
-                                .collect()
-                        })
-                        .collect(),
-                ))
+                Self::build(x.rows.max(y.rows), x.cols.max(y.cols), |r, c| {
+                    f(pick(&x, r, c), pick(&y, r, c))
+                })
             }
-            (V::Array(x), b) => V::Array(Rc::new(
-                x.iter()
-                    .map(|row| row.iter().map(|v| f(v.clone(), b.clone())).collect())
-                    .collect(),
-            )),
-            (a, V::Array(y)) => V::Array(Rc::new(
-                y.iter()
-                    .map(|row| row.iter().map(|v| f(a.clone(), v.clone())).collect())
-                    .collect(),
-            )),
-            (a, b) => f(a, b),
+            (V::Array(x), b) => Self::build(x.rows, x.cols, |r, c| f(x.get(r, c), b.clone())),
+            (a, V::Array(y)) => Self::build(y.rows, y.cols, |r, c| f(a.clone(), y.get(r, c))),
+            (a, b) => Ok(f(a, b)),
         }
     }
 
-    /// The values of a range, bounded to the sheet's data for whole rows and columns.
+    /// The values of a range at its declared size; whole rows and columns end at the
+    /// sheet's data. Cells past the data are blank without being read or stored.
     fn range(&self, area: &Area) -> Result<V, Unsupported> {
         let sheet = area.sheet.as_deref();
-        let (max_col, max_row) = self.source.extent(sheet);
-        let c2 = area.c2.min(max_col.max(area.c1));
-        let r2 = area.r2.min(max_row.max(area.r1));
         if area.c1 == area.c2 && area.r1 == area.r2 {
             return self.source.value(sheet, area.c1, area.r1);
         }
-        let cells = u64::from(c2 - area.c1 + 1) * u64::from(r2 - area.r1 + 1);
-        pdf_host::memory::check_items(cells, 32)
-            .map_err(|shortfall| Unsupported(format!("a range whose values {shortfall}")))?;
-        let mut rows = Vec::with_capacity((r2 - area.r1 + 1) as usize);
-        for row in area.r1..=r2 {
-            let mut values = Vec::with_capacity((c2 - area.c1 + 1) as usize);
-            for col in area.c1..=c2 {
-                values.push(self.source.value(sheet, col, row)?);
+        let (max_col, max_row) = self.source.extent(sheet);
+        let whole_columns = area.r1 == 0 && area.r2 >= 1_048_575;
+        let whole_rows = area.c1 == 0 && area.c2 >= 16_383;
+        let r2 = if whole_columns {
+            area.r2.min(max_row.max(area.r1))
+        } else {
+            area.r2
+        };
+        let c2 = if whole_rows {
+            area.c2.min(max_col.max(area.c1))
+        } else {
+            area.c2
+        };
+        let rows = (r2 - area.r1 + 1) as usize;
+        let cols = (c2 - area.c1 + 1) as usize;
+        let mut data = Vec::new();
+        if area.r1 <= max_row && area.c1 <= max_col {
+            let (last_row, last_col) = (r2.min(max_row), c2.min(max_col));
+            let cells = u64::from(last_col - area.c1 + 1) * u64::from(last_row - area.r1 + 1);
+            pdf_host::memory::check_items(cells, 32)
+                .map_err(|shortfall| Unsupported(format!("a range whose values {shortfall}")))?;
+            data.reserve((last_row - area.r1 + 1) as usize);
+            for row in area.r1..=last_row {
+                let mut values = Vec::with_capacity((last_col - area.c1 + 1) as usize);
+                for col in area.c1..=last_col {
+                    values.push(self.source.value(sheet, col, row)?);
+                }
+                data.push(values);
             }
-            rows.push(values);
         }
-        Ok(V::Array(Rc::new(rows)))
+        Ok(V::Array(Rc::new(Table { rows, cols, data })))
     }
 
-    /// Every value of the arguments, ranges flattened, in order.
-    fn flat(&mut self, args: &[Expr]) -> Result<Vec<(V, bool)>, Unsupported> {
+    /// Every value of the arguments, ranges flattened, in order, each marked whether it
+    /// came from a range. Cells past a range's data are left out unless `blanks`.
+    fn flat(&mut self, args: &[Expr], blanks: bool) -> Result<Vec<(V, bool)>, Unsupported> {
         let mut out = Vec::new();
         for arg in args {
             let from_range = matches!(arg, Expr::Ref(_) | Expr::Name(_));
             match self.eval(arg)? {
-                V::Array(rows) => {
-                    for row in rows.iter() {
-                        for v in row {
-                            out.push((v.clone(), true));
-                        }
-                    }
+                V::Array(table) if blanks => out.extend(table.all().map(|v| (v, true))),
+                V::Array(table) => {
+                    out.extend(table.stored().map(|(_, _, v)| (v.clone(), true)));
                 }
                 other => out.push((other, from_range)),
             }
@@ -680,14 +988,14 @@ impl Context<'_> {
     /// arguments that read as numbers. The first error found is returned instead.
     fn numbers(&mut self, args: &[Expr]) -> Result<Result<Vec<f64>, &'static str>, Unsupported> {
         let mut out = Vec::new();
-        for (value, from_range) in self.flat(args)? {
+        for (value, from_range) in self.flat(args, false)? {
             match value {
                 V::Num(n) => out.push(n),
                 V::Err(e) => return Ok(Err(e)),
                 V::Bool(b) if !from_range => out.push(if b { 1.0 } else { 0.0 }),
-                V::Text(t) if !from_range => match t.trim().parse::<f64>() {
-                    Ok(n) => out.push(n),
-                    Err(_) => return Ok(Err("#VALUE!")),
+                V::Text(t) if !from_range => match parse_number(&t) {
+                    Some(n) => out.push(n),
+                    None => return Ok(Err("#VALUE!")),
                 },
                 _ => {}
             }
@@ -737,14 +1045,37 @@ impl Context<'_> {
         }
     }
 
-    /// A range argument as rows of values.
-    fn grid(&mut self, args: &[Expr], index: usize) -> Result<Vec<Vec<V>>, Unsupported> {
+    /// A range argument as a table of values.
+    fn grid(&mut self, args: &[Expr], index: usize) -> Result<Rc<Table>, Unsupported> {
         let Some(expr) = args.get(index) else {
-            return Ok(Vec::new());
+            return Ok(Rc::new(Table::full(Vec::new())));
         };
         Ok(match self.eval(expr)? {
-            V::Array(rows) => rows.as_ref().clone(),
-            other => vec![vec![other]],
+            V::Array(table) => table,
+            other => Rc::new(Table::full(vec![vec![other]])),
+        })
+    }
+
+    /// The range argument `index` resized to `rows` by `cols` from its top left cell, as
+    /// SUMIF and AVERAGEIF read their sum range; other arguments as they are.
+    fn grid_sized(
+        &mut self,
+        args: &[Expr],
+        index: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Rc<Table>, Unsupported> {
+        let Some(area) = self.area_arg(args, index) else {
+            return self.grid(args, index);
+        };
+        let resized = Area {
+            r2: (u64::from(area.r1) + rows.max(1) as u64 - 1).min(1_048_575) as u32,
+            c2: (u64::from(area.c1) + cols.max(1) as u64 - 1).min(16_383) as u32,
+            ..area
+        };
+        Ok(match self.range(&resized)? {
+            V::Array(table) => table,
+            other => Rc::new(Table::full(vec![vec![other]])),
         })
     }
 
@@ -794,7 +1125,7 @@ impl Context<'_> {
             }
             "AVERAGEA" | "MAXA" | "MINA" => {
                 let mut list = Vec::new();
-                for (v, _) in self.flat(args)? {
+                for (v, _) in self.flat(args, false)? {
                     match v {
                         V::Num(n) => list.push(n),
                         V::Bool(b) => list.push(if b { 1.0 } else { 0.0 }),
@@ -830,34 +1161,36 @@ impl Context<'_> {
             }
             "COUNT" => {
                 let count = self
-                    .flat(args)?
+                    .flat(args, false)?
                     .iter()
                     .filter(|(v, from_range)| {
                         matches!(v, V::Num(_))
                             || (!from_range && matches!(v, V::Bool(_)))
-                            || (!from_range
-                                && matches!(v, V::Text(t) if t.trim().parse::<f64>().is_ok()))
+                            || (!from_range && matches!(v, V::Text(t) if parse_number(t).is_some()))
                     })
                     .count();
                 V::Num(count as f64)
             }
             "COUNTA" => V::Num(
-                self.flat(args)?
+                self.flat(args, false)?
                     .iter()
                     .filter(|(v, _)| !matches!(v, V::Blank))
                     .count() as f64,
             ),
-            "COUNTBLANK" => V::Num(
-                self.flat(args)?
-                    .iter()
-                    .filter(|(v, _)| {
-                        matches!(v, V::Blank) || matches!(v, V::Text(t) if t.is_empty())
-                    })
-                    .count() as f64,
-            ),
+            "COUNTBLANK" => {
+                let empty =
+                    |v: &V| matches!(v, V::Blank) || matches!(v, V::Text(t) if t.is_empty());
+                let mut count = 0u64;
+                for index in 0..args.len() {
+                    let table = self.grid(args, index)?;
+                    count += table.unstored()
+                        + table.stored().filter(|(_, _, v)| empty(v)).count() as u64;
+                }
+                V::Num(count as f64)
+            }
             "COUNTUNIQUE" => {
                 let mut seen: Vec<V> = Vec::new();
-                for (v, _) in self.flat(args)? {
+                for (v, _) in self.flat(args, false)? {
                     if !matches!(v, V::Blank) && !seen.iter().any(|s| compare(s, &v).is_eq()) {
                         seen.push(v);
                     }
@@ -966,49 +1299,32 @@ impl Context<'_> {
             }
             "SUMIF" | "AVERAGEIF" | "COUNTIF" => {
                 let range = self.grid(args, 0)?;
-                let criterion = Criterion::parse(&self.arg(args, 1)?);
+                let criterion = Criterion::parse(&self.arg(args, 1)?, date1904);
                 let target = if args.len() > 2 {
-                    self.grid(args, 2)?
+                    self.grid_sized(args, 2, range.rows, range.cols)?
                 } else {
-                    range.clone()
+                    Rc::clone(&range)
                 };
                 let mut total = 0.0;
-                let mut count = 0usize;
-                for (r, row) in range.iter().enumerate() {
-                    for (c, v) in row.iter().enumerate() {
-                        if criterion.matches(v) {
-                            count += 1;
-                            if let Some(V::Num(n)) = target.get(r).and_then(|row| row.get(c)) {
-                                total += n;
-                            }
+                let mut count = 0u64;
+                let mut numeric = 0u64;
+                let blank_rest = positions(range.rows, range.cols, &[&range, &target], |r, c| {
+                    if criterion.matches(&range.get(r, c)) {
+                        count += 1;
+                        if let V::Num(n) = target.get(r, c) {
+                            total += n;
+                            numeric += 1;
                         }
                     }
+                });
+                if criterion.matches(&V::Blank) {
+                    count += blank_rest;
                 }
                 match name {
                     "COUNTIF" => V::Num(count as f64),
                     "SUMIF" => V::Num(total),
-                    _ if count == 0 => V::Err("#DIV/0!"),
-                    _ => {
-                        let numeric = range
-                            .iter()
-                            .enumerate()
-                            .flat_map(|(r, row)| {
-                                row.iter().enumerate().map(move |(c, v)| (r, c, v))
-                            })
-                            .filter(|(r, c, v)| {
-                                criterion.matches(v)
-                                    && matches!(
-                                        target.get(*r).and_then(|row| row.get(*c)),
-                                        Some(V::Num(_))
-                                    )
-                            })
-                            .count();
-                        if numeric == 0 {
-                            V::Err("#DIV/0!")
-                        } else {
-                            V::Num(total / numeric as f64)
-                        }
-                    }
+                    _ if numeric == 0 => V::Err("#DIV/0!"),
+                    _ => V::Num(total / numeric as f64),
                 }
             }
             "SUMIFS" | "AVERAGEIFS" | "COUNTIFS" | "MAXIFS" | "MINIFS" => {
@@ -1021,7 +1337,7 @@ impl Context<'_> {
                 let mut index = pairs_from;
                 while index + 1 < args.len() {
                     let range = self.grid(args, index)?;
-                    let criterion = Criterion::parse(&self.arg(args, index + 1)?);
+                    let criterion = Criterion::parse(&self.arg(args, index + 1)?, date1904);
                     conditions.push((range, criterion));
                     index += 2;
                 }
@@ -1029,27 +1345,33 @@ impl Context<'_> {
                 let Some(shape) = shape else {
                     return Ok(V::Err("#VALUE!"));
                 };
+                let (rows, cols) = (shape.rows, shape.cols);
+                if conditions
+                    .iter()
+                    .any(|(range, _)| (range.rows, range.cols) != (rows, cols))
+                {
+                    return Ok(V::Err("#VALUE!"));
+                }
+                let mut tables: Vec<&Table> = conditions.iter().map(|(t, _)| t.as_ref()).collect();
+                tables.extend(target.as_deref());
                 let mut picked = Vec::new();
-                let mut count = 0usize;
-                for (r, row) in shape.iter().enumerate() {
-                    for c in 0..row.len() {
-                        let all = conditions.iter().all(|(range, criterion)| {
-                            range
-                                .get(r)
-                                .and_then(|row| row.get(c))
-                                .is_some_and(|v| criterion.matches(v))
-                        });
-                        if all {
-                            count += 1;
-                            if let Some(V::Num(n)) = target
-                                .as_ref()
-                                .and_then(|t| t.get(r))
-                                .and_then(|row| row.get(c))
-                            {
-                                picked.push(*n);
-                            }
+                let mut count = 0u64;
+                let blank_rest = positions(rows, cols, &tables, |r, c| {
+                    let all = conditions
+                        .iter()
+                        .all(|(range, criterion)| criterion.matches(&range.get(r, c)));
+                    if all {
+                        count += 1;
+                        if let Some(V::Num(n)) = target.as_ref().map(|t| t.get(r, c)) {
+                            picked.push(n);
                         }
                     }
+                });
+                if conditions
+                    .iter()
+                    .all(|(_, criterion)| criterion.matches(&V::Blank))
+                {
+                    count += blank_rest;
                 }
                 match name {
                     "COUNTIFS" => V::Num(count as f64),
@@ -1069,29 +1391,32 @@ impl Context<'_> {
                 let Some(first) = grids.first() else {
                     return Ok(V::Num(0.0));
                 };
-                let (rows, cols) = (first.len(), first.first().map_or(0, Vec::len));
-                if grids
-                    .iter()
-                    .any(|g| g.len() != rows || g.first().map_or(0, Vec::len) != cols)
-                {
+                let (rows, cols) = (first.rows, first.cols);
+                if grids.iter().any(|g| (g.rows, g.cols) != (rows, cols)) {
                     return Ok(V::Err("#VALUE!"));
                 }
+                let tables: Vec<&Table> = grids.iter().map(Rc::as_ref).collect();
                 let mut total = 0.0;
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let mut product = 1.0;
-                        for grid in &grids {
-                            match &grid[r][c] {
-                                V::Num(n) => product *= n,
-                                V::Bool(b) => product *= if *b { 1.0 } else { 0.0 },
-                                V::Err(e) => return Ok(V::Err(e)),
-                                _ => product = 0.0,
+                let mut error = None;
+                // Past every table's data a product has a blank factor: 0.
+                positions(rows, cols, &tables, |r, c| {
+                    let mut product = 1.0;
+                    for grid in &grids {
+                        match grid.get(r, c) {
+                            V::Num(n) => product *= n,
+                            V::Bool(b) => product *= if b { 1.0 } else { 0.0 },
+                            V::Err(e) => {
+                                error.get_or_insert(e);
                             }
+                            _ => product = 0.0,
                         }
-                        total += product;
                     }
+                    total += product;
+                });
+                match error {
+                    Some(e) => V::Err(e),
+                    None => V::Num(total),
                 }
-                V::Num(total)
             }
             "SUBTOTAL" => {
                 let function = num!(0) as i64 % 100;
@@ -1112,19 +1437,17 @@ impl Context<'_> {
                 };
                 return self.call(inner, rest);
             }
-            "ROUND" | "ROUNDUP" | "ROUNDDOWN" => {
+            "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "TRUNC" => {
                 let value = num!(0);
-                let digits = num!(1).trunc() as i32;
-                let factor = 10f64.powi(digits);
-                let scaled = value * factor;
-                // Excel rounds the decimal it shows, not the binary fraction.
-                let scaled = (scaled * 1e9).round() / 1e9;
-                let rounded = match name {
-                    "ROUND" => scaled.abs().round() * scaled.signum(),
-                    "ROUNDUP" => scaled.abs().ceil() * scaled.signum(),
-                    _ => scaled.abs().floor() * scaled.signum(),
+                // Excel rounds the decimal it shows, not the binary fraction. Past 400
+                // places either way no double changes further.
+                let places = num!(1).trunc().clamp(-400.0, 400.0) as i32;
+                let mode = match name {
+                    "ROUND" => Rounding::HalfAway,
+                    "ROUNDUP" => Rounding::Up,
+                    _ => Rounding::Down,
                 };
-                V::Num(rounded / factor)
+                V::Num(crate::numfmt::round(value, places, mode))
             }
             "MROUND" => {
                 let (value, multiple) = (num!(0), num!(1));
@@ -1133,14 +1456,12 @@ impl Context<'_> {
                 } else if value * multiple < 0.0 {
                     V::Err("#NUM!")
                 } else {
-                    V::Num((value / multiple).round() * multiple)
+                    V::Num(fifteen(
+                        crate::numfmt::round(value / multiple, 0, Rounding::HalfAway) * multiple,
+                    ))
                 }
             }
-            "INT" => V::Num(num!(0).floor()),
-            "TRUNC" => {
-                let factor = 10f64.powi(num!(1).trunc() as i32);
-                V::Num((num!(0) * factor).trunc() / factor)
-            }
+            "INT" => V::Num(fifteen(num!(0)).floor()),
             "CEILING" | "CEILING.MATH" | "FLOOR" | "FLOOR.MATH" => {
                 let value = num!(0);
                 let significance = num!(
@@ -1155,14 +1476,15 @@ impl Context<'_> {
                 if significance == 0.0 {
                     return Ok(V::Num(0.0));
                 }
-                let q = value / significance;
-                V::Num(
+                // The quotient and the result on 15 digits: FLOOR(0.7,0.1) is 0.7.
+                let q = fifteen(value / significance);
+                V::Num(fifteen(
                     if name.starts_with("CEILING") {
                         q.ceil()
                     } else {
                         q.floor()
                     } * significance,
-                )
+                ))
             }
             "EVEN" | "ODD" => {
                 let value = num!(0);
@@ -1227,7 +1549,8 @@ impl Context<'_> {
             "PI" => V::Num(std::f64::consts::PI),
             "FACT" => {
                 let n = num!(0).trunc();
-                if n < 0.0 {
+                // 171! is past the largest number a cell holds.
+                if !(0.0..=170.0).contains(&n) {
                     V::Err("#NUM!")
                 } else {
                     V::Num((1..=n as u64).map(|i| i as f64).product())
@@ -1300,7 +1623,7 @@ impl Context<'_> {
             }
             "AND" | "OR" | "XOR" => {
                 let mut values = Vec::new();
-                for (v, from_range) in self.flat(args)? {
+                for (v, from_range) in self.flat(args, false)? {
                     match v {
                         V::Err(e) => return Ok(V::Err(e)),
                         V::Text(_) | V::Blank if from_range => {}
@@ -1339,8 +1662,8 @@ impl Context<'_> {
             "ISERROR" => V::Bool(matches!(self.arg(args, 0)?, V::Err(_))),
             "ISERR" => V::Bool(matches!(self.arg(args, 0)?, V::Err(e) if e != "#N/A")),
             "ISNA" => V::Bool(matches!(self.arg(args, 0)?, V::Err("#N/A"))),
-            "ISEVEN" => V::Bool((num!(0).trunc() as i64) % 2 == 0),
-            "ISODD" => V::Bool((num!(0).trunc() as i64) % 2 != 0),
+            "ISEVEN" => V::Bool(num!(0).trunc().rem_euclid(2.0) == 0.0),
+            "ISODD" => V::Bool(num!(0).trunc().rem_euclid(2.0) == 1.0),
             "ISFORMULA" => return Err(Unsupported("ISFORMULA".into())),
             "N" => match self.arg(args, 0)? {
                 V::Num(n) => V::Num(n),
@@ -1374,18 +1697,17 @@ impl Context<'_> {
                     )
                 } else {
                     let grid = self.grid(args, 0)?;
-                    V::Num(if name == "ROWS" {
-                        grid.len()
-                    } else {
-                        grid.first().map_or(0, Vec::len)
-                    } as f64)
+                    V::Num(if name == "ROWS" { grid.rows } else { grid.cols } as f64)
                 }
             }
             "INDEX" => {
                 let grid = self.grid(args, 0)?;
-                let row = num!(1, 0.0) as usize;
-                let col = num!(2, 0.0) as usize;
-                let single_row = grid.len() == 1;
+                let (row, col) = (num!(1, 0.0).trunc(), num!(2, 0.0).trunc());
+                if row < 0.0 || col < 0.0 {
+                    return Ok(V::Err("#VALUE!"));
+                }
+                let (row, col) = (row as usize, col as usize);
+                let single_row = grid.rows == 1;
                 let (r, c) = match (row, col) {
                     (0, 0) => (0, 0),
                     (n, 0) if single_row => (0, n - 1),
@@ -1393,16 +1715,17 @@ impl Context<'_> {
                     (0, m) => (0, m - 1),
                     (n, m) => (n - 1, m - 1),
                 };
-                grid.get(r)
-                    .and_then(|row| row.get(c))
-                    .cloned()
-                    .unwrap_or(V::Err("#REF!"))
+                if r < grid.rows && c < grid.cols {
+                    grid.get(r, c)
+                } else {
+                    V::Err("#REF!")
+                }
             }
             "MATCH" => {
                 let value = self.arg(args, 0)?;
-                let list: Vec<V> = self.grid(args, 1)?.into_iter().flatten().collect();
+                let keys = vector(self.grid(args, 1)?.as_ref());
                 let kind = num!(2, 1.0);
-                V::Num(match lookup_position(&value, &list, kind) {
+                V::Num(match lookup_position(&value, &keys, kind) {
                     Some(index) => index as f64 + 1.0,
                     None => return Ok(V::Err("#N/A")),
                 })
@@ -1410,37 +1733,39 @@ impl Context<'_> {
             "VLOOKUP" | "HLOOKUP" => {
                 let value = self.arg(args, 0)?;
                 let grid = self.grid(args, 1)?;
-                let index = num!(2) as usize;
+                let index = num!(2).trunc();
                 let approximate = match args.get(3) {
                     None | Some(Expr::Missing) => true,
                     Some(_) => truth(&self.arg(args, 3)?).unwrap_or(true),
                 };
+                if index < 1.0 {
+                    return Ok(V::Err("#VALUE!"));
+                }
+                let index = index as usize;
+                let (stored_rows, stored_cols) = grid.stored_size();
                 let keys: Vec<V> = if name == "VLOOKUP" {
-                    grid.iter()
-                        .map(|row| row.first().cloned().unwrap_or(V::Blank))
-                        .collect()
+                    (0..stored_rows).map(|r| grid.get(r, 0)).collect()
                 } else {
-                    grid.first().cloned().unwrap_or_default()
+                    (0..stored_cols).map(|c| grid.get(0, c)).collect()
                 };
                 let Some(position) =
                     lookup_position(&value, &keys, if approximate { 1.0 } else { 0.0 })
                 else {
                     return Ok(V::Err("#N/A"));
                 };
-                if index == 0 {
-                    return Ok(V::Err("#VALUE!"));
-                }
-                let found = if name == "VLOOKUP" {
-                    grid.get(position).and_then(|row| row.get(index - 1))
+                if name == "VLOOKUP" && index <= grid.cols {
+                    grid.get(position, index - 1)
+                } else if name == "HLOOKUP" && index <= grid.rows {
+                    grid.get(index - 1, position)
                 } else {
-                    grid.get(index - 1).and_then(|row| row.get(position))
-                };
-                found.cloned().unwrap_or(V::Err("#REF!"))
+                    V::Err("#REF!")
+                }
             }
             "XLOOKUP" => {
                 let value = self.arg(args, 0)?;
-                let keys: Vec<V> = self.grid(args, 1)?.into_iter().flatten().collect();
-                let results: Vec<V> = self.grid(args, 2)?.into_iter().flatten().collect();
+                let lookup = self.grid(args, 1)?;
+                let keys = vector(&lookup);
+                let results = self.grid(args, 2)?;
                 let mode = num!(4, 0.0) as i64;
                 let position = match mode {
                     0 => keys.iter().position(|k| match (&value, k) {
@@ -1477,8 +1802,20 @@ impl Context<'_> {
                     }
                     _ => None,
                 };
-                match position.and_then(|p| results.get(p)) {
-                    Some(found) => found.clone(),
+                // The match's row of a return range beside a column of keys, or its
+                // column beside a row of keys.
+                let down = lookup.rows > 1 || lookup.cols == 1;
+                let length = if down { results.rows } else { results.cols };
+                match position.filter(|p| *p < length) {
+                    Some(p) if down && results.cols == 1 => results.get(p, 0),
+                    Some(p) if !down && results.rows == 1 => results.get(0, p),
+                    Some(p) if down => {
+                        V::array(vec![(0..results.cols).map(|c| results.get(p, c)).collect()])
+                    }
+                    Some(p) => {
+                        V::array((0..results.rows).map(|r| vec![results.get(r, p)]).collect())
+                    }
+                    None if position.is_some() => V::Err("#VALUE!"),
                     None if args.len() > 3 && !matches!(args[3], Expr::Missing) => {
                         self.arg(args, 3)?
                     }
@@ -1487,9 +1824,9 @@ impl Context<'_> {
             }
             "LOOKUP" => {
                 let value = self.arg(args, 0)?;
-                let keys: Vec<V> = self.grid(args, 1)?.into_iter().flatten().collect();
-                let results: Vec<V> = if args.len() > 2 {
-                    self.grid(args, 2)?.into_iter().flatten().collect()
+                let keys = vector(self.grid(args, 1)?.as_ref());
+                let results = if args.len() > 2 {
+                    vector(self.grid(args, 2)?.as_ref())
                 } else {
                     keys.clone()
                 };
@@ -1500,7 +1837,7 @@ impl Context<'_> {
             }
             "CONCATENATE" | "CONCAT" => {
                 let mut out = String::new();
-                for (v, _) in self.flat(args)? {
+                for (v, _) in self.flat(args, false)? {
                     match text_of(&v) {
                         Ok(t) => out.push_str(&t),
                         Err(e) => return Ok(V::Err(e)),
@@ -1512,7 +1849,7 @@ impl Context<'_> {
                 let delimiter = text!(0);
                 let skip_empty = truth(&self.arg(args, 1)?).unwrap_or(true);
                 let mut parts = Vec::new();
-                for (v, _) in self.flat(&args[2.min(args.len())..])? {
+                for (v, _) in self.flat(&args[2.min(args.len())..], !skip_empty)? {
                     match text_of(&v) {
                         Ok(t) if t.is_empty() && skip_empty => {}
                         Ok(t) => parts.push(t),
@@ -1528,6 +1865,7 @@ impl Context<'_> {
                     return Ok(V::Err("#VALUE!"));
                 }
                 let chars: Vec<char> = text.chars().collect();
+                // A float cast saturates: a huge count takes the whole text.
                 let n = (count as usize).min(chars.len());
                 V::text(if name == "LEFT" {
                     chars[..n].iter().collect::<String>()
@@ -1543,7 +1881,7 @@ impl Context<'_> {
                     return Ok(V::Err("#VALUE!"));
                 }
                 let from = (start as usize - 1).min(text.len());
-                let to = (from + count as usize).min(text.len());
+                let to = from.saturating_add(count as usize).min(text.len());
                 V::text(text[from..to].iter().collect::<String>())
             }
             "LEN" => V::Num(text!(0).chars().count() as f64),
@@ -1607,8 +1945,12 @@ impl Context<'_> {
             }
             "REPLACE" => {
                 let text: Vec<char> = text!(0).chars().collect();
-                let start = (num!(1) as usize).saturating_sub(1).min(text.len());
-                let count = (num!(2) as usize).min(text.len() - start);
+                let (start, count) = (num!(1), num!(2));
+                if start < 1.0 || count < 0.0 {
+                    return Ok(V::Err("#VALUE!"));
+                }
+                let start = (start as usize - 1).min(text.len());
+                let count = (count as usize).min(text.len() - start);
                 let new = text!(3);
                 let mut out: String = text[..start].iter().collect();
                 out.push_str(&new);
@@ -1618,21 +1960,21 @@ impl Context<'_> {
             "FIND" | "SEARCH" => {
                 let needle = text!(0);
                 let haystack = text!(1);
-                let start = num!(2, 1.0) as usize;
+                let start = num!(2, 1.0);
                 let chars: Vec<char> = haystack.chars().collect();
-                if start == 0 || start > chars.len() + 1 {
+                if start < 1.0 || start > chars.len() as f64 + 1.0 {
                     return Ok(V::Err("#VALUE!"));
                 }
+                let start = start as usize;
                 let tail: String = chars[start - 1..].iter().collect();
                 let found = if name == "FIND" {
                     tail.find(&needle).map(|byte| tail[..byte].chars().count())
                 } else {
-                    let tail_chars: Vec<char> = tail.chars().collect();
-                    (0..=tail_chars.len()).find(|&i| {
-                        (i..=tail_chars.len()).any(|j| {
-                            wildcard(&needle, &tail_chars[i..j].iter().collect::<String>())
-                        })
-                    })
+                    // The first place the pattern matches the start of the rest.
+                    let mut wanted = pattern(&needle);
+                    wanted.push(Wild::Any);
+                    let lower: Vec<char> = tail.to_lowercase().chars().collect();
+                    (0..=lower.len()).find(|&i| matches_pattern(&wanted, &lower[i..]))
                 };
                 match found {
                     Some(offset) => V::Num((start + offset) as f64),
@@ -1645,8 +1987,8 @@ impl Context<'_> {
                     return Ok(V::Err("#VALUE!"));
                 }
                 let text = text!(0);
-                let total = text.len() as u64 * count as u64;
-                if total > 32_767 {
+                // A cell holds at most 32,767 characters.
+                if text.chars().count() as f64 * count.trunc() > 32_767.0 {
                     return Ok(V::Err("#VALUE!"));
                 }
                 V::text(text.repeat(count as usize))
@@ -1666,6 +2008,9 @@ impl Context<'_> {
             "TEXT" => {
                 let value = self.arg(args, 0)?;
                 let format = text!(1);
+                if let V::Err(e) = value {
+                    return Ok(V::Err(e));
+                }
                 match number(&value) {
                     Ok(n) if !matches!(value, V::Text(_)) || value != V::text("") => {
                         V::text(crate::numfmt::format(n, &format, date1904).text)
@@ -1678,20 +2023,22 @@ impl Context<'_> {
             }
             "VALUE" | "NUMBERVALUE" => {
                 let text = text!(0);
-                match number(&V::text(text.trim())) {
-                    Ok(n) => V::Num(n),
-                    Err(e) => V::Err(e),
+                match parse_number(&text)
+                    .or_else(|| parse_date(&text, date1904))
+                    .or_else(|| parse_time(&text))
+                {
+                    Some(n) => V::Num(n),
+                    None => V::Err("#VALUE!"),
                 }
             }
             "DATE" => {
-                let (y, m, d) = (
-                    num!(0).trunc() as i64,
-                    num!(1).trunc() as i64,
-                    num!(2).trunc() as i64,
-                );
-                let y = if (0..1900).contains(&y) { y + 1900 } else { y };
-                let value = serial(y, m, d, date1904);
-                if value < 0.0 {
+                let (y, m, d) = (num!(0).trunc(), num!(1).trunc(), num!(2).trunc());
+                if !(0.0..10_000.0).contains(&y) {
+                    return Ok(V::Err("#NUM!"));
+                }
+                let y = if y < 1900.0 { y + 1900.0 } else { y };
+                let value = serial(y as i64, m as i64, d as i64, date1904);
+                if !(0.0..=LAST_DATE).contains(&value) {
                     V::Err("#NUM!")
                 } else {
                     V::Num(value)
@@ -1704,33 +2051,40 @@ impl Context<'_> {
             "DATEVALUE" => {
                 let text = text!(0);
                 match parse_date(&text, date1904) {
-                    Some(v) => V::Num(v),
-                    None => V::Err("#VALUE!"),
+                    Some(v) if (0.0..=LAST_DATE).contains(&v) => V::Num(v),
+                    _ => V::Err("#VALUE!"),
                 }
             }
             "YEAR" | "MONTH" | "DAY" | "WEEKDAY" => {
                 let value = num!(0);
-                if value < 0.0 {
+                if !(0.0..LAST_DATE + 1.0).contains(&value) {
                     return Ok(V::Err("#NUM!"));
                 }
-                let (y, m, d, weekday) = crate::numfmt::civil(value, date1904);
+                let (y, m, d, _) = crate::numfmt::civil(value, date1904);
                 V::Num(match name {
                     "YEAR" => y as f64,
                     "MONTH" => f64::from(m),
                     "DAY" => f64::from(d),
                     _ => {
-                        let kind = num!(1, 1.0) as i64;
-                        let w = i64::from(weekday);
-                        match kind {
-                            2 => ((w + 6) % 7 + 1) as f64,
-                            3 => ((w + 6) % 7) as f64,
-                            _ => (w + 1) as f64,
-                        }
+                        let w = weekday(value, date1904);
+                        // Each return type counts from a different first day.
+                        let day = match num!(1, 1.0).trunc() as i64 {
+                            1 | 17 => w + 1,
+                            2 | 11 => (w + 6) % 7 + 1,
+                            3 => (w + 6) % 7,
+                            kind @ 12..=16 => (w - (kind - 10)).rem_euclid(7) + 1,
+                            _ => return Ok(V::Err("#NUM!")),
+                        };
+                        day as f64
                     }
                 })
             }
             "HOUR" | "MINUTE" | "SECOND" => {
-                let seconds = (num!(0).fract() * 86_400.0).round() as i64;
+                let value = num!(0);
+                if !(0.0..LAST_DATE + 1.0).contains(&value) {
+                    return Ok(V::Err("#NUM!"));
+                }
+                let seconds = (value.fract() * 86_400.0).round() as i64;
                 V::Num(match name {
                     "HOUR" => seconds / 3600,
                     "MINUTE" => seconds % 3600 / 60,
@@ -1738,24 +2092,28 @@ impl Context<'_> {
                 } as f64)
             }
             "EDATE" | "EOMONTH" => {
-                let (y, m, d, _) = crate::numfmt::civil(num!(0), date1904);
-                let months = num!(1).trunc() as i64;
-                if name == "EDATE" {
-                    let last = days_in_month(y, i64::from(m) + months);
-                    V::Num(serial(
-                        y,
-                        i64::from(m) + months,
-                        i64::from(d).min(last),
-                        date1904,
-                    ))
+                let start = num!(0);
+                if !(0.0..LAST_DATE + 1.0).contains(&start) {
+                    return Ok(V::Err("#NUM!"));
+                }
+                let (y, m, d, _) = crate::numfmt::civil(start, date1904);
+                let month = i64::from(m).saturating_add(num!(1).trunc() as i64);
+                let value = if name == "EDATE" {
+                    let last = days_in_month(y, month);
+                    serial(y, month, i64::from(d).min(last), date1904)
                 } else {
-                    V::Num(serial(y, i64::from(m) + months + 1, 1, date1904) - 1.0)
+                    serial(y, month.saturating_add(1), 1, date1904) - 1.0
+                };
+                if (0.0..=LAST_DATE).contains(&value) {
+                    V::Num(value)
+                } else {
+                    V::Err("#NUM!")
                 }
             }
             "DAYS" => V::Num((num!(0).floor() - num!(1).floor()).trunc()),
             "DATEDIF" => {
                 let (start, end) = (num!(0).floor(), num!(1).floor());
-                if start > end {
+                if start > end || start < 0.0 || end > LAST_DATE {
                     return Ok(V::Err("#NUM!"));
                 }
                 let unit = text!(2).to_ascii_uppercase();
@@ -1789,7 +2147,10 @@ impl Context<'_> {
             }
             "NETWORKDAYS" => {
                 let (start, end) = (num!(0).floor(), num!(1).floor());
-                let holidays: Vec<f64> = match self.numbers(&args[2.min(args.len())..])? {
+                if !(0.0..=LAST_DATE).contains(&start) || !(0.0..=LAST_DATE).contains(&end) {
+                    return Ok(V::Err("#NUM!"));
+                }
+                let mut holidays: Vec<f64> = match self.numbers(&args[2.min(args.len())..])? {
                     Ok(list) => list.into_iter().map(f64::floor).collect(),
                     Err(e) => return Ok(V::Err(e)),
                 };
@@ -1798,16 +2159,22 @@ impl Context<'_> {
                 } else {
                     (end, start, -1.0)
                 };
-                let mut count = 0.0;
-                let mut day = from;
+                let workday = |day: f64| (1..=5).contains(&weekday(day, date1904));
+                // Whole weeks hold five working days each; the days left are counted.
+                let days = (to - from) as i64 + 1;
+                let mut count = days / 7 * 5;
+                let mut day = from + (days / 7 * 7) as f64;
                 while day <= to {
-                    let (_, _, _, weekday) = crate::numfmt::civil(day, date1904);
-                    if (1..=5).contains(&weekday) && !holidays.contains(&day) {
-                        count += 1.0;
-                    }
+                    count += i64::from(workday(day));
                     day += 1.0;
                 }
-                V::Num(count * sign)
+                holidays.sort_by(f64::total_cmp);
+                holidays.dedup();
+                count -= holidays
+                    .iter()
+                    .filter(|&&h| (from..=to).contains(&h) && workday(h))
+                    .count() as i64;
+                V::Num(count as f64 * sign)
             }
             "PMT" | "FV" | "PV" | "NPER" => {
                 let rate = num!(0);
@@ -1879,8 +2246,71 @@ impl Context<'_> {
     }
 }
 
+/// Visits each position of a `rows` by `cols` shape where any of `tables` stores a value,
+/// by `visit(row, column)`; returns how many positions it left, where every table is
+/// blank.
+fn positions(
+    rows: usize,
+    cols: usize,
+    tables: &[&Table],
+    mut visit: impl FnMut(usize, usize),
+) -> u64 {
+    let (stored_rows, stored_cols) = tables.iter().fold((0, 0), |(r, c), t| {
+        let (tr, tc) = t.stored_size();
+        (r.max(tr), c.max(tc))
+    });
+    let (stored_rows, stored_cols) = (stored_rows.min(rows), stored_cols.min(cols));
+    for r in 0..stored_rows {
+        for c in 0..stored_cols {
+            visit(r, c);
+        }
+    }
+    (rows as u64 * cols as u64) - (stored_rows as u64 * stored_cols as u64)
+}
+
+/// The stored values of a row or column of cells, in order, as lookups search them;
+/// cells past them are blank, which no lookup finds.
+fn vector(table: &Table) -> Vec<V> {
+    let (rows, cols) = table.stored_size();
+    if table.rows == 1 {
+        (0..cols).map(|c| table.get(0, c)).collect()
+    } else {
+        (0..rows).map(|r| table.get(r, 0)).collect()
+    }
+}
+
+/// A time of day written `h:mm`, `h:mm:ss`, or either with AM or PM, as a fraction of
+/// a day.
+fn parse_time(text: &str) -> Option<f64> {
+    let text = text.trim().to_ascii_uppercase();
+    let (clock, half) = match text.strip_suffix("AM").or_else(|| text.strip_suffix("PM")) {
+        Some(clock) => (clock.trim_end(), Some(text.ends_with("PM"))),
+        None => (text.as_str(), None),
+    };
+    let parts: Vec<f64> = clock
+        .split(':')
+        .map(|p| p.trim().parse::<f64>().ok().filter(|v| *v >= 0.0))
+        .collect::<Option<Vec<_>>>()?;
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [h, m] => (*h, *m, 0.0),
+        [h, m, s] => (*h, *m, *s),
+        _ => return None,
+    };
+    if minutes >= 60.0 || seconds >= 60.0 {
+        return None;
+    }
+    let hours = match half {
+        Some(_) if !(1.0..=12.0).contains(&hours) => return None,
+        Some(pm) => hours % 12.0 + if pm { 12.0 } else { 0.0 },
+        None => hours,
+    };
+    Some((hours * 3600.0 + minutes * 60.0 + seconds) / 86_400.0)
+}
+
 fn days_in_month(year: i64, month: i64) -> i64 {
-    let total = year * 12 + (month - 1);
+    let total = year
+        .saturating_mul(12)
+        .saturating_add(month.saturating_sub(1));
     let (y, m) = (total.div_euclid(12), total.rem_euclid(12) + 1);
     match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -1890,7 +2320,8 @@ fn days_in_month(year: i64, month: i64) -> i64 {
     }
 }
 
-/// A date written `yyyy-mm-dd` or `m/d/yyyy`.
+/// A date written `yyyy-mm-dd` or `m/d/yyyy` (two-digit years 00 to 29 in the 2000s, 30
+/// to 99 in the 1900s), when the day is on the calendar.
 fn parse_date(text: &str, date1904: bool) -> Option<f64> {
     let text = text.trim();
     let parts: Vec<i64> = text
@@ -1905,6 +2336,18 @@ fn parse_date(text: &str, date1904: bool) -> Option<f64> {
     } else {
         (parts[2], parts[0], parts[1])
     };
+    let y = match y {
+        0..=29 => y + 2000,
+        30..=99 => y + 1900,
+        _ => y,
+    };
+    let leap_1900 = !date1904 && (y, m, d) == (1900, 2, 29);
+    if !(1900..=9999).contains(&y)
+        || !(1..=12).contains(&m)
+        || !(1..=days_in_month(y, m)).contains(&d) && !leap_1900
+    {
+        return None;
+    }
     Some(serial(y, m, d, date1904))
 }
 

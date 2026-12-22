@@ -5,15 +5,16 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use goat_common::GoatError;
 use serde_json::Value;
 
-use crate::formula::eval::{self, Area, Source, Unsupported, V};
-use crate::formula::{Token, render, tokenize};
+use crate::formula::eval::{self, Source, Unsupported, V};
 use crate::sheet::cells::{Range, column_name, parse_range, parse_ref};
 use crate::xml::{NodeId, Ns, Xml};
 
+use super::refs::{self, Move, range_text};
 use super::{Edits, Op, escape, escape_attr};
 
 pub const OPERATIONS: &[&str] = &[
@@ -78,29 +79,36 @@ const SHEET_ORDER: &[&str] = &[
     "extLst",
 ];
 
-/// A number as a cell stores it: integers plainly, others in the shortest form that
-/// reads back exactly.
-fn number_text(n: f64) -> String {
-    if n.fract() == 0.0 && n.abs() < 1e15 {
-        format!("{}", n as i64)
-    } else if n != 0.0 && (n.abs() >= 1e15 || n.abs() < 1e-5) {
-        let mut out = String::new();
-        let _ = write!(out, "{n:E}");
-        out
-    } else {
-        format!("{n}")
+/// A value as a cell stores it: its type (`None` for a number) and the text of its
+/// `<v>`. Numbers are written plainly when whole and otherwise in the shortest form that
+/// reads back exactly; a number that is not finite, which no cell holds, is `#NUM!`.
+fn stored(value: &V) -> (Option<&'static str>, String) {
+    match value {
+        // A formula that reads an empty cell shows 0.
+        V::Blank | V::Array(_) => (None, "0".to_owned()),
+        V::Num(n) if !n.is_finite() => (Some("e"), "#NUM!".to_owned()),
+        V::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => (None, format!("{}", *n as i64)),
+        V::Num(n) if *n != 0.0 && (n.abs() >= 1e15 || n.abs() < 1e-5) => {
+            let mut out = String::new();
+            let _ = write!(out, "{n:E}");
+            (None, out)
+        }
+        V::Num(n) => (None, format!("{n}")),
+        V::Text(t) => (Some("str"), t.to_string()),
+        V::Bool(b) => (Some("b"), u8::from(*b).to_string()),
+        V::Err(e) => (Some("e"), (*e).to_owned()),
     }
 }
 
 /// A sheet entry of the workbook part.
-struct Entry {
-    name: String,
+pub struct Entry {
+    pub name: String,
     node: NodeId,
-    part: String,
+    pub part: String,
     rid: String,
 }
 
-fn entries(edits: &mut Edits<'_>, main: &str) -> Result<Vec<Entry>, GoatError> {
+pub fn entries(edits: &mut Edits<'_>, main: &str) -> Result<Vec<Entry>, GoatError> {
     let rels = edits.rels(main)?;
     let xml = edits.read(main)?;
     let Some(list) = xml.child(xml.root(), Ns::X, "sheets") else {
@@ -230,8 +238,20 @@ fn prefixed(text: &str, prefix: &str) -> String {
     out
 }
 
-fn attr_u32(xml: &Xml, node: NodeId, name: &str) -> Option<u32> {
+pub fn attr_u32(xml: &Xml, node: NodeId, name: &str) -> Option<u32> {
     xml.attr(node, Ns::None, name).and_then(|v| v.parse().ok())
+}
+
+/// The format column `col` (from 0) gives its cells, from the sheet's column list.
+fn column_style(xml: &Xml, col: u32) -> Option<String> {
+    let cols = xml.child(xml.root(), Ns::X, "cols")?;
+    xml.children_named(cols, Ns::X, "col")
+        .find(|&c| {
+            attr_u32(xml, c, "min").is_some_and(|m| m <= col + 1)
+                && attr_u32(xml, c, "max").is_some_and(|m| m > col)
+        })
+        .and_then(|c| xml.attr(c, Ns::None, "style").map(|s| s.into_owned()))
+        .filter(|s| s != "0")
 }
 
 /// The row element for `row` (from 0), created in order when missing.
@@ -256,7 +276,7 @@ fn row_node(xml: &mut Xml, data: NodeId, row: u32) -> Result<NodeId, GoatError> 
 }
 
 /// The cell element at (col, row), created in order when missing.
-fn cell_node(xml: &mut Xml, col: u32, row: u32) -> Result<NodeId, GoatError> {
+pub fn cell_node(xml: &mut Xml, col: u32, row: u32) -> Result<NodeId, GoatError> {
     let data = sheet_child(xml, "sheetData")?;
     let row_element = row_node(xml, data, row)?;
     let mut before = None;
@@ -271,12 +291,15 @@ fn cell_node(xml: &mut Xml, col: u32, row: u32) -> Result<NodeId, GoatError> {
         }
     }
     let node = x_fragment(xml, &format!("<c r=\"{}{}\"/>", column_name(col), row + 1))?;
-    // A new cell takes its row's or column's format.
-    if let Some(style) = xml.attr(row_element, Ns::None, "s").map(|s| s.into_owned())
-        && xml
-            .attr(row_element, Ns::None, "customFormat")
-            .is_some_and(|v| v == "1" || v == "true")
-    {
+    // A new cell takes its row's format, or else its column's, as Excel gives it.
+    let row_style = xml
+        .attr(row_element, Ns::None, "s")
+        .map(|s| s.into_owned())
+        .filter(|_| {
+            xml.attr(row_element, Ns::None, "customFormat")
+                .is_some_and(|v| v == "1" || v == "true")
+        });
+    if let Some(style) = row_style.or_else(|| column_style(xml, col)) {
         xml.set_attr(node, "s", &style);
     }
     match before {
@@ -286,38 +309,76 @@ fn cell_node(xml: &mut Xml, col: u32, row: u32) -> Result<NodeId, GoatError> {
     Ok(node)
 }
 
-/// Writes a value into a cell: a number, text, a boolean, nothing, or a formula when the
-/// text starts with `=`.
-fn write_value(xml: &mut Xml, cell: NodeId, value: &Value) -> Result<(), GoatError> {
+/// Empties a cell of its value and formula.
+fn clear(xml: &mut Xml, cell: NodeId) {
     let children: Vec<NodeId> = xml.children(cell).collect();
     for child in children {
         xml.detach(child);
     }
     xml.remove_attr(cell, "t");
+}
+
+/// Writes `text` into a cell as text.
+pub fn write_text(xml: &mut Xml, cell: NodeId, text: &str) -> Result<(), GoatError> {
+    clear(xml, cell);
+    xml.set_attr(cell, "t", "inlineStr");
+    let is = x_fragment(
+        xml,
+        &format!("<is><t xml:space=\"preserve\">{}</t></is>", escape(text)),
+    )?;
+    xml.append_child(cell, is);
+    Ok(())
+}
+
+/// Writes `formula` (without its `=`) into a cell, refusing one no spreadsheet takes.
+fn write_formula(xml: &mut Xml, cell: NodeId, formula: &str) -> Result<(), GoatError> {
+    eval::syntax(formula).map_err(|why| {
+        GoatError::message(format!(
+            "={formula} is not a formula: {why}; to store it as text, start it with '"
+        ))
+    })?;
+    clear(xml, cell);
+    let f = x_fragment(xml, &format!("<f>{}</f>", escape(formula)))?;
+    xml.append_child(cell, f);
+    Ok(())
+}
+
+/// How a value's text is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Text {
+    /// As it is.
+    Literal,
+    /// A formula when it starts with `=`; text after a leading `'` as it is.
+    Typed,
+}
+
+/// Writes a value into a cell: a number, text, a boolean, or nothing; `Text::Typed`
+/// text is read as a user types it into a cell.
+fn write_value(xml: &mut Xml, cell: NodeId, value: &Value, text: Text) -> Result<(), GoatError> {
     match value {
-        Value::Null => {}
+        Value::Null => clear(xml, cell),
         Value::Number(n) => {
-            let n = n.as_f64().unwrap_or(0.0);
-            let v = x_fragment(xml, &format!("<v>{}</v>", number_text(n)))?;
+            let Some(n) = n.as_f64().filter(|n| n.is_finite()) else {
+                return Err(GoatError::message("a cell number must be finite"));
+            };
+            clear(xml, cell);
+            let (_, written) = stored(&V::Num(n));
+            let v = x_fragment(xml, &format!("<v>{written}</v>"))?;
             xml.append_child(cell, v);
         }
         Value::Bool(b) => {
+            clear(xml, cell);
             xml.set_attr(cell, "t", "b");
             let v = x_fragment(xml, &format!("<v>{}</v>", u8::from(*b)))?;
             xml.append_child(cell, v);
         }
-        Value::String(text) if text.starts_with('=') && text.len() > 1 => {
-            let f = x_fragment(xml, &format!("<f>{}</f>", escape(&text[1..])))?;
-            xml.append_child(cell, f);
+        Value::String(value) if text == Text::Typed && value.starts_with('=') => {
+            write_formula(xml, cell, &value[1..])?;
         }
-        Value::String(text) => {
-            xml.set_attr(cell, "t", "inlineStr");
-            let is = x_fragment(
-                xml,
-                &format!("<is><t xml:space=\"preserve\">{}</t></is>", escape(text)),
-            )?;
-            xml.append_child(cell, is);
+        Value::String(value) if text == Text::Typed && value.starts_with('\'') => {
+            write_text(xml, cell, &value[1..])?;
         }
+        Value::String(value) => write_text(xml, cell, value)?,
         _ => {
             return Err(GoatError::message(
                 "a cell value must be a number, text, true or false, or null",
@@ -325,6 +386,35 @@ fn write_value(xml: &mut Xml, cell: NodeId, value: &Value) -> Result<(), GoatErr
         }
     }
     Ok(())
+}
+
+/// Readies the cells `cells` of a sheet part to be written one by one: shared formulas
+/// among them are written out in full, and a write that would change part of an array
+/// formula fails, as Excel refuses it.
+fn prepare_writes(
+    edits: &mut Edits<'_>,
+    part: &str,
+    sheet: &str,
+    cells: &[(u32, u32)],
+) -> Result<(), GoatError> {
+    let xml = edits.read(part)?;
+    let inside = |range: &Range, &(col, row): &(u32, u32)| {
+        (range.c1..=range.c2).contains(&col) && (range.r1..=range.r2).contains(&row)
+    };
+    for array in refs::arrays(xml) {
+        let size = u64::from(array.c2 - array.c1 + 1) * u64::from(array.r2 - array.r1 + 1);
+        let covered = cells.iter().filter(|cell| inside(&array, cell)).count() as u64;
+        if covered > 0 && covered < size && size > 1 {
+            return crate::package::fail(format!(
+                "{sheet}!{} holds one array formula; write all of its cells or none",
+                range_text(&array)
+            ));
+        }
+    }
+    let written: std::collections::HashSet<(u32, u32)> = cells.iter().copied().collect();
+    refs::unshare(edits, part, &|group, _| {
+        group.iter().any(|cell| written.contains(cell))
+    })
 }
 
 fn range_of(op: &Op<'_>, key: &str) -> Result<Range, GoatError> {
@@ -355,32 +445,28 @@ fn cell_of(op: &Op<'_>, key: &str) -> Result<(u32, u32), GoatError> {
     Ok((col, row))
 }
 
-fn range_text(range: &Range) -> String {
-    let a = format!("{}{}", column_name(range.c1), range.r1 + 1);
-    if range.c1 == range.c2 && range.r1 == range.r2 {
-        a
-    } else {
-        format!("{a}:{}{}", column_name(range.c2), range.r2 + 1)
-    }
-}
-
 pub fn apply(edits: &mut Edits<'_>, main: &str, op: &Op<'_>) -> Result<(), GoatError> {
     match op.name {
         "set" => {
             op.only(&["sheet", "cell", "value", "formula"])?;
             let (name, part) = sheet_of(edits, main, op)?;
             let (col, row) = cell_of(op, "cell")?;
-            let value = match (op.value("value"), op.opt_str("formula")?) {
-                (None, Some(formula)) => {
-                    Value::String(format!("={}", formula.trim_start_matches('=')))
-                }
-                (Some(value), None) => value.clone(),
-                (None, None) => Value::Null,
-                (Some(_), Some(_)) => return op.fail("give value or formula, not both"),
-            };
+            let (value, formula) = (op.value("value"), op.opt_str("formula")?);
+            if value.is_some() && formula.is_some() {
+                return op.fail("give value or formula, not both");
+            }
+            prepare_writes(edits, &part, &name, &[(col, row)]).map_err(|e| op.error(e))?;
             let xml = edits.write(&part)?;
             let cell = cell_node(xml, col, row)?;
-            write_value(xml, cell, &value).map_err(|e| op.error(e))?;
+            // A value is stored as given, even text that starts with `=`.
+            match (formula, value) {
+                (Some(formula), _) => {
+                    write_formula(xml, cell, formula.strip_prefix('=').unwrap_or(formula))
+                }
+                (None, Some(value)) => write_value(xml, cell, value, Text::Literal),
+                (None, None) => write_value(xml, cell, &Value::Null, Text::Literal),
+            }
+            .map_err(|e| op.error(e))?;
             edits.changed_cells.insert((name, col, row));
             Ok(())
         }
@@ -403,17 +489,23 @@ pub fn apply(edits: &mut Edits<'_>, main: &str, op: &Op<'_>) -> Result<(), GoatE
                     end_row.min(u64::from(u32::MAX)) as u32,
                 )?;
             }
+            let cells: Vec<(u32, u32)> = rows
+                .iter()
+                .enumerate()
+                .flat_map(|(dr, row)| {
+                    (0..row.len()).map(move |dc| (c0 + dc as u32, r0 + dr as u32))
+                })
+                .collect();
+            prepare_writes(edits, &part, &name, &cells).map_err(|e| op.error(e))?;
             let xml = edits.write(&part)?;
-            let mut written = Vec::new();
-            for (dr, row) in rows.iter().enumerate() {
-                for (dc, value) in row.iter().enumerate() {
-                    let (col, r) = (c0 + dc as u32, r0 + dr as u32);
-                    let cell = cell_node(xml, col, r)?;
-                    write_value(xml, cell, value).map_err(|e| op.error(e))?;
-                    written.push((name.clone(), col, r));
-                }
+            for (&(col, r), value) in cells.iter().zip(rows.iter().flatten()) {
+                let cell = cell_node(xml, col, r)?;
+                write_value(xml, cell, value, Text::Typed)
+                    .map_err(|e| op.error(format!("{}{}: {e}", column_name(col), r + 1)))?;
             }
-            edits.changed_cells.extend(written);
+            edits
+                .changed_cells
+                .extend(cells.into_iter().map(|(col, r)| (name.clone(), col, r)));
             Ok(())
         }
         "format" => {
@@ -536,6 +628,7 @@ pub fn apply(edits: &mut Edits<'_>, main: &str, op: &Op<'_>) -> Result<(), GoatE
                 ));
             };
             let (first, last) = (first.min(last), first.max(last));
+            on_sheet(op, last, 0)?;
             let width = op.f64("width")?;
             if !(0.0..=255.0).contains(&width) {
                 return op.fail("width must be from 0 to 255 characters");
@@ -557,6 +650,7 @@ pub fn apply(edits: &mut Edits<'_>, main: &str, op: &Op<'_>) -> Result<(), GoatE
             if first == 0 || last == 0 {
                 return op.fail("rows are numbered from 1");
             }
+            on_sheet(op, 0, first.max(last) - 1)?;
             let height = op.f64("height")?;
             if !(0.0..=409.0).contains(&height) {
                 return op.fail("height must be from 0 to 409 points");
@@ -572,7 +666,6 @@ pub fn apply(edits: &mut Edits<'_>, main: &str, op: &Op<'_>) -> Result<(), GoatE
         }
         "insert_rows" | "delete_rows" | "insert_columns" | "delete_columns" => {
             op.only(&["sheet", "at", "count"])?;
-            let (name, _) = sheet_of(edits, main, op)?;
             let rows = op.name.ends_with("rows");
             let at = match op.value("at") {
                 Some(Value::Number(n)) => n.as_u64().filter(|n| *n > 0).map(|n| n as u32 - 1),
@@ -604,7 +697,21 @@ pub fn apply(edits: &mut Edits<'_>, main: &str, op: &Op<'_>) -> Result<(), GoatE
             } else {
                 -i64::from(count)
             };
-            move_cells(edits, main, &name, rows, at, delta).map_err(|e| op.error(e))?;
+            let (name, part) = sheet_of(edits, main, op)?;
+            refs::apply(
+                edits,
+                main,
+                &Move::Shift {
+                    sheet: &name,
+                    rows,
+                    at,
+                    delta,
+                },
+            )
+            .map_err(|e| op.error(e))?;
+            if delta > 0 && at > 0 {
+                format_inserted(edits, &part, rows, at, count)?;
+            }
             edits.recalculate_all = true;
             Ok(())
         }
@@ -643,16 +750,27 @@ pub fn apply(edits: &mut Edits<'_>, main: &str, op: &Op<'_>) -> Result<(), GoatE
                 ),
             )?;
             let existing: Vec<NodeId> = workbook.children_named(sheets, Ns::X, "sheet").collect();
-            match op.opt_usize("at")? {
+            let count = existing.len() as u32;
+            let position = match op.opt_usize("at")? {
                 Some(at) if at >= 1 && at <= existing.len() => {
-                    workbook.insert_before(existing[at - 1], node)
+                    workbook.insert_before(existing[at - 1], node);
+                    (at - 1) as u32
                 }
                 Some(at) if at != existing.len() + 1 => {
                     return op.fail(format!("at must be from 1 to {}", existing.len() + 1));
                 }
-                _ => workbook.append_child(sheets, node),
-            }
-            Ok(())
+                _ => {
+                    workbook.append_child(sheets, node);
+                    count
+                }
+            };
+            // Sheets after the new one are one place further on.
+            refs::renumber(
+                edits,
+                main,
+                &|i| Some(if i >= position { i + 1 } else { i }),
+                count + 1,
+            )
         }
         "rename_sheet" => {
             op.only(&["from", "to"])?;
@@ -672,17 +790,7 @@ pub fn apply(edits: &mut Edits<'_>, main: &str, op: &Op<'_>) -> Result<(), GoatE
             let old = entry.name.clone();
             let node = entry.node;
             edits.write(main)?.set_attr(node, "name", to);
-            rewrite_formulas(edits, main, &mut |_, tokens| {
-                for token in tokens.iter_mut() {
-                    if let Token::Reference(text) = token
-                        && let Some((sheet, rest)) = text.rsplit_once('!')
-                        && unquote(sheet).eq_ignore_ascii_case(&old)
-                    {
-                        *text = format!("{}!{rest}", quote_sheet(to));
-                    }
-                }
-            })?;
-            Ok(())
+            refs::apply(edits, main, &Move::Rename { from: &old, to }).map_err(|e| op.error(e))
         }
         "delete_sheet" => {
             op.only(&["name"])?;
@@ -701,56 +809,22 @@ pub fn apply(edits: &mut Edits<'_>, main: &str, op: &Op<'_>) -> Result<(), GoatE
                 entry.node,
                 entry.name.clone(),
             );
-            {
-                let workbook = edits.write(main)?;
-                workbook.detach(node);
-                // Names local to the sheet go; later sheets' local names move down.
-                if let Some(names) = workbook.child(workbook.root(), Ns::X, "definedNames") {
-                    let defined: Vec<NodeId> = workbook
-                        .children_named(names, Ns::X, "definedName")
-                        .collect();
-                    for defined_node in defined {
-                        match attr_u32(workbook, defined_node, "localSheetId") {
-                            Some(local) if local as usize == index => workbook.detach(defined_node),
-                            Some(local) if local as usize > index => {
-                                workbook.set_attr(
-                                    defined_node,
-                                    "localSheetId",
-                                    &(local - 1).to_string(),
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                // The active tab must still name a sheet.
-                if let Some(view) = workbook
-                    .child(workbook.root(), Ns::X, "bookViews")
-                    .and_then(|v| workbook.child(v, Ns::X, "workbookView"))
-                {
-                    workbook.set_attr(view, "activeTab", "0");
-                    workbook.remove_attr(view, "firstSheet");
-                }
-            }
+            edits.write(main)?.detach(node);
             edits.remove_rel(main, &rid)?;
             edits.remove(&part)?;
-            let mut lost = false;
-            rewrite_formulas(edits, main, &mut |_, tokens| {
-                for token in tokens.iter_mut() {
-                    if let Token::Reference(text) = token
-                        && let Some((sheet, _)) = text.rsplit_once('!')
-                        && unquote(sheet).eq_ignore_ascii_case(&old)
-                    {
-                        *token = Token::Error("#REF!".into());
-                        lost = true;
-                    }
-                }
-            })?;
-            if lost {
-                edits.warnings.note(&format!(
-                    "formulas that read the deleted sheet {old:?} now give #REF!"
-                ));
-            }
+            // Names local to the sheet go; later sheets are one place nearer.
+            let index = index as u32;
+            refs::renumber(
+                edits,
+                main,
+                &|i| match i.cmp(&index) {
+                    std::cmp::Ordering::Less => Some(i),
+                    std::cmp::Ordering::Equal => None,
+                    std::cmp::Ordering::Greater => Some(i - 1),
+                },
+                list.len() as u32 - 1,
+            )?;
+            refs::apply(edits, main, &Move::Remove { sheet: &old }).map_err(|e| op.error(e))?;
             edits.recalculate_all = true;
             Ok(())
         }
@@ -774,23 +848,15 @@ fn check_sheet_name(op: &Op<'_>, name: &str) -> Result<(), GoatError> {
     Ok(())
 }
 
-fn unquote(sheet: &str) -> String {
-    sheet.trim_matches('\'').replace("''", "'")
-}
-
-fn quote_sheet(name: &str) -> String {
-    if name.chars().all(|c| c.is_alphanumeric() || c == '_')
-        && !name.starts_with(|c: char| c.is_ascii_digit())
-    {
-        name.to_owned()
-    } else {
-        format!("'{}'", name.replace('\'', "''"))
-    }
-}
-
+/// The format a cell shows: its own, else its row's, else its column's.
 fn existing_style(xml: &Xml, col: u32, row: u32) -> u32 {
+    let column = || {
+        column_style(xml, col)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    };
     let Some(data) = xml.child(xml.root(), Ns::X, "sheetData") else {
-        return 0;
+        return column();
     };
     for row_node in xml.children_named(data, Ns::X, "row") {
         if attr_u32(xml, row_node, "r") != Some(row + 1) {
@@ -801,9 +867,15 @@ fn existing_style(xml: &Xml, col: u32, row: u32) -> u32 {
                 return attr_u32(xml, cell, "s").unwrap_or(0);
             }
         }
-        return attr_u32(xml, row_node, "s").unwrap_or(0);
+        let custom = xml
+            .attr(row_node, Ns::None, "customFormat")
+            .is_some_and(|v| v == "1" || v == "true");
+        return match attr_u32(xml, row_node, "s") {
+            Some(style) if custom => style,
+            _ => column(),
+        };
     }
-    0
+    column()
 }
 
 /// A copy of cell format `base` with the operation's changes; its index.
@@ -1098,264 +1170,6 @@ fn set_column_width(xml: &mut Xml, first: u32, last: u32, width: f64) -> Result<
     Ok(())
 }
 
-/// Moves one coordinate by an insertion (`delta` > 0) or deletion (`delta` < 0) at `at`;
-/// `None` when a deletion removes it.
-fn moved(index: u32, at: u32, delta: i64) -> Option<u32> {
-    if index < at {
-        return Some(index);
-    }
-    if delta < 0 && i64::from(index) < i64::from(at) - delta {
-        return None;
-    }
-    u32::try_from(i64::from(index) + delta).ok()
-}
-
-/// A range after an insertion or deletion: its ends move, and a deletion inside it
-/// shrinks it; `None` when it is deleted whole.
-fn moved_range(range: Range, rows: bool, at: u32, delta: i64) -> Option<Range> {
-    let (a, b) = if rows {
-        (range.r1, range.r2)
-    } else {
-        (range.c1, range.c2)
-    };
-    let (a, b) = if delta < 0 {
-        let end = i64::from(at) - delta;
-        let first = moved(a, at, delta).or_else(|| u32::try_from(i64::from(at)).ok());
-        let last = if i64::from(b) < end && b >= at {
-            u32::try_from(i64::from(at) - 1).ok()
-        } else {
-            moved(b, at, delta)
-        };
-        match (first, last) {
-            (Some(first), Some(last)) if first <= last && !(a >= at && i64::from(b) < end) => {
-                (first, last)
-            }
-            _ => return None,
-        }
-    } else {
-        (moved(a, at, delta)?, moved(b, at, delta)?)
-    };
-    Some(if rows {
-        Range {
-            r1: a,
-            r2: b,
-            ..range
-        }
-    } else {
-        Range {
-            c1: a,
-            c2: b,
-            ..range
-        }
-    })
-}
-
-/// One planned change to a part's tree, so that parts an operation leaves alone are not
-/// written anew.
-enum Change {
-    Attr(NodeId, &'static str, String),
-    RemoveAttr(NodeId, &'static str),
-    Text(NodeId, String),
-    Detach(NodeId),
-}
-
-/// Applies `changes` to `part`, writing it only when there are any.
-fn commit(edits: &mut Edits<'_>, part: &str, changes: Vec<Change>) -> Result<(), GoatError> {
-    if changes.is_empty() {
-        return Ok(());
-    }
-    let xml = edits.write(part)?;
-    for change in changes {
-        match change {
-            Change::Attr(node, name, value) => xml.set_attr(node, name, &value),
-            Change::RemoveAttr(node, name) => xml.remove_attr(node, name),
-            Change::Text(node, text) => xml.set_text(node, &text),
-            Change::Detach(node) => xml.detach(node),
-        }
-    }
-    Ok(())
-}
-
-/// Moves the cells, merges, formats, links, and drawings of sheet `name`, and every
-/// formula that reads it, for rows or columns inserted or deleted at `at`.
-fn move_cells(
-    edits: &mut Edits<'_>,
-    main: &str,
-    name: &str,
-    rows: bool,
-    at: u32,
-    delta: i64,
-) -> Result<(), GoatError> {
-    let list = entries(edits, main)?;
-    let Some(entry) = list.iter().find(|e| e.name.eq_ignore_ascii_case(name)) else {
-        return crate::package::fail(format!("the workbook has no sheet {name:?}"));
-    };
-    let part = entry.part.clone();
-    let mut changes = Vec::new();
-    let xml = edits.read(&part)?;
-    if let Some(data) = xml.child(xml.root(), Ns::X, "sheetData") {
-        for row_node in xml.children_named(data, Ns::X, "row") {
-            let Some(r) = attr_u32(xml, row_node, "r").and_then(|r| r.checked_sub(1)) else {
-                continue;
-            };
-            if rows {
-                match moved(r, at, delta) {
-                    Some(new) if new == r => continue,
-                    Some(new) if new >= 1_048_576 => {
-                        return crate::package::fail(format!(
-                            "row {} would be pushed past the last row of the sheet",
-                            r + 1
-                        ));
-                    }
-                    Some(new) => changes.push(Change::Attr(row_node, "r", (new + 1).to_string())),
-                    None => {
-                        changes.push(Change::Detach(row_node));
-                        continue;
-                    }
-                }
-            }
-            let mut moved_any = false;
-            for cell in xml.children_named(row_node, Ns::X, "c") {
-                let Some((c, cr)) = xml.attr(cell, Ns::None, "r").and_then(|r| parse_ref(&r))
-                else {
-                    continue;
-                };
-                let (new_c, new_r) = if rows {
-                    (Some(c), moved(cr, at, delta))
-                } else {
-                    (moved(c, at, delta), Some(cr))
-                };
-                match (new_c, new_r) {
-                    (Some(nc), Some(nr)) if (nc, nr) == (c, cr) => {}
-                    (Some(nc), Some(_)) if nc >= 16_384 => {
-                        return crate::package::fail(format!(
-                            "column {} would be pushed past the last column of the sheet",
-                            column_name(c)
-                        ));
-                    }
-                    (Some(nc), Some(nr)) => {
-                        changes.push(Change::Attr(
-                            cell,
-                            "r",
-                            format!("{}{}", column_name(nc), nr + 1),
-                        ));
-                        moved_any = true;
-                    }
-                    _ => {
-                        changes.push(Change::Detach(cell));
-                        moved_any = true;
-                    }
-                }
-            }
-            // The column span a row declares no longer holds.
-            if !rows && moved_any && xml.attr(row_node, Ns::None, "spans").is_some() {
-                changes.push(Change::RemoveAttr(row_node, "spans"));
-            }
-        }
-    }
-    // Ranges named in the sheet's own elements.
-    for node in xml.descendants(xml.root()) {
-        let attribute = match xml.local(node) {
-            "mergeCell" | "hyperlink" | "dimension" => "ref",
-            "conditionalFormatting" | "dataValidation" | "selection" => "sqref",
-            _ => continue,
-        };
-        let Some(value) = xml.attr(node, Ns::None, attribute) else {
-            continue;
-        };
-        let new: Vec<String> = value
-            .split_whitespace()
-            .filter_map(|text| parse_range(text).and_then(|r| moved_range(r, rows, at, delta)))
-            .map(|r| range_text(&r))
-            .collect();
-        let new = new.join(" ");
-        if new == value.split_whitespace().collect::<Vec<_>>().join(" ") {
-            continue;
-        }
-        if !new.is_empty() {
-            changes.push(Change::Attr(node, attribute, new));
-        } else if matches!(xml.local(node), "dimension" | "selection") {
-            changes.push(Change::Attr(node, attribute, "A1".into()));
-        } else {
-            changes.push(Change::Detach(node));
-        }
-    }
-    if !rows && let Some(cols) = xml.child(xml.root(), Ns::X, "cols") {
-        for spec in xml.children_named(cols, Ns::X, "col") {
-            let min = attr_u32(xml, spec, "min").unwrap_or(1).saturating_sub(1);
-            let max = attr_u32(xml, spec, "max").unwrap_or(1).saturating_sub(1);
-            match moved_range(
-                Range {
-                    c1: min,
-                    c2: max,
-                    r1: 0,
-                    r2: 0,
-                },
-                false,
-                at,
-                delta,
-            ) {
-                Some(r) if (r.c1, r.c2) == (min, max) => {}
-                Some(r) => {
-                    changes.push(Change::Attr(spec, "min", (r.c1 + 1).to_string()));
-                    changes.push(Change::Attr(spec, "max", (r.c2 + 1).to_string()));
-                }
-                None => changes.push(Change::Detach(spec)),
-            }
-        }
-    }
-    commit(edits, &part, changes)?;
-    if delta > 0 && at > 0 {
-        format_inserted(edits, &part, rows, at, delta as u32)?;
-    }
-    // Drawings anchored to cells move with them.
-    let rels = edits.rels(&part)?;
-    if let Some(drawing) = rels.by_kind("drawing").map(|r| r.target.clone()) {
-        let xml = edits.read(&drawing)?;
-        let local = if rows { "row" } else { "col" };
-        let mut changes = Vec::new();
-        for marker in xml
-            .descendants(xml.root())
-            .filter(|&n| matches!(xml.local(n), "from" | "to"))
-        {
-            if let Some(node) = xml.children(marker).find(|&c| xml.local(c) == local)
-                && let Ok(index) = xml.text(node).trim().parse::<u32>()
-            {
-                let new = moved(index, at, delta).unwrap_or(at);
-                if new != index {
-                    changes.push(Change::Text(node, new.to_string()));
-                }
-            }
-        }
-        commit(edits, &drawing, changes)?;
-    }
-    let target = name.to_owned();
-    rewrite_formulas(edits, main, &mut |formula_sheet, tokens| {
-        for token in tokens.iter_mut() {
-            let Token::Reference(text) = token else {
-                continue;
-            };
-            let (sheet, rest) = match text.rsplit_once('!') {
-                Some((sheet, rest)) => (Some(unquote(sheet)), rest.to_owned()),
-                None => (None, text.clone()),
-            };
-            let reads_target = sheet
-                .as_deref()
-                .unwrap_or(formula_sheet)
-                .eq_ignore_ascii_case(&target);
-            if !reads_target {
-                continue;
-            }
-            let replaced = move_reference(&rest, rows, at, delta);
-            *token = match (replaced, text.rsplit_once('!')) {
-                (Some(new), Some((prefix, _))) => Token::Reference(format!("{prefix}!{new}")),
-                (Some(new), None) => Token::Reference(new),
-                (None, _) => Token::Error("#REF!".into()),
-            };
-        }
-    })
-}
-
 /// Gives inserted rows the format of the row above them, and inserted columns the format
 /// and width of the column to their left, as Excel does.
 fn format_inserted(
@@ -1448,91 +1262,36 @@ fn format_inserted(
     Ok(())
 }
 
-/// A reference without its sheet after an insertion or deletion, keeping `$` marks.
-fn move_reference(text: &str, rows: bool, at: u32, delta: i64) -> Option<String> {
-    let parts: Vec<&str> = text.split(':').collect();
-    let range = parse_range(text)?;
-    let new = moved_range(range, rows, at, delta)?;
-    let whole_columns = range.r1 == 0 && range.r2 >= 1_048_575;
-    let whole_rows = range.c1 == 0 && range.c2 >= 16_383;
-    let write = |part: &str, col: u32, row: u32| {
-        let absolute_col = part.starts_with('$');
-        let absolute_row = part.trim_start_matches('$').contains('$');
-        let mut out = String::new();
-        if !whole_rows {
-            if absolute_col {
-                out.push('$');
-            }
-            out.push_str(&column_name(col));
-        }
-        if !whole_columns {
-            if absolute_row {
-                out.push('$');
-            }
-            out.push_str(&(row + 1).to_string());
-        }
-        out
-    };
-    let first = write(parts[0], new.c1, new.r1);
-    if parts.len() == 1 {
-        return Some(first);
-    }
-    Some(format!("{first}:{}", write(parts[1], new.c2, new.r2)))
+/// What a cell holds, for recalculation.
+#[derive(Clone)]
+enum Holds {
+    /// A value, or the stored result of a formula.
+    Value,
+    /// A formula; a shared one written out for this cell.
+    Formula(Rc<str>),
+    /// The first cell of an array formula over a range of more than one cell.
+    Array(Rc<str>),
+    /// Another cell of the array formula or data table whose first cell is at the
+    /// position.
+    Member(u32, u32),
+    /// A formula this evaluator cannot compute, and why.
+    Unevaluable(&'static str),
 }
 
-/// Rewrites every formula in the workbook, and every defined name, with `f` over its
-/// tokens; `f` is given the name of the sheet the formula is on.
-fn rewrite_formulas(
-    edits: &mut Edits<'_>,
-    main: &str,
-    f: &mut dyn FnMut(&str, &mut Vec<Token>),
-) -> Result<(), GoatError> {
-    let list = entries(edits, main)?;
-    let mut rewrite = |sheet: &str, text: &str| -> Option<String> {
-        let mut tokens = tokenize(text);
-        let before = tokens.clone();
-        f(sheet, &mut tokens);
-        (tokens != before).then(|| render(&tokens))
-    };
-    for entry in &list {
-        let xml = edits.read(&entry.part)?;
-        let changes: Vec<Change> = xml
-            .descendants(xml.root())
-            .filter(|&n| matches!(xml.local(n), "f" | "formula"))
-            .filter_map(|node| {
-                let text = xml.text(node);
-                if text.is_empty() {
-                    return None;
-                }
-                rewrite(&entry.name, &text).map(|new| Change::Text(node, new))
-            })
-            .collect();
-        commit(edits, &entry.part, changes)?;
-    }
-    let workbook = edits.read(main)?;
-    let first = list.first().map(|e| e.name.clone()).unwrap_or_default();
-    let changes: Vec<Change> = workbook
-        .child(workbook.root(), Ns::X, "definedNames")
-        .map(|d| {
-            workbook
-                .children_named(d, Ns::X, "definedName")
-                .filter_map(|node| {
-                    let sheet = attr_u32(workbook, node, "localSheetId")
-                        .and_then(|i| list.get(i as usize))
-                        .map_or(first.as_str(), |e| e.name.as_str());
-                    rewrite(sheet, &workbook.text(node)).map(|new| Change::Text(node, new))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    commit(edits, main, changes)
+/// One cell for recalculation: its value, what it holds, and its element.
+struct Slot {
+    value: V,
+    holds: Holds,
+    node: NodeId,
+    /// The cell's format, by index.
+    style: u32,
 }
 
-/// One sheet's cells for recalculation: values, formulas, and their elements.
+/// One sheet's cells for recalculation.
 struct Grid {
     name: String,
     part: String,
-    cells: HashMap<(u32, u32), (V, Option<String>, NodeId)>,
+    cells: HashMap<(u32, u32), Slot>,
     extent: (u32, u32),
 }
 
@@ -1562,23 +1321,173 @@ fn cell_value(xml: &Xml, cell: NodeId, strings: &[crate::sheet::cells::Shared]) 
         Some("e") => raw.map_or(V::Blank, |v| {
             crate::sheet::cf::value_of(&crate::sheet::cells::Value::Error(v.into()))
         }),
+        // A number no cell can hold (`inf`, `NaN`) reads as the error Excel would show.
         _ => raw
             .and_then(|v| v.trim().parse::<f64>().ok())
-            .map_or(V::Blank, V::Num),
+            .map_or(V::Blank, |n| {
+                if n.is_finite() {
+                    V::Num(n)
+                } else {
+                    V::Err("#NUM!")
+                }
+            }),
     }
 }
 
-/// Evaluated cells by (sheet, column, row).
-type Memo = HashMap<(usize, u32, u32), Result<V, Unsupported>>;
+/// The cells of a sheet part, shared formulas written out for each cell, and the cells
+/// of array formulas and data tables tied to their first cells.
+fn read_grid(xml: &Xml, name: &str, part: &str, strings: &[crate::sheet::cells::Shared]) -> Grid {
+    let mut cells = HashMap::new();
+    let mut extent = (0u32, 0u32);
+    let mut shared: HashMap<String, (u32, u32, Rc<str>)> = HashMap::new();
+    let mut blocks: Vec<((u32, u32), Range)> = Vec::new();
+    for cell in xml.descendants(xml.root()).filter(|&n| xml.local(n) == "c") {
+        let Some((col, row)) = xml.attr(cell, Ns::None, "r").and_then(|r| parse_ref(&r)) else {
+            continue;
+        };
+        extent = (extent.0.max(col), extent.1.max(row));
+        let holds = match xml.child(cell, Ns::X, "f") {
+            None => Holds::Value,
+            Some(f) => {
+                let text = xml.text(f);
+                let range = xml
+                    .attr(f, Ns::None, "ref")
+                    .and_then(|r| parse_range(&r))
+                    .filter(|r| r.c1 != r.c2 || r.r1 != r.r2);
+                match xml.attr(f, Ns::None, "t").as_deref() {
+                    Some("shared") => {
+                        let index = xml
+                            .attr(f, Ns::None, "si")
+                            .map_or_else(String::new, |s| s.into_owned());
+                        if !text.is_empty() {
+                            let text: Rc<str> = text.as_ref().into();
+                            shared.insert(index, (col, row, Rc::clone(&text)));
+                            Holds::Formula(text)
+                        } else {
+                            match shared.get(&index) {
+                                Some((mc, mr, base)) => Holds::Formula(
+                                    crate::formula::shift(
+                                        base,
+                                        i64::from(col) - i64::from(*mc),
+                                        i64::from(row) - i64::from(*mr),
+                                    )
+                                    .into(),
+                                ),
+                                None => Holds::Unevaluable("a shared formula with no first cell"),
+                            }
+                        }
+                    }
+                    Some("array") => match range {
+                        Some(range) => {
+                            blocks.push(((col, row), range));
+                            Holds::Array(text.as_ref().into())
+                        }
+                        None => Holds::Formula(text.as_ref().into()),
+                    },
+                    Some("dataTable") => {
+                        if let Some(range) = range {
+                            blocks.push(((col, row), range));
+                        }
+                        Holds::Unevaluable("a data table")
+                    }
+                    _ if text.is_empty() => Holds::Value,
+                    _ => Holds::Formula(text.as_ref().into()),
+                }
+            }
+        };
+        cells.insert(
+            (col, row),
+            Slot {
+                value: cell_value(xml, cell, strings),
+                holds,
+                node: cell,
+                style: attr_u32(xml, cell, "s").unwrap_or(0),
+            },
+        );
+    }
+    for ((mc, mr), range) in blocks {
+        let inside = |&(c, r): &(u32, u32)| {
+            (range.c1..=range.c2).contains(&c) && (range.r1..=range.r2).contains(&r)
+        };
+        let area = u64::from(range.c2 - range.c1 + 1) * u64::from(range.r2 - range.r1 + 1);
+        // Whichever is fewer: the block's positions or the sheet's cells.
+        let members: Vec<(u32, u32)> = if area <= cells.len() as u64 {
+            (range.r1..=range.r2)
+                .flat_map(|r| (range.c1..=range.c2).map(move |c| (c, r)))
+                .collect()
+        } else {
+            cells.keys().copied().filter(|p| inside(p)).collect()
+        };
+        for position in members {
+            if position != (mc, mr)
+                && let Some(slot) = cells.get_mut(&position)
+                && matches!(slot.holds, Holds::Value)
+            {
+                slot.holds = Holds::Member(mc, mr);
+            }
+        }
+    }
+    Grid {
+        name: name.to_owned(),
+        part: part.to_owned(),
+        cells,
+        extent,
+    }
+}
 
+/// The formula text of defined name `name` as sheet `sheet` sees it: its own local name
+/// first, else the workbook's.
+fn defined_text(
+    defined: &[(String, Option<usize>, String)],
+    sheet: usize,
+    name: &str,
+) -> Option<String> {
+    defined
+        .iter()
+        .find(|(n, local, _)| n.eq_ignore_ascii_case(name) && *local == Some(sheet))
+        .or_else(|| {
+            defined
+                .iter()
+                .find(|(n, local, _)| n.eq_ignore_ascii_case(name) && local.is_none())
+        })
+        .map(|(_, _, value)| value.clone())
+}
+
+/// A cell of the workbook: its sheet's index, column, and row.
+type Key = (usize, u32, u32);
+
+/// Evaluated cells.
+type Memo = HashMap<Key, Result<V, Unsupported>>;
+
+#[derive(Clone, Copy)]
 struct Book<'g> {
     grids: &'g [Grid],
     current: usize,
     defined: &'g [(String, Option<usize>, String)],
     date1904: bool,
     dirty: &'g BTreeSet<(usize, u32, u32)>,
-    memo: RefCell<Memo>,
-    active: RefCell<BTreeSet<(usize, u32, u32)>>,
+    memo: &'g RefCell<Memo>,
+    /// Whole results of array formulas, by their first cells.
+    arrays: &'g RefCell<Memo>,
+    active: &'g RefCell<BTreeSet<(usize, u32, u32)>>,
+}
+
+/// The value an array formula's result gives the cell `dc` columns and `dr` rows from
+/// its first cell: a single row or column repeats across the block, and cells past the
+/// result show `#N/A`.
+fn pick(value: &V, dc: u32, dr: u32) -> V {
+    match value {
+        V::Array(table) => {
+            let r = if table.rows == 1 { 0 } else { dr as usize };
+            let c = if table.cols == 1 { 0 } else { dc as usize };
+            if r < table.rows && c < table.cols {
+                table.get(r, c)
+            } else {
+                V::Err("#N/A")
+            }
+        }
+        other => other.clone(),
+    }
 }
 
 impl Book<'_> {
@@ -1592,36 +1501,61 @@ impl Book<'_> {
         }
     }
 
-    /// A cell's value, recalculated first when it is a dirty formula.
+    /// A cell's value, recalculated first when it is dirty.
     fn get(&self, sheet: usize, col: u32, row: u32) -> Result<V, Unsupported> {
         let key = (sheet, col, row);
         if let Some(found) = self.memo.borrow().get(&key) {
             return found.clone();
         }
         let grid = &self.grids[sheet];
-        let Some((value, formula, _)) = grid.cells.get(&(col, row)) else {
+        let Some(slot) = grid.cells.get(&(col, row)) else {
             return Ok(V::Blank);
         };
-        let (Some(formula), true) = (formula, self.dirty.contains(&key)) else {
-            return Ok(value.clone());
+        if !self.dirty.contains(&key) {
+            return Ok(slot.value.clone());
+        }
+        let result = match &slot.holds {
+            Holds::Value => Ok(slot.value.clone()),
+            Holds::Formula(text) => self.evaluate(key, text, false),
+            Holds::Array(text) => self.array(key, text).map(|v| pick(&v, 0, 0)),
+            Holds::Member(mc, mr) => match grid.cells.get(&(*mc, *mr)).map(|s| &s.holds) {
+                Some(Holds::Array(text)) => self
+                    .array((sheet, *mc, *mr), text)
+                    .map(|v| pick(&v, col - mc, row - mr)),
+                Some(Holds::Unevaluable(why)) => Err(Unsupported((*why).into())),
+                _ => Ok(slot.value.clone()),
+            },
+            Holds::Unevaluable(why) => Err(Unsupported((*why).into())),
         };
+        self.memo.borrow_mut().insert(key, result.clone());
+        result
+    }
+
+    fn evaluate(&self, key: (usize, u32, u32), text: &str, array: bool) -> Result<V, Unsupported> {
         if !self.active.borrow_mut().insert(key) {
             return Err(Unsupported("a circular reference".into()));
         }
         let view = Book {
-            grids: self.grids,
-            current: sheet,
-            defined: self.defined,
-            date1904: self.date1904,
-            dirty: self.dirty,
-            memo: RefCell::new(std::mem::take(&mut *self.memo.borrow_mut())),
-            active: RefCell::new(std::mem::take(&mut *self.active.borrow_mut())),
+            current: key.0,
+            ..*self
         };
-        let result = eval::evaluate(formula, &view, (col, row));
-        *self.memo.borrow_mut() = view.memo.into_inner();
-        *self.active.borrow_mut() = view.active.into_inner();
+        let at = (key.1, key.2);
+        let result = if array {
+            eval::evaluate_array(text, &view, at)
+        } else {
+            eval::evaluate(text, &view, at)
+        };
         self.active.borrow_mut().remove(&key);
-        self.memo.borrow_mut().insert(key, result.clone());
+        result
+    }
+
+    /// The whole result of the array formula whose first cell is `key`.
+    fn array(&self, key: (usize, u32, u32), text: &str) -> Result<V, Unsupported> {
+        if let Some(found) = self.arrays.borrow().get(&key) {
+            return found.clone();
+        }
+        let result = self.evaluate(key, text, true);
+        self.arrays.borrow_mut().insert(key, result.clone());
         result
     }
 }
@@ -1635,15 +1569,7 @@ impl Source for Book<'_> {
     }
 
     fn name(&self, name: &str) -> Option<String> {
-        self.defined
-            .iter()
-            .find(|(n, local, _)| n.eq_ignore_ascii_case(name) && *local == Some(self.current))
-            .or_else(|| {
-                self.defined
-                    .iter()
-                    .find(|(n, local, _)| n.eq_ignore_ascii_case(name) && local.is_none())
-            })
-            .map(|(_, _, value)| value.clone())
+        defined_text(self.defined, self.current, name)
     }
 
     fn extent(&self, sheet: Option<&str>) -> (u32, u32) {
@@ -1656,9 +1582,33 @@ impl Source for Book<'_> {
     }
 }
 
-/// Recalculates every formula that reads a changed cell, directly or through other
-/// formulas, and writes the new values. Formulas the evaluator cannot compute lose their
-/// stored value and the workbook asks to be recalculated when opened.
+/// Marks a formula cell dirty and queues it to dirty what reads it; the other cells of
+/// an array formula go with its first cell.
+fn mark(
+    key: Key,
+    members: &HashMap<Key, Vec<(u32, u32)>>,
+    dirty: &mut BTreeSet<Key>,
+    queue: &mut Vec<Key>,
+) {
+    if !dirty.insert(key) {
+        return;
+    }
+    queue.push(key);
+    for &(col, row) in members.get(&key).map_or(&[][..], Vec::as_slice) {
+        let member = (key.0, col, row);
+        if dirty.insert(member) {
+            queue.push(member);
+        }
+    }
+}
+
+/// Recalculates every formula that reads a changed cell, directly, through defined
+/// names, or through other formulas, and writes the new values; shared formulas are
+/// computed for each of their cells and array formulas over their whole ranges. A
+/// formula whose reads cannot be followed (tables, INDIRECT, OFFSET, other workbooks) is
+/// recalculated after any change. Formulas the evaluator cannot compute lose their
+/// stored value, are named in a warning, and the workbook asks to be recalculated when
+/// opened. Chart caches that show changed cells are refreshed.
 pub fn recalculate(edits: &mut Edits<'_>, main: &str) -> Result<(), GoatError> {
     let changed_cells = std::mem::take(&mut edits.changed_cells);
     let everything = edits.recalculate_all;
@@ -1687,25 +1637,7 @@ pub fn recalculate(edits: &mut Edits<'_>, main: &str) -> Result<(), GoatError> {
     let mut grids = Vec::new();
     for entry in &list {
         let xml = edits.read(&entry.part)?;
-        let mut cells = HashMap::new();
-        let mut extent = (0u32, 0u32);
-        for cell in xml.descendants(xml.root()).filter(|&n| xml.local(n) == "c") {
-            let Some((col, row)) = xml.attr(cell, Ns::None, "r").and_then(|r| parse_ref(&r)) else {
-                continue;
-            };
-            let formula = xml
-                .child(cell, Ns::X, "f")
-                .map(|f| xml.text(f).into_owned())
-                .filter(|f| !f.is_empty());
-            extent = (extent.0.max(col), extent.1.max(row));
-            cells.insert((col, row), (cell_value(xml, cell, &strings), formula, cell));
-        }
-        grids.push(Grid {
-            name: entry.name.clone(),
-            part: entry.part.clone(),
-            cells,
-            extent,
-        });
+        grids.push(read_grid(xml, &entry.name, &entry.part, &strings));
     }
     let (defined, date1904) = {
         let workbook = edits.read(main)?;
@@ -1732,24 +1664,37 @@ pub fn recalculate(edits: &mut Edits<'_>, main: &str) -> Result<(), GoatError> {
             .is_some_and(|v| v == "1" || v == "true");
         (defined, date1904)
     };
-    // The formulas to recalculate: all after a structural change, else those reading a
-    // changed cell, followed through the formulas that read them.
+    // Every formula and what it reads, names followed.
+    let mut formula_cells: Vec<((usize, u32, u32), eval::Reads)> = Vec::new();
+    let mut members: HashMap<(usize, u32, u32), Vec<(u32, u32)>> = HashMap::new();
+    for (index, grid) in grids.iter().enumerate() {
+        for (&(col, row), slot) in &grid.cells {
+            let reads = match &slot.holds {
+                Holds::Formula(text) | Holds::Array(text) => {
+                    eval::references(text, &|name| defined_text(&defined, index, name))
+                }
+                Holds::Unevaluable(_) => eval::Reads {
+                    areas: Vec::new(),
+                    unknown: true,
+                },
+                Holds::Member(mc, mr) => {
+                    members
+                        .entry((index, *mc, *mr))
+                        .or_default()
+                        .push((col, row));
+                    continue;
+                }
+                Holds::Value => continue,
+            };
+            formula_cells.push(((index, col, row), reads));
+        }
+    }
     let mut dirty: BTreeSet<(usize, u32, u32)> = BTreeSet::new();
-    let formula_cells: Vec<(usize, u32, u32, Vec<Area>)> = grids
-        .iter()
-        .enumerate()
-        .flat_map(|(index, grid)| {
-            grid.cells
-                .iter()
-                .filter_map(move |(&(col, row), (_, formula, _))| {
-                    formula
-                        .as_ref()
-                        .map(|f| (index, col, row, eval::references(f)))
-                })
-        })
-        .collect();
+    let mut queue: Vec<(usize, u32, u32)> = Vec::new();
     if everything {
-        dirty.extend(formula_cells.iter().map(|(s, c, r, _)| (*s, *c, *r)));
+        for (key, _) in &formula_cells {
+            mark(*key, &members, &mut dirty, &mut queue);
+        }
     } else {
         let mut changed: Vec<(usize, u32, u32)> = changed_cells
             .iter()
@@ -1760,23 +1705,31 @@ pub fn recalculate(edits: &mut Edits<'_>, main: &str) -> Result<(), GoatError> {
                     .map(|i| (i, *c, *r))
             })
             .collect();
-        for &(sheet, col, row) in &changed {
+        for &(sheet, col, row) in &changed.clone() {
             if grids[sheet]
                 .cells
                 .get(&(col, row))
-                .is_some_and(|(_, f, _)| f.is_some())
+                .is_some_and(|s| !matches!(s.holds, Holds::Value | Holds::Member(..)))
             {
-                dirty.insert((sheet, col, row));
+                mark((sheet, col, row), &members, &mut dirty, &mut changed);
+            }
+        }
+        // What a formula reads without naming it may be anything that changed.
+        if !changed.is_empty() {
+            for (key, reads) in &formula_cells {
+                if reads.unknown {
+                    mark(*key, &members, &mut dirty, &mut changed);
+                }
             }
         }
         // Each area a formula reads, filed under the bands of 64 rows it covers; areas
         // over many bands (whole columns) are checked for every change.
         const BAND: u32 = 64;
-        let mut watched: Vec<(usize, usize, &Area)> = Vec::new();
+        let mut watched: Vec<(usize, usize, &eval::Area)> = Vec::new();
         let mut bands: HashMap<(usize, u32), Vec<usize>> = HashMap::new();
         let mut wide: Vec<usize> = Vec::new();
-        for (formula, (index, _, _, areas)) in formula_cells.iter().enumerate() {
-            for area in areas {
+        for (formula, ((index, _, _), reads)) in formula_cells.iter().enumerate() {
+            for area in &reads.areas {
                 let sheet = match &area.sheet {
                     Some(name) => grids.iter().position(|g| g.name.eq_ignore_ascii_case(name)),
                     None => Some(*index),
@@ -1799,58 +1752,51 @@ pub fn recalculate(edits: &mut Edits<'_>, main: &str) -> Result<(), GoatError> {
                 .map_or(&[][..], Vec::as_slice);
             for &id in near.iter().chain(&wide) {
                 let (formula, area_sheet, area) = &watched[id];
-                let (index, fc, fr, _) = &formula_cells[*formula];
                 if *area_sheet == sheet
                     && (area.c1..=area.c2).contains(&col)
                     && (area.r1..=area.r2).contains(&row)
-                    && dirty.insert((*index, *fc, *fr))
                 {
-                    changed.push((*index, *fc, *fr));
+                    mark(
+                        formula_cells[*formula].0,
+                        &members,
+                        &mut dirty,
+                        &mut changed,
+                    );
                 }
             }
         }
     }
-    if dirty.is_empty() {
-        return Ok(());
-    }
+    let memo = RefCell::default();
+    let arrays = RefCell::default();
+    let active = RefCell::default();
     let book = Book {
         grids: &grids,
         current: 0,
         defined: &defined,
         date1904,
         dirty: &dirty,
-        memo: RefCell::default(),
-        active: RefCell::default(),
+        memo: &memo,
+        arrays: &arrays,
+        active: &active,
     };
     let mut results = Vec::new();
     for &(sheet, col, row) in &dirty {
         results.push(((sheet, col, row), book.get(sheet, col, row)));
     }
     let mut unevaluable = Vec::new();
+    let mut fresh: HashMap<(usize, u32, u32), V> = HashMap::new();
     for ((sheet, col, row), result) in results {
         let grid = &grids[sheet];
-        let Some(&(_, _, node)) = grid.cells.get(&(col, row)) else {
+        let Some(slot) = grid.cells.get(&(col, row)) else {
             continue;
         };
+        let node = slot.node;
         // The stored value: its type and text, or none when it cannot be computed here.
         let stored = match result {
             Ok(value) => {
-                let value = match value {
-                    V::Array(rows) => rows
-                        .first()
-                        .and_then(|r| r.first())
-                        .cloned()
-                        .unwrap_or(V::Blank),
-                    other => other,
-                };
-                match value {
-                    // A formula that reads an empty cell shows 0.
-                    V::Blank | V::Array(_) => Some((None, "0".to_owned())),
-                    V::Num(n) => Some((None, number_text(n))),
-                    V::Text(t) => Some((Some("str"), t.to_string())),
-                    V::Bool(b) => Some((Some("b"), u8::from(b).to_string())),
-                    V::Err(e) => Some((Some("e"), e.to_owned())),
-                }
+                let written = stored(&value);
+                fresh.insert((sheet, col, row), value);
+                Some(written)
             }
             Err(Unsupported(reason)) => {
                 unevaluable.push(format!(
@@ -1939,6 +1885,288 @@ pub fn recalculate(edits: &mut Edits<'_>, main: &str) -> Result<(), GoatError> {
             }
         };
         workbook.set_attr(calc, "fullCalcOnLoad", "1");
+    }
+    let value_at = |sheet: usize, col: u32, row: u32| -> Option<V> {
+        if dirty.contains(&(sheet, col, row)) {
+            // A cell this evaluator could not compute has no value to show.
+            return fresh.get(&(sheet, col, row)).cloned();
+        }
+        Some(
+            grids[sheet]
+                .cells
+                .get(&(col, row))
+                .map_or(V::Blank, |s| s.value.clone()),
+        )
+    };
+    refresh_charts(edits, main, &grids, &value_at, date1904)
+}
+
+/// The number format of each cell format of the workbook, by its index.
+fn number_formats(edits: &mut Edits<'_>, main: &str) -> Result<Vec<String>, GoatError> {
+    let Some(part) = edits
+        .rels(main)?
+        .by_kind("styles")
+        .map(|r| r.target.clone())
+    else {
+        return Ok(Vec::new());
+    };
+    let xml = edits.read(&part)?;
+    let root = xml.root();
+    let custom: HashMap<u32, String> = xml
+        .child(root, Ns::X, "numFmts")
+        .map(|list| {
+            xml.children_named(list, Ns::X, "numFmt")
+                .filter_map(|n| {
+                    Some((
+                        attr_u32(xml, n, "numFmtId")?,
+                        xml.attr(n, Ns::None, "formatCode")?.into_owned(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(xml
+        .child(root, Ns::X, "cellXfs")
+        .map(|xfs| {
+            xml.children_named(xfs, Ns::X, "xf")
+                .map(|xf| {
+                    let id = attr_u32(xml, xf, "numFmtId").unwrap_or(0);
+                    custom
+                        .get(&id)
+                        .cloned()
+                        .or_else(|| crate::numfmt::builtin(id).map(str::to_owned))
+                        .unwrap_or_else(|| "General".to_owned())
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// The cells a chart series formula names, in order: one or more areas, each on a named
+/// sheet; `None` for anything else (a defined name, another workbook).
+fn chart_cells(formula: &str, grids: &[Grid]) -> Option<Vec<(usize, u32, u32)>> {
+    let mut out = Vec::new();
+    for token in crate::formula::tokenize(formula) {
+        match token {
+            crate::formula::Token::Reference(reference) => {
+                let (prefix, rest) = reference.rsplit_once('!')?;
+                let name = match prefix.strip_prefix('\'').and_then(|p| p.strip_suffix('\'')) {
+                    Some(inner) => inner.replace("''", "'"),
+                    None => prefix.to_owned(),
+                };
+                let sheet = grids
+                    .iter()
+                    .position(|g| g.name.eq_ignore_ascii_case(&name))?;
+                let range = parse_range(rest)?;
+                let (max_col, max_row) = grids[sheet].extent;
+                let r2 = if range.r1 == 0 && range.r2 >= 1_048_575 {
+                    range.r2.min(max_row)
+                } else {
+                    range.r2
+                };
+                let c2 = if range.c1 == 0 && range.c2 >= 16_383 {
+                    range.c2.min(max_col)
+                } else {
+                    range.c2
+                };
+                pdf_host::memory::check_items(
+                    u64::from(c2.saturating_sub(range.c1) + 1)
+                        * u64::from(r2.saturating_sub(range.r1) + 1),
+                    16,
+                )
+                .ok()?;
+                for row in range.r1..=r2 {
+                    for col in range.c1..=c2 {
+                        out.push((sheet, col, row));
+                    }
+                }
+            }
+            crate::formula::Token::Open
+            | crate::formula::Token::Close
+            | crate::formula::Token::Comma
+            | crate::formula::Token::Space => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// A chart series cache to write anew: its reference element, whether it holds numbers,
+/// its points by index, and how many cells it names.
+struct Rewrite {
+    reference: NodeId,
+    numeric: bool,
+    points: Vec<(usize, String)>,
+    count: usize,
+}
+
+/// Rewrites the cached values of chart series whose cells changed, so that what a
+/// chart shows before Excel redraws it (and what pdf-goat exports) matches the cells.
+/// Series whose cells could not be recalculated keep their caches; series naming cells
+/// some other way are named in a warning.
+fn refresh_charts(
+    edits: &mut Edits<'_>,
+    main: &str,
+    grids: &[Grid],
+    value_at: &dyn Fn(usize, u32, u32) -> Option<V>,
+    date1904: bool,
+) -> Result<(), GoatError> {
+    let charts = refs::charts(edits, main)?;
+    if charts.is_empty() {
+        return Ok(());
+    }
+    let formats = number_formats(edits, main)?;
+    let mut stale = Vec::new();
+    for chart in charts {
+        let xml = edits.read(&chart)?;
+        let mut rewrites: Vec<Rewrite> = Vec::new();
+        for reference in xml
+            .descendants(xml.root())
+            .filter(|&n| matches!(xml.local(n), "numRef" | "strRef"))
+        {
+            let Some(formula) = xml.children(reference).find(|&c| xml.local(c) == "f") else {
+                continue;
+            };
+            let numeric = xml.local(reference) == "numRef";
+            let text = xml.text(formula);
+            // A series whose cells were deleted names nothing to refresh; the edit that
+            // deleted them said so.
+            if crate::formula::tokenize(&text)
+                .iter()
+                .any(|t| matches!(t, crate::formula::Token::Error(_)))
+            {
+                continue;
+            }
+            let Some(cells) = chart_cells(&text, grids) else {
+                stale.push(format!("{chart} ({})", xml.text(formula)));
+                continue;
+            };
+            let mut points = Vec::new();
+            let mut computed = true;
+            for (index, &(sheet, col, row)) in cells.iter().enumerate() {
+                let Some(value) = value_at(sheet, col, row) else {
+                    computed = false;
+                    break;
+                };
+                let text = match value {
+                    V::Num(n) if numeric => Some(stored(&V::Num(n)).1),
+                    V::Num(n) => {
+                        let style = grids[sheet].cells.get(&(col, row)).map_or(0, |s| s.style);
+                        let code = formats
+                            .get(style as usize)
+                            .map_or("General", String::as_str);
+                        Some(crate::numfmt::format(n, code, date1904).text)
+                    }
+                    V::Text(t) if !numeric && !t.is_empty() => Some(t.to_string()),
+                    V::Bool(b) if !numeric => Some(if b { "TRUE" } else { "FALSE" }.into()),
+                    V::Err(e) if !numeric => Some(e.to_owned()),
+                    _ => None,
+                };
+                if let Some(text) = text {
+                    points.push((index, text));
+                }
+            }
+            if !computed {
+                continue;
+            }
+            let cache = xml
+                .children(reference)
+                .find(|&c| matches!(xml.local(c), "numCache" | "strCache"));
+            let current: Vec<(usize, String)> = cache
+                .map(|cache| {
+                    xml.children(cache)
+                        .filter(|&p| xml.local(p) == "pt")
+                        .filter_map(|p| {
+                            let index = attr_u32(xml, p, "idx")? as usize;
+                            let v = xml.children(p).find(|&c| xml.local(c) == "v")?;
+                            Some((index, xml.text(v).into_owned()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let count = cache
+                .and_then(|c| xml.children(c).find(|&n| xml.local(n) == "ptCount"))
+                .and_then(|n| attr_u32(xml, n, "val"));
+            let same = current.len() == points.len()
+                && count == Some(cells.len() as u32)
+                && current.iter().zip(&points).all(|((ai, at), (bi, bt))| {
+                    ai == bi
+                        && (at == bt
+                            || numeric && at.trim().parse::<f64>().ok() == bt.parse::<f64>().ok())
+                });
+            if !same {
+                rewrites.push(Rewrite {
+                    reference,
+                    numeric,
+                    points,
+                    count: cells.len(),
+                });
+            }
+        }
+        if rewrites.is_empty() {
+            continue;
+        }
+        let xml = edits.write(&chart)?;
+        for Rewrite {
+            reference,
+            numeric,
+            points,
+            count,
+        } in rewrites
+        {
+            let prefix = xml
+                .name(reference)
+                .split_once(':')
+                .map_or_else(String::new, |(p, _)| format!("{p}:"));
+            let cache_name = if numeric { "numCache" } else { "strCache" };
+            let cache = match xml
+                .children(reference)
+                .find(|&c| matches!(xml.local(c), "numCache" | "strCache"))
+            {
+                Some(cache) => cache,
+                None => {
+                    let cache = xml.create(&format!("{prefix}{cache_name}"), Ns::C);
+                    xml.append_child(reference, cache);
+                    if numeric {
+                        let code = xml.create(&format!("{prefix}formatCode"), Ns::C);
+                        let text = xml.create_text("General");
+                        xml.append_child(code, text);
+                        xml.append_child(cache, code);
+                    }
+                    cache
+                }
+            };
+            let old: Vec<NodeId> = xml
+                .children(cache)
+                .filter(|&c| matches!(xml.local(c), "ptCount" | "pt"))
+                .collect();
+            let after = xml.children(cache).find(|&c| xml.local(c) == "extLst");
+            for node in old {
+                xml.detach(node);
+            }
+            let place = |xml: &mut Xml, node: NodeId| match after {
+                Some(before) => xml.insert_before(before, node),
+                None => xml.append_child(cache, node),
+            };
+            let total = xml.create(&format!("{prefix}ptCount"), Ns::C);
+            xml.set_attr(total, "val", &count.to_string());
+            place(xml, total);
+            for (index, text) in points {
+                let pt = xml.create(&format!("{prefix}pt"), Ns::C);
+                xml.set_attr(pt, "idx", &index.to_string());
+                let v = xml.create(&format!("{prefix}v"), Ns::C);
+                let content = xml.create_text(&text);
+                xml.append_child(v, content);
+                xml.append_child(pt, v);
+                place(xml, pt);
+            }
+        }
+    }
+    if !stale.is_empty() {
+        edits.warnings.note(&format!(
+            "chart series that name cells other than by sheet and range keep their cached values, which may be out of date until Excel redraws them: {}",
+            stale.join(", ")
+        ));
     }
     Ok(())
 }

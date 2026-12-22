@@ -404,7 +404,11 @@ pub fn format(value: f64, code: &str, date1904: bool) -> Formatted {
         value
     };
     let is_date = section.tokens.iter().any(|t| matches!(t, Token::Date(_)));
-    let text = if is_date {
+    let text = if is_date && !(0.0..2_958_466.0).contains(&magnitude) {
+        // Before 1900 (or 1904) or after 9999 a date has no text; Excel fills the cell
+        // with #.
+        "#".repeat(8)
+    } else if is_date {
         date(magnitude, &section.tokens, date1904)
     } else if section.tokens.iter().any(|t| matches!(t, Token::Digit(_))) {
         number(magnitude, &section.tokens)
@@ -427,36 +431,189 @@ pub fn format(value: f64, code: &str, date1904: bool) -> Formatted {
     }
 }
 
+/// How a decimal is cut to its places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rounding {
+    /// Half away from zero, as Excel shows numbers and as ROUND rounds.
+    HalfAway,
+    /// Away from zero when anything is cut, as ROUNDUP.
+    Up,
+    /// Toward zero, as ROUNDDOWN and TRUNC.
+    Down,
+}
+
+/// The decimal digits of `value` as Excel holds a number: the double's 15 significant
+/// decimal digits, most significant first, and the power of ten of the first one.
+fn significant(value: f64) -> (Vec<u8>, i32) {
+    let text = format!("{:.14e}", value.abs());
+    let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+    let digits = mantissa
+        .bytes()
+        .filter(u8::is_ascii_digit)
+        .map(|b| b - b'0')
+        .collect();
+    (digits, exponent.parse().unwrap_or(0))
+}
+
+/// Cuts `digits` (the first at power `exponent`) after the first `keep` of them by
+/// `mode`, carrying into a new leading digit when rounding up overflows.
+fn cut(digits: &mut Vec<u8>, exponent: &mut i32, keep: i64, mode: Rounding) {
+    if keep < 0 {
+        // Every digit is cut, the first more than one place below the cut.
+        let any = digits.iter().any(|&d| d != 0);
+        digits.clear();
+        if mode == Rounding::Up && any {
+            // One unit at the place cut to.
+            digits.push(1);
+            *exponent += (1 - keep) as i32;
+        }
+        return;
+    }
+    let keep = keep as usize;
+    if keep >= digits.len() {
+        return;
+    }
+    let up = match mode {
+        Rounding::HalfAway => digits[keep] >= 5,
+        Rounding::Up => digits[keep..].iter().any(|&d| d != 0),
+        Rounding::Down => false,
+    };
+    digits.truncate(keep);
+    if up {
+        let mut index = keep;
+        loop {
+            if index == 0 {
+                digits.insert(0, 1);
+                *exponent += 1;
+                break;
+            }
+            index -= 1;
+            if digits[index] == 9 {
+                digits[index] = 0;
+            } else {
+                digits[index] += 1;
+                break;
+            }
+        }
+    }
+}
+
+/// `value` cut to `places` decimal places (negative places cut to tens, hundreds, ...):
+/// first to the 15 significant digits Excel keeps, then by `mode`. Every number pdf-goat
+/// shows or rounds goes through here. Returns whether it is negative (never for zero),
+/// its integer digits, and exactly `max(places, 0)` fraction digits.
+pub fn decimal(value: f64, places: i32, mode: Rounding) -> (bool, String, String) {
+    let fraction_places = places.max(0) as usize;
+    if !value.is_finite() || value == 0.0 {
+        return (false, "0".into(), "0".repeat(fraction_places));
+    }
+    let (mut digits, mut exponent) = significant(value);
+    let keep = i64::from(exponent) + 1 + i64::from(places);
+    cut(&mut digits, &mut exponent, keep, mode);
+    let digit = |place: i32| -> char {
+        let index = i64::from(exponent) - i64::from(place);
+        let d = usize::try_from(index)
+            .ok()
+            .and_then(|i| digits.get(i))
+            .copied()
+            .unwrap_or(0);
+        char::from(b'0' + d)
+    };
+    let integer: String = if exponent >= 0 && !digits.is_empty() {
+        (0..=exponent).rev().map(digit).collect()
+    } else {
+        "0".into()
+    };
+    let fraction: String = (1..=fraction_places as i32).map(|p| digit(-p)).collect();
+    let zero = integer.bytes().all(|b| b == b'0') && fraction.bytes().all(|b| b == b'0');
+    (value < 0.0 && !zero, integer, fraction)
+}
+
+/// `value` rounded to `places` decimal places by `mode`, as ROUND, ROUNDUP, ROUNDDOWN,
+/// and TRUNC compute it.
+pub fn round(value: f64, places: i32, mode: Rounding) -> f64 {
+    let (negative, integer, fraction) = decimal(value, places, mode);
+    let text = format!(
+        "{}{integer}.{}",
+        if negative { "-" } else { "" },
+        if fraction.is_empty() { "0" } else { &fraction }
+    );
+    text.parse().unwrap_or(0.0)
+}
+
+/// `value` as its 15 significant decimal digits, as Excel compares and stores numbers.
+pub fn fifteen(value: f64) -> f64 {
+    if !value.is_finite() || value == 0.0 {
+        return value;
+    }
+    format!("{:.14e}", value).parse().unwrap_or(value)
+}
+
+/// `value` in scientific notation with up to `places` mantissa decimals: `1.23457E+11`.
+fn scientific(value: f64, places: usize) -> String {
+    let (mut digits, mut exponent) = significant(value);
+    cut(
+        &mut digits,
+        &mut exponent,
+        places as i64 + 1,
+        Rounding::HalfAway,
+    );
+    digits.resize(places + 1, 0);
+    let mut mantissa = char::from(b'0' + digits[0]).to_string();
+    let rest: String = digits[1..].iter().map(|d| char::from(b'0' + d)).collect();
+    let rest = rest.trim_end_matches('0');
+    if !rest.is_empty() {
+        mantissa.push('.');
+        mantissa.push_str(rest);
+    }
+    format!(
+        "{}{mantissa}E{}{:02}",
+        if value < 0.0 { "-" } else { "" },
+        if exponent < 0 { '-' } else { '+' },
+        exponent.abs()
+    )
+}
+
+/// `value` with `places` decimals, trailing fraction zeros removed.
+pub fn trimmed(value: f64, places: i32) -> String {
+    let (negative, integer, fraction) = decimal(value, places, Rounding::HalfAway);
+    let fraction = fraction.trim_end_matches('0');
+    format!(
+        "{}{integer}{}{fraction}",
+        if negative { "-" } else { "" },
+        if fraction.is_empty() { "" } else { "." }
+    )
+}
+
 /// The General format: up to eleven characters, switching to scientific notation for
 /// very large and very small numbers.
 pub fn general(value: f64) -> String {
-    if value == 0.0 {
+    if value == 0.0 || !value.is_finite() {
         return "0".into();
     }
     let magnitude = value.abs();
     if !(1e-9..1e11).contains(&magnitude) {
-        let text = format!("{:.5E}", value);
-        // Rust writes 1.23457E11; spreadsheets write 1.23457E+11.
-        let (mantissa, exponent) = text.split_once('E').unwrap_or((&text, "0"));
-        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
-        let exponent: i32 = exponent.parse().unwrap_or(0);
-        let sign = if exponent < 0 { '-' } else { '+' };
-        return format!("{mantissa}E{sign}{:02}", exponent.abs());
+        return scientific(value, 5);
     }
     let integer_digits = if magnitude >= 1.0 {
         magnitude.log10().floor() as i32 + 1
     } else {
         1
     };
-    let decimals = (10 - integer_digits).max(0) as usize;
-    let mut text = format!("{:.*}", decimals, value);
-    if text.contains('.') {
-        text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
+    trimmed(value, (10 - integer_digits).max(0))
+}
+
+/// `value` written with up to 15 significant digits, the text a formula makes of a
+/// number (`=1/3&""` is `0.333333333333333`).
+pub fn text15(value: f64) -> String {
+    if value == 0.0 || !value.is_finite() {
+        return "0".into();
     }
-    if text == "-0" {
-        text = "0".into();
+    let (_, exponent) = significant(value);
+    if !(-10..15).contains(&exponent) {
+        return scientific(value, 14);
     }
-    text
+    trimmed(value, 14 - exponent)
 }
 
 fn number(value: f64, tokens: &[Token]) -> String {
@@ -521,9 +678,7 @@ fn number(value: f64, tokens: &[Token]) -> String {
         };
         value /= 10f64.powi(exponent_value);
     }
-    let negative = value < 0.0;
-    let rounded = format!("{:.*}", decimals.len(), value.abs());
-    let (int_text, frac_text) = rounded.split_once('.').unwrap_or((&rounded, ""));
+    let (negative, int_text, frac_text) = decimal(value, decimals.len() as i32, Rounding::HalfAway);
     let int_digits: Vec<char> = if int_text == "0" {
         Vec::new()
     } else {
@@ -724,7 +879,8 @@ fn best_fraction(value: f64, limit: u64) -> (u64, u64) {
 
 /// A date serial as (year, month, day, day of week with Sunday 0).
 pub fn civil(serial: f64, date1904: bool) -> (i64, u32, u32, u32) {
-    let days = serial.floor() as i64;
+    // Wide enough that no serial a double holds overflows the arithmetic below.
+    let days = i128::from(serial.floor() as i64);
     if !date1904 && days == 60 {
         // The day the 1900 calendar wrongly holds.
         return (1900, 2, 29, 4);
@@ -751,7 +907,7 @@ pub fn civil(serial: f64, date1904: bool) -> (i64, u32, u32, u32) {
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let year = if month <= 2 { year + 1 } else { year };
     let weekday = (unix + 4).rem_euclid(7) as u32;
-    (year, month, day, weekday)
+    (year as i64, month, day, weekday)
 }
 
 const MONTHS: [&str; 12] = [

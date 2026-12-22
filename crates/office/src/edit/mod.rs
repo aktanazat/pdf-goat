@@ -2,6 +2,7 @@
 //! memory, every one checked, and the package written only when all of them succeed.
 //! Parts no operation changes are copied byte for byte.
 
+mod refs;
 mod sheet;
 pub mod skeleton;
 mod slides;
@@ -160,6 +161,12 @@ impl<'p> Edits<'p> {
             types.detach(node);
         }
         Ok(())
+    }
+
+    /// The content type of a part as earlier operations left the package.
+    pub fn content_type(&mut self, name: &str) -> Result<Option<String>, GoatError> {
+        let types = self.read("[Content_Types].xml")?;
+        Ok(crate::package::content_type_in(types, name))
     }
 
     /// A part name like `pattern` with `{}` replaced by the first number not yet taken.
@@ -620,8 +627,56 @@ pub fn apply(
     if document.kind == crate::Kind::Excel {
         sheet::recalculate(&mut edits, &document.main)?;
     }
+    drop_signatures(&mut edits)?;
     let warnings = std::mem::take(&mut edits.warnings);
     Ok((edits.finish()?, warnings))
+}
+
+/// An edited document no longer matches what its digital signatures signed, so they
+/// would show as broken: they are removed, and the warning says so.
+fn drop_signatures(edits: &mut Edits<'_>) -> Result<(), GoatError> {
+    let origins: Vec<(String, String)> = edits
+        .rels("")?
+        .all_of("origin")
+        .filter(|r| !r.external)
+        .map(|r| (r.id.clone(), r.target.clone()))
+        .collect();
+    if origins.is_empty() {
+        return Ok(());
+    }
+    for (id, origin) in origins {
+        let signatures: Vec<String> = edits
+            .rels(&origin)?
+            .all_of("signature")
+            .filter(|r| !r.external)
+            .map(|r| r.target.clone())
+            .collect();
+        for signature in signatures {
+            let held: Vec<String> = edits
+                .rels(&signature)?
+                .list
+                .iter()
+                .filter(|r| !r.external)
+                .map(|r| r.target.clone())
+                .collect();
+            for part in held {
+                if edits.exists(&part) {
+                    edits.remove(&part)?;
+                }
+            }
+            if edits.exists(&signature) {
+                edits.remove(&signature)?;
+            }
+        }
+        if edits.exists(&origin) {
+            edits.remove(&origin)?;
+        }
+        edits.remove_rel("", &id)?;
+    }
+    edits.warnings.note(
+        "the document's digital signatures were removed: they signed it as it was before this edit",
+    );
+    Ok(())
 }
 
 /// A picture file an operation names.

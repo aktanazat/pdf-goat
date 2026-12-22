@@ -309,37 +309,7 @@ impl Package {
 
     /// The content type `[Content_Types].xml` gives `part`.
     pub fn content_type(&self, part: &str) -> Option<String> {
-        let xml = self.xml("[Content_Types].xml").ok()?;
-        let part = format!("/{}", part.trim_start_matches('/'));
-        let extension = part
-            .rsplit_once('.')
-            .map(|(_, ext)| ext.to_ascii_lowercase());
-        let mut default = None;
-        for child in xml.children(xml.root()) {
-            match xml.local(child) {
-                "Override"
-                    if xml
-                        .attr(child, Ns::None, "PartName")
-                        .is_some_and(|name| name.eq_ignore_ascii_case(&part)) =>
-                {
-                    return xml
-                        .attr(child, Ns::None, "ContentType")
-                        .map(|t| t.into_owned());
-                }
-                "Default"
-                    if extension.as_deref().is_some_and(|ext| {
-                        xml.attr(child, Ns::None, "Extension")
-                            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
-                    }) =>
-                {
-                    default = xml
-                        .attr(child, Ns::None, "ContentType")
-                        .map(|t| t.into_owned());
-                }
-                _ => {}
-            }
-        }
-        default
+        content_type_in(&self.xml("[Content_Types].xml").ok()?, part)
     }
 
     /// The target of the package relationship ending in `kind`.
@@ -410,6 +380,42 @@ pub struct Rel {
     /// A part name for internal targets, the URI as written for external ones.
     pub target: String,
     pub external: bool,
+}
+
+/// The content type a content-types part `types` gives `part`: its override, else its
+/// extension's default.
+pub fn content_type_in(types: &Xml, part: &str) -> Option<String> {
+    let part = format!("/{}", part.trim_start_matches('/'));
+    let extension = part
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    let mut default = None;
+    for child in types.children(types.root()) {
+        match types.local(child) {
+            "Override"
+                if types
+                    .attr(child, Ns::None, "PartName")
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&part)) =>
+            {
+                return types
+                    .attr(child, Ns::None, "ContentType")
+                    .map(|t| t.into_owned());
+            }
+            "Default"
+                if extension.as_deref().is_some_and(|ext| {
+                    types
+                        .attr(child, Ns::None, "Extension")
+                        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+                }) =>
+            {
+                default = types
+                    .attr(child, Ns::None, "ContentType")
+                    .map(|t| t.into_owned());
+            }
+            _ => {}
+        }
+    }
+    default
 }
 
 /// A part's relationships.

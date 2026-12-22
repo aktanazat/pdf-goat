@@ -1,6 +1,6 @@
-//! Charts drawn from the data their parts cache: bar and column, line, area, pie and
-//! doughnut, scatter, and radar charts with their titles, axes, gridlines, legends, and
-//! value labels.
+//! Charts drawn from the data their parts cache, or from the workbook's cells for a
+//! series that caches none: bar and column, line, area, pie and doughnut, scatter, and
+//! radar charts with their titles, axes, gridlines, legends, and value labels.
 
 use std::rc::Rc;
 
@@ -96,35 +96,62 @@ fn strings(xml: &Xml, node: Option<NodeId>) -> Vec<String> {
             })
             .unwrap_or_default();
     };
+    let format = xml
+        .child(cache, Ns::C, "formatCode")
+        .map(|f| xml.text(f).into_owned());
+    let points: Vec<(usize, String)> = xml
+        .children_named(cache, Ns::C, "pt")
+        .map(|pt| {
+            let text = xml
+                .child(pt, Ns::C, "v")
+                .map_or_else(String::new, |v| xml.text(v).into_owned());
+            let text = match (&format, text.parse::<f64>()) {
+                (Some(code), Ok(value)) if xml.local(cache) == "numCache" => {
+                    crate::numfmt::format(value, code, false).text
+                }
+                _ => text,
+            };
+            (point_index(xml, pt), text)
+        })
+        .collect();
+    let Some(count) = point_count(xml, cache, &points) else {
+        return Vec::new();
+    };
+    let mut out = vec![String::new(); count];
+    for (index, text) in points {
+        if let Some(slot) = out.get_mut(index) {
+            *slot = text;
+        }
+    }
+    out
+}
+
+fn point_index(xml: &Xml, pt: NodeId) -> usize {
+    xml.attr(pt, Ns::None, "idx")
+        .and_then(|i| i.parse::<usize>().ok())
+        .unwrap_or(usize::MAX)
+}
+
+/// How many points a cache holds: its count, or one past its last point's index when
+/// it gives none; `None` when that many would not fit in memory, as a damaged count can
+/// claim.
+fn point_count<T>(xml: &Xml, cache: NodeId, points: &[(usize, T)]) -> Option<usize> {
     let count = xml
         .child(cache, Ns::C, "ptCount")
         .and_then(|c| xml.attr(c, Ns::None, "val"))
         .and_then(|v| v.parse::<usize>().ok())
+        .or_else(|| {
+            points
+                .iter()
+                .map(|(i, _)| *i)
+                .filter(|i| *i != usize::MAX)
+                .max()
+                .map(|i| i + 1)
+        })
         .unwrap_or(0);
-    let format = xml
-        .child(cache, Ns::C, "formatCode")
-        .map(|f| xml.text(f).into_owned());
-    let mut out = vec![String::new(); count];
-    for pt in xml.children_named(cache, Ns::C, "pt") {
-        let index = xml
-            .attr(pt, Ns::None, "idx")
-            .and_then(|i| i.parse::<usize>().ok())
-            .unwrap_or(out.len());
-        let text = xml
-            .child(pt, Ns::C, "v")
-            .map_or_else(String::new, |v| xml.text(v).into_owned());
-        let text = match (&format, text.parse::<f64>()) {
-            (Some(code), Ok(value)) if xml.local(cache) == "numCache" => {
-                crate::numfmt::format(value, code, false).text
-            }
-            _ => text,
-        };
-        if index >= out.len() {
-            out.resize(index + 1, String::new());
-        }
-        out[index] = text;
-    }
-    out
+    pdf_host::memory::check_items(count as u64, 32)
+        .ok()
+        .map(|()| count)
 }
 
 fn numbers(xml: &Xml, node: Option<NodeId>) -> (Vec<Option<f64>>, String) {
@@ -137,27 +164,27 @@ fn numbers(xml: &Xml, node: Option<NodeId>) -> (Vec<Option<f64>>, String) {
     else {
         return (Vec::new(), "General".into());
     };
-    let count = xml
-        .child(cache, Ns::C, "ptCount")
-        .and_then(|c| xml.attr(c, Ns::None, "val"))
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
     let format = xml
         .child(cache, Ns::C, "formatCode")
         .map_or_else(|| "General".to_owned(), |f| xml.text(f).into_owned());
+    let points: Vec<(usize, Option<f64>)> = xml
+        .children_named(cache, Ns::C, "pt")
+        .map(|pt| {
+            let value = xml
+                .child(pt, Ns::C, "v")
+                .and_then(|v| xml.text(v).trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite());
+            (point_index(xml, pt), value)
+        })
+        .collect();
+    let Some(count) = point_count(xml, cache, &points) else {
+        return (Vec::new(), format);
+    };
     let mut out = vec![None; count];
-    for pt in xml.children_named(cache, Ns::C, "pt") {
-        let index = xml
-            .attr(pt, Ns::None, "idx")
-            .and_then(|i| i.parse::<usize>().ok())
-            .unwrap_or(out.len());
-        let value = xml
-            .child(pt, Ns::C, "v")
-            .and_then(|v| xml.text(v).trim().parse::<f64>().ok());
-        if index >= out.len() {
-            out.resize(index + 1, None);
+    for (index, value) in points {
+        if let Some(slot) = out.get_mut(index) {
+            *slot = value;
         }
-        out[index] = value;
     }
     (out, format)
 }
@@ -174,26 +201,167 @@ fn value_attr(xml: &Xml, node: NodeId, name: &str) -> Option<String> {
         .map(|v| v.into_owned())
 }
 
-fn series(ctx: &mut Ctx<'_>, xml: &Xml, node: NodeId, index: usize, chart_labels: bool) -> Series {
-    let name = xml
-        .child(node, Ns::C, "tx")
+/// The formula of a series reference that caches no values, whose values must come from
+/// the cells it names.
+fn uncached(xml: &Xml, node: Option<NodeId>) -> Option<String> {
+    let reference = xml
+        .descendants(node?)
+        .find(|&n| matches!(xml.local(n), "numRef" | "strRef"))?;
+    if xml
+        .children(reference)
+        .any(|c| matches!(xml.local(c), "numCache" | "strCache"))
+    {
+        return None;
+    }
+    let formula = xml.children(reference).find(|&c| xml.local(c) == "f")?;
+    Some(xml.text(formula).into_owned())
+}
+
+/// The workbook a chart sits in, read once a series caches no values.
+#[derive(Default)]
+struct Cells<'p> {
+    book: Option<Option<crate::sheet::Workbook<'p>>>,
+    sheets: std::collections::HashMap<usize, Option<crate::sheet::cells::Sheet>>,
+}
+
+impl<'p> Cells<'p> {
+    /// Each cell a series formula names, in order, as its shown text and its number;
+    /// `None` when the chart is not in a workbook or the formula names cells some other
+    /// way than by sheet and range.
+    fn read(
+        &mut self,
+        package: &'p crate::package::Package,
+        formula: &str,
+    ) -> Option<Vec<(String, Option<f64>)>> {
+        use crate::formula::Token;
+        use crate::sheet::cells::Value;
+        let book = self
+            .book
+            .get_or_insert_with(|| {
+                let main = package.main_part("officeDocument").ok().flatten()?;
+                let kind = package.content_type(&main)?;
+                (kind.contains("spreadsheetml") || kind.contains("ms-excel."))
+                    .then(|| crate::sheet::Workbook::load(package, &main).ok())
+                    .flatten()
+            })
+            .as_ref()?;
+        let mut out = Vec::new();
+        for token in crate::formula::tokenize(formula) {
+            let reference = match token {
+                Token::Reference(reference) => reference,
+                Token::Open | Token::Close | Token::Comma | Token::Space => continue,
+                _ => return None,
+            };
+            let (prefix, rest) = reference.rsplit_once('!')?;
+            let name = match prefix.strip_prefix('\'').and_then(|p| p.strip_suffix('\'')) {
+                Some(inner) => inner.replace("''", "'"),
+                None => prefix.to_owned(),
+            };
+            let index = book
+                .sheets
+                .iter()
+                .position(|s| s.name.eq_ignore_ascii_case(&name))?;
+            let sheet = self
+                .sheets
+                .entry(index)
+                .or_insert_with(|| book.sheet(index).ok())
+                .as_ref()?;
+            let range = crate::sheet::cells::parse_range(rest)?;
+            let last_row = sheet.rows.last().map_or(0, |r| r.index);
+            let last_col = sheet
+                .rows
+                .iter()
+                .filter_map(|r| r.cells.last().map(|c| c.col))
+                .max()
+                .unwrap_or(0);
+            let r2 = range.r2.min(last_row.max(range.r1));
+            let c2 = range.c2.min(last_col.max(range.c1));
+            let found: std::collections::HashMap<(u32, u32), &crate::sheet::cells::Cell> = sheet
+                .rows
+                .iter()
+                .filter(|r| (range.r1..=r2).contains(&r.index))
+                .flat_map(|r| r.cells.iter().map(move |c| ((c.col, r.index), c)))
+                .filter(|((col, _), _)| (range.c1..=c2).contains(col))
+                .collect();
+            for row in range.r1..=r2 {
+                for col in range.c1..=c2 {
+                    out.push(match found.get(&(col, row)) {
+                        Some(cell) => match &cell.value {
+                            Value::Number(n) => {
+                                let code = book
+                                    .styles
+                                    .xf(cell.style)
+                                    .map_or("General", |xf| book.styles.format_code(xf.num_fmt));
+                                (
+                                    crate::numfmt::format(*n, code, book.date1904).text,
+                                    Some(*n),
+                                )
+                            }
+                            Value::Text(t) => (t.to_string(), None),
+                            Value::Rich(rich) => (rich.text.clone(), None),
+                            Value::Bool(b) => (if *b { "TRUE" } else { "FALSE" }.into(), None),
+                            Value::Error(e) => (e.to_string(), None),
+                            Value::Empty => (String::new(), None),
+                        },
+                        None => (String::new(), None),
+                    });
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+fn series<'p>(
+    ctx: &mut Ctx<'p>,
+    cells: &mut Cells<'p>,
+    xml: &Xml,
+    node: NodeId,
+    index: usize,
+    chart_labels: bool,
+) -> Series {
+    let package = ctx.package;
+    let mut from_cells = |node: Option<NodeId>| {
+        uncached(xml, node).and_then(|formula| cells.read(package, &formula))
+    };
+    let tx = xml.child(node, Ns::C, "tx");
+    let name = tx
         .map(|tx| {
             xml.child(tx, Ns::C, "v")
                 .map(|v| xml.text(v).into_owned())
+                .or_else(|| {
+                    from_cells(Some(tx)).map(|list| {
+                        list.into_iter()
+                            .map(|(t, _)| t)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                })
                 .unwrap_or_else(|| strings(xml, Some(tx)).join(" "))
         })
         .unwrap_or_else(|| format!("Series {}", index + 1));
-    let categories = strings(
-        xml,
-        xml.child(node, Ns::C, "cat")
-            .or_else(|| xml.child(node, Ns::C, "xVal")),
-    );
-    let (values, format) = numbers(
-        xml,
-        xml.child(node, Ns::C, "val")
-            .or_else(|| xml.child(node, Ns::C, "yVal")),
-    );
-    let (x_values, _) = numbers(xml, xml.child(node, Ns::C, "xVal"));
+    let category_node = xml
+        .child(node, Ns::C, "cat")
+        .or_else(|| xml.child(node, Ns::C, "xVal"));
+    let categories = match from_cells(category_node) {
+        Some(list) => list.into_iter().map(|(t, _)| t).collect(),
+        None => strings(xml, category_node),
+    };
+    let value_node = xml
+        .child(node, Ns::C, "val")
+        .or_else(|| xml.child(node, Ns::C, "yVal"));
+    let (values, format) = match from_cells(value_node) {
+        Some(list) => (
+            list.into_iter().map(|(_, n)| n).collect(),
+            "General".to_owned(),
+        ),
+        None => numbers(xml, value_node),
+    };
+    let x_node = xml.child(node, Ns::C, "xVal");
+    let x_values = match from_cells(x_node) {
+        Some(list) => list.into_iter().map(|(_, n)| n).collect(),
+        None => numbers(xml, x_node).0,
+    };
     let sp_pr = xml.child(node, Ns::C, "spPr");
     let fill = sp_pr.and_then(|pr| drawing::fill_of(ctx, xml, pr, None));
     let line = sp_pr
@@ -390,7 +558,8 @@ pub fn render(ctx: &mut Ctx<'_>, target: &str, w: f32, h: f32) -> Vec<Item> {
     draw(&mut inner, &xml, w, h)
 }
 
-fn draw(ctx: &mut Ctx<'_>, xml: &Xml, w: f32, h: f32) -> Vec<Item> {
+fn draw<'p>(ctx: &mut Ctx<'p>, xml: &Xml, w: f32, h: f32) -> Vec<Item> {
+    let mut cells = Cells::default();
     let root = xml.root();
     let Some(chart) = xml.child(root, Ns::C, "chart") else {
         return Vec::new();
@@ -477,7 +646,7 @@ fn draw(ctx: &mut Ctx<'_>, xml: &Xml, w: f32, h: f32) -> Vec<Item> {
             .collect::<Vec<_>>()
             .into_iter()
             .enumerate()
-            .map(|(index, ser)| series(ctx, xml, ser, index, chart_labels))
+            .map(|(index, ser)| series(ctx, &mut cells, xml, ser, index, chart_labels))
             .collect();
         plots.push(Plot {
             kind,
