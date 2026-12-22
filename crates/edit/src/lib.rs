@@ -22,6 +22,7 @@ mod edit_text;
 mod font_redact;
 mod image_redact;
 mod kern;
+mod markdown;
 mod ooxml;
 mod path_redact;
 mod place;
@@ -276,6 +277,17 @@ pub fn register(registry: &mut Registry) {
                 .arg(file())
                 .arg(output()),
             commands::docx,
+        ),
+    );
+    registry.family_verb(
+        "convert",
+        Verb::new(
+            Command::new("markdown")
+                .about("read a PDF as Markdown: headings, lists, tables, links, columns in order")
+                .arg(file())
+                .arg(Arg::new("pages").long("pages").help("default: all pages"))
+                .arg(output().help("write the Markdown to a file instead of the result")),
+            commands::markdown,
         ),
     );
     registry.family_verb(

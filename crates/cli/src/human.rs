@@ -22,6 +22,9 @@ pub fn render(result: &Map<String, Value>) -> Result<String, GoatError> {
         "info" => info(result, &mut out)?,
         "text" => text(result, &mut out)?,
         "search" => search(result, &mut out)?,
+        "convert-markdown" if result.contains_key("markdown") => {
+            out.line(format_args!("{}", rstrip(&field(result, "markdown")?)));
+        }
         "form-list" => form_list(result, &mut out)?,
         "compare-text" => compare_text(result, &mut out)?,
         "jobs" => {

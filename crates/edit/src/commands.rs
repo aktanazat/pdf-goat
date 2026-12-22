@@ -17,7 +17,7 @@ use pdf_interp::Interpreter;
 use pdf_text::{Block, TextFlags, TextReader};
 use serde_json::{Map, Value};
 
-use crate::{EditError, edit_text, font_redact, ooxml, place, plumber, pyfmt, redact};
+use crate::{EditError, edit_text, font_redact, markdown, ooxml, place, plumber, pyfmt, redact};
 
 fn source(matches: &ArgMatches) -> Result<PathBuf, GoatError> {
     resolve(required::<String>(matches, "file")?)
@@ -638,6 +638,38 @@ pub(crate) fn docx(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>
     )?;
     write(ctx, &out, &ooxml::docx(&pages))?;
     Ok(receipt("convert-docx", &src, &[out]))
+}
+
+pub(crate) fn markdown(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
+    let src = source(matches)?;
+    let out = optional::<String>(matches, "output")?
+        .map(|_| output(matches, &src, "from-pdf", "md"))
+        .transpose()?;
+    let doc = open(&src)?;
+    let count = doc.page_count().map_err(EditError::from)?;
+    let pages = match optional::<String>(matches, "pages")? {
+        Some(spec) => parse_pages(spec, count)?,
+        None => (0..count).collect(),
+    };
+    let read = |reader: &TextReader<&Document>, index: usize| {
+        Ok(markdown::Page {
+            number: index + 1,
+            layout: crate::word::layout(reader, index, true)?,
+        })
+    };
+    let pages = map_open(&pages, &ctx.pool()?, || TextReader::new(&doc), read)?;
+    let written = markdown::write(&pages);
+    let mut result = receipt("convert-markdown", &src, out.as_slice());
+    result.insert("page_count".into(), count.into());
+    result.insert("repeated_lines_left_out".into(), written.repeated.into());
+    result.insert("pages_without_text".into(), written.empty.into());
+    match &out {
+        Some(out) => write(ctx, out, written.text.as_bytes())?,
+        None => {
+            result.insert("markdown".into(), written.text.into());
+        }
+    }
+    Ok(result)
 }
 
 pub(crate) fn pptx(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {

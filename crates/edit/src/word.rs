@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use goat_common::GoatError;
-use pdf_core::{Document, Object, Rect};
+use pdf_core::{Document, Object, Point, Rect};
 use pdf_render::{Budget, RenderOptions};
 use pdf_text::{Block, FontInfo, TextFlags, TextReader};
 
@@ -31,6 +33,7 @@ pub(crate) struct Table {
     pub cells: Vec<Vec<Paragraph>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Paragraph {
     pub rect: Rect,
     pub lines: Vec<Line>,
@@ -68,6 +71,7 @@ impl Paragraph {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Line {
     pub rect: Rect,
     pub baseline: f64,
@@ -75,6 +79,7 @@ pub(crate) struct Line {
     pub runs: Vec<Run>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Run {
     pub text: String,
     pub font: String,
@@ -83,6 +88,9 @@ pub(crate) struct Run {
     pub italic: bool,
     pub color: u32,
     pub rise: f64,
+    pub mono: bool,
+    /// The address a link annotation over the text opens.
+    pub link: Option<Arc<str>>,
 }
 
 fn office_font(font: &FontInfo) -> &str {
@@ -162,15 +170,57 @@ fn finish_line(
     }
 }
 
-/// Page `index` as Word lays it out; rendering its graphics waits for room in `budget`.
-pub(crate) fn page(
+/// The web addresses the page's link annotations open, with where, in the text's frame.
+fn web_links(doc: &Document, page: &pdf_core::Page) -> Result<Vec<(Rect, Arc<str>)>, EditError> {
+    let mut links = Vec::new();
+    let annotations = doc.resolve_key(&page.dict, b"Annots")?;
+    for annotation in annotations.as_array().unwrap_or(&[]) {
+        let annotation = doc.resolve(annotation)?;
+        let Some(annotation) = annotation.as_dict() else {
+            continue;
+        };
+        let action = doc.resolve_key(annotation, b"A")?;
+        let Some(action) = action.as_dict() else {
+            continue;
+        };
+        let uri = doc.resolve_key(action, b"URI")?;
+        let corners: Vec<f64> = doc
+            .resolve_key(annotation, b"Rect")?
+            .as_array()
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(Object::as_f64)
+            .collect();
+        if let (Some(uri), [x0, y0, x1, y1]) = (uri.as_string(), corners.as_slice()) {
+            let rect = Rect::new(*x0, *y0, *x1, *y1).normalized();
+            links.push((
+                rect.transform(&pdf_interp::page_transform(page)),
+                String::from_utf8_lossy(&uri.bytes).into(),
+            ));
+        }
+    }
+    Ok(links)
+}
+
+/// The text of a page: its box, and its paragraphs and tables, top to bottom.
+pub(crate) struct Layout {
+    pub rect: Rect,
+    pub elements: Vec<Element>,
+    /// Lines that do not run across the page, each whole.
+    pub turned: Vec<Line>,
+}
+
+/// Reads the text of page `index`. A line that does not run across the page is cut into the
+/// letters that stand at one height, for Word to place each where it is, unless `whole`.
+pub(crate) fn layout(
     reader: &TextReader<&Document>,
-    budget: &Budget,
     index: usize,
-) -> Result<Page, GoatError> {
+    whole: bool,
+) -> Result<Layout, GoatError> {
     let (doc, interpreter) = (reader.document(), reader.interpreter());
     let mut page = doc.page(index).map_err(EditError::from)?;
     page.dict.insert("Rotate", 0);
+    let links = web_links(doc, &page)?;
     let text = reader.page(index, TextFlags::DICT.without(TextFlags::PRESERVE_IMAGES))?;
 
     // Word, unlike pdfplumber's public table exports, uses unrotated crop-space
@@ -206,19 +256,22 @@ pub(crate) fn page(
         .map(|table| table.cells.iter().map(|_| Vec::new()).collect())
         .collect();
     let mut body_lines = Vec::new();
+    let mut turned = Vec::new();
     for block in &text.blocks {
         let Block::Text(block) = block else {
             continue;
         };
         for source in &block.lines {
+            let whole = whole && source.dir.x < 0.99;
             let mut pending: Option<(CellOwner, Line)> = None;
             for ch in &source.chars {
                 let rect = ch.bbox(source);
-                let owner = cell_at(&grids, rect);
+                let owner = if whole { None } else { cell_at(&grids, rect) };
                 let split = pending.as_ref().is_some_and(|(previous, line)| {
-                    *previous != owner
-                        || rect.x0 - line.rect.x1 > ch.size * 2.0
-                        || (ch.origin.y - line.baseline).abs() > ch.size * 0.6
+                    !whole
+                        && (*previous != owner
+                            || rect.x0 - line.rect.x1 > ch.size * 2.0
+                            || (ch.origin.y - line.baseline).abs() > ch.size * 0.6)
                 });
                 if split {
                     finish_line(&mut pending, &mut body_lines, &mut cell_lines);
@@ -243,7 +296,16 @@ pub(crate) fn page(
                 });
                 line.rect = line.rect.union(&rect);
                 line.size = line.size.max(ch.size);
-                let rise = line.baseline - ch.origin.y;
+                let rise = if whole {
+                    0.0
+                } else {
+                    line.baseline - ch.origin.y
+                };
+                let centre = Point::new((rect.x0 + rect.x1) / 2.0, (rect.y0 + rect.y1) / 2.0);
+                let link = links
+                    .iter()
+                    .find(|(area, _)| area.contains(centre))
+                    .map(|(_, uri)| uri);
                 let name = office_font(font);
                 let same_style = line.runs.last().is_some_and(|run| {
                     run.font == name
@@ -252,6 +314,7 @@ pub(crate) fn page(
                         && run.bold == font.bold
                         && run.italic == font.italic
                         && run.rise == rise
+                        && run.link.as_ref() == link
                 });
                 if !same_style {
                     line.runs.push(Run {
@@ -262,13 +325,16 @@ pub(crate) fn page(
                         italic: font.italic,
                         color: ch.color,
                         rise,
+                        mono: font.mono,
+                        link: link.cloned(),
                     });
                 }
                 if let Some(run) = line.runs.last_mut() {
                     run.text.push(ch.c);
                 }
             }
-            finish_line(&mut pending, &mut body_lines, &mut cell_lines);
+            let lines = if whole { &mut turned } else { &mut body_lines };
+            finish_line(&mut pending, lines, &mut cell_lines);
         }
     }
     let mut elements: Vec<Element> = paragraphs(body_lines)
@@ -288,6 +354,23 @@ pub(crate) fn page(
             .then(a.rect().x0.total_cmp(&b.rect().x0))
     });
 
+    Ok(Layout {
+        rect: text.rect,
+        elements,
+        turned,
+    })
+}
+
+/// Page `index` as Word lays it out; rendering its graphics waits for room in `budget`.
+pub(crate) fn page(
+    reader: &TextReader<&Document>,
+    budget: &Budget,
+    index: usize,
+) -> Result<Page, GoatError> {
+    let Layout { rect, elements, .. } = layout(reader, index, false)?;
+    let (doc, interpreter) = (reader.document(), reader.interpreter());
+    let mut page = doc.page(index).map_err(EditError::from)?;
+    page.dict.insert("Rotate", 0);
     // One faithful, transparent graphics layer retains clipping, paths, images,
     // shading and compositing without baking the editable body text into pixels.
     let options = RenderOptions {
@@ -319,8 +402,8 @@ pub(crate) fn page(
         None
     };
     Ok(Page {
-        width: text.rect.width(),
-        height: text.rect.height(),
+        width: rect.width(),
+        height: rect.height(),
         background,
         elements,
     })
