@@ -232,7 +232,25 @@ pub fn decode_png(data: &[u8]) -> Result<DecodedImage> {
     let bpp_bits = channels * usize::from(info.bit_depth);
     let bpp = bpp_bits.div_ceil(8); // filter byte distance
     let full_stride = row_stride(info.width, channels, info.bit_depth);
-    let max_raw = (full_stride + 1) * info.height as usize + 64;
+    // Each Adam7 pass has its own rows, each with a filter byte and a rounded stride, so
+    // interlaced data is longer than the image's rows.
+    let max_raw = if info.interlaced {
+        ADAM7
+            .iter()
+            .map(|&(xs, ys, xo, yo)| {
+                let pw = (info.width as usize + xs - 1 - xo) / xs;
+                let ph = (info.height as usize + ys - 1 - yo) / ys;
+                if pw == 0 || ph == 0 {
+                    0
+                } else {
+                    ((pw * bpp_bits).div_ceil(8) + 1) * ph
+                }
+            })
+            .sum::<usize>()
+            + 64
+    } else {
+        (full_stride + 1) * info.height as usize + 64
+    };
     let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, max_raw)
         .map_err(|e| CodecError::malformed(CODEC, format!("zlib: {:?}", e.status)))?;
 
@@ -828,6 +846,63 @@ mod tests {
         for cut in [7, 20, 33, 40, png.len() / 2, png.len() - 5] {
             assert!(decode_png(&png[..cut]).is_err(), "cut at {cut}");
         }
+    }
+
+    /// An Adam7-interlaced image whose passes carry more filter bytes than the 64 bytes
+    /// of slack a non-interlaced image of its size is allowed: 80 rows become 150 pass
+    /// rows. It decodes to the pixels it was built from.
+    #[test]
+    fn interlaced_png_decodes_whatever_its_pass_overhead() {
+        fn crc(kind: &[u8], body: &[u8]) -> u32 {
+            let mut c = 0xFFFF_FFFFu32;
+            for &byte in kind.iter().chain(body) {
+                c ^= u32::from(byte);
+                for _ in 0..8 {
+                    c = if c & 1 == 1 {
+                        0xEDB8_8320 ^ (c >> 1)
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            c ^ 0xFFFF_FFFF
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out.extend_from_slice(&crc(kind, body).to_be_bytes());
+        }
+        let (w, h) = (80usize, 80usize);
+        let pixels = gradient(w as u32, h as u32, 1);
+        let mut raw = Vec::new();
+        for &(xs, ys, xo, yo) in &ADAM7 {
+            for y in (yo..h).step_by(ys) {
+                raw.push(0);
+                for x in (xo..w).step_by(xs) {
+                    raw.push(pixels[y * w + x]);
+                }
+            }
+        }
+        assert!(
+            raw.len() > (w + 1) * h + 64,
+            "the pass overhead exceeds the old slack"
+        );
+        let mut png = SIGNATURE.to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 1]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        chunk(
+            &mut png,
+            b"IDAT",
+            &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6),
+        );
+        chunk(&mut png, b"IEND", &[]);
+        let decoded = decode_png(&png).unwrap();
+        assert_eq!((decoded.width, decoded.height), (w as u32, h as u32));
+        assert_eq!(decoded.data, pixels);
     }
 
     #[test]
