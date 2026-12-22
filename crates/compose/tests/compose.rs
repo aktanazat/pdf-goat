@@ -882,3 +882,38 @@ fn an_svg_mask_masked_seventy_times_over_keeps_its_label() {
     let doc = html_document(home.path(), "<img src='masks.svg' width='100' height='50'>");
     assert_eq!(words(&doc), ["masked"]);
 }
+
+/// A photo or a picture saved on a Mac carries its colour profile, which a PDF holds in an
+/// object of its own. Written inside the image's, it stood where the image's data belongs, and
+/// the page came out blank.
+#[test]
+fn an_image_with_a_colour_profile_is_drawn() {
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let mut profile = vec![0; 132];
+    profile[16..20].copy_from_slice(b"GRAY");
+    let mut jpeg = encode_jpeg(&[90; 30 * 20], 30, 20, JpegColor::Gray, 90, None)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut segment = vec![0xFF, 0xE2];
+    segment.extend(((profile.len() + 16) as u16).to_be_bytes());
+    segment.extend(b"ICC_PROFILE\0\x01\x01");
+    segment.extend(&profile);
+    jpeg.splice(2..2, segment);
+    let source = home.path().join("photo.jpg");
+    std::fs::write(&source, &jpeg).unwrap_or_else(|e| panic!("{e}"));
+    let out = home.path().join("out.pdf");
+    let [source, out] = [&source, &out].map(|path| path.to_string_lossy());
+    run(home.path(), &["from-images", &source, "-o", &out]).unwrap_or_else(|e| panic!("{e}"));
+    let doc = Document::open(&*out).unwrap_or_else(|e| panic!("{e}"));
+    let image = image(&doc, 0);
+    assert!(
+        image.raw() == jpeg.as_slice(),
+        "the image's data is the JPEG"
+    );
+    let space = image.dict.get(b"ColorSpace").and_then(Object::as_array);
+    let held = doc
+        .resolve_stream(&space.expect("a profiled space")[1])
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("the profile");
+    let held = doc.decode_stream(&held).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(held.data, profile);
+}

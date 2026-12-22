@@ -573,7 +573,7 @@ fn find_scale(width: f64, height: f64) -> f64 {
     10f64.powf(oversized.log10().ceil())
 }
 
-fn color_space(frame: &Frame) -> Option<Object> {
+fn color_space(doc: &mut Document, frame: &Frame) -> Option<Object> {
     let (device, channels): (&str, i64) = match &frame.color {
         Color::Gray => ("DeviceGray", 1),
         Color::Rgb => ("DeviceRGB", 3),
@@ -588,7 +588,7 @@ fn color_space(frame: &Frame) -> Option<Object> {
     dict.insert("N", channels);
     Some(Object::Array(vec![
         Object::name("ICCBased"),
-        Object::Stream(Stream::new(dict, profile.clone())),
+        Object::Reference(doc.add(Stream::new(dict, profile.clone()))),
     ]))
 }
 
@@ -614,7 +614,7 @@ fn image_stream(doc: &mut Document, frame: &Frame) -> Stream {
     dict.insert("Filter", filter);
     dict.insert("Width", frame.width);
     dict.insert("Height", frame.height);
-    if let Some(space) = color_space(frame) {
+    if let Some(space) = color_space(doc, frame) {
         dict.insert("ColorSpace", space);
     }
     dict.insert("BitsPerComponent", i64::from(frame.depth));
