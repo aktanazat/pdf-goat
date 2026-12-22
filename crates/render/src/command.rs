@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use goat_common::args::{int_value, many, optional, required};
 use goat_common::parse::{page_indices, parse_rect};
 use goat_common::paths;
-use goat_common::pool::{PageTask, map_pages};
+use goat_common::pool::{PageTask, PoolTuning, map_open, map_pages};
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use pdf_core::{Document, Rect};
 use pdf_interp::{Interpreter, page_transform, unrotated_transform};
@@ -39,6 +41,13 @@ pub(crate) fn register(registry: &mut Registry) {
             )
             .arg(Arg::new("outdir").short('o').long("outdir"))
             .arg(
+                Arg::new("sheet")
+                    .long("sheet")
+                    .value_parser(int_value)
+                    .conflicts_with_all(["clip", "mark"])
+                    .help("put the pages in one image, this many across, each under its number"),
+            )
+            .arg(
                 Arg::new("mark")
                     .long("mark")
                     .action(ArgAction::Append)
@@ -69,8 +78,9 @@ fn error(value: impl std::fmt::Display) -> GoatError {
     GoatError::message(value.to_string())
 }
 
+/// An open document as one thread renders it.
 struct RenderDoc {
-    doc: Document,
+    doc: Arc<Document>,
     interpreter: Interpreter,
 }
 
@@ -80,10 +90,14 @@ impl RenderDoc {
         if doc.needs_password() {
             return Err(GoatError::value_error("document closed or encrypted"));
         }
-        Ok(Self {
+        Ok(Self::over(Arc::new(doc)))
+    }
+
+    fn over(doc: Arc<Document>) -> Self {
+        Self {
             doc,
             interpreter: Interpreter::new(),
-        })
+        }
     }
 
     /// The width and height in pixels of page `index` at `dpi`, cut to `clip`.
@@ -129,7 +143,7 @@ impl RenderDoc {
 }
 
 struct RenderTask {
-    source: PathBuf,
+    doc: Arc<Document>,
     directory: PathBuf,
     stem: String,
     format: String,
@@ -146,7 +160,7 @@ impl PageTask for RenderTask {
     type Value = String;
 
     fn open(&self) -> Result<Self::Doc, GoatError> {
-        RenderDoc::open(&self.source)
+        Ok(RenderDoc::over(Arc::clone(&self.doc)))
     }
 
     fn page(&self, doc: &mut Self::Doc, index: usize) -> Result<Self::Value, GoatError> {
@@ -171,11 +185,22 @@ fn save_image(
     dpi: f64,
 ) -> Result<(), GoatError> {
     let rgb = pixmap.to_rgb8([255; 3]);
-    let (width, height) = (pixmap.width(), pixmap.height());
+    let size = (pixmap.width(), pixmap.height());
     drop(pixmap);
+    save_rgb(ctx, path, &rgb, size, format, dpi)
+}
+
+fn save_rgb(
+    ctx: &Ctx,
+    path: &Path,
+    rgb: &[u8],
+    (width, height): (u32, u32),
+    format: &str,
+    dpi: f64,
+) -> Result<(), GoatError> {
     let data = match format {
         "png" => pdf_codec::encode_png(
-            &rgb,
+            rgb,
             width,
             height,
             pdf_codec::PngColor::Rgb,
@@ -183,7 +208,7 @@ fn save_image(
         )
         .map_err(error)?,
         "jpg" => pdf_codec::encode_jpeg(
-            &rgb,
+            rgb,
             width,
             height,
             pdf_codec::JpegColor::Rgb,
@@ -193,7 +218,7 @@ fn save_image(
         .map_err(error)?,
         "ppm" => {
             let mut bytes = format!("P6\n{} {}\n255\n", width, height).into_bytes();
-            bytes.extend_from_slice(&rgb);
+            bytes.extend_from_slice(rgb);
             bytes
         }
         _ => return Err(GoatError::value_error("unsupported image format")),
@@ -295,8 +320,40 @@ fn render(args: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError>
         &source.to_string_lossy(),
         "render",
     )?;
+    if let Some(columns) = optional::<i64>(args, "sheet")? {
+        let columns = usize::try_from(*columns)
+            .ok()
+            .filter(|&columns| columns > 0)
+            .ok_or_else(|| GoatError::message("--sheet must be 1 or more pages across"))?;
+        // Pages side by side are for looking over, not reading: small unless asked otherwise.
+        let dpi = match args.value_source("dpi") {
+            Some(ValueSource::CommandLine) => dpi,
+            _ => SHEET_DPI,
+        };
+        let sheet = sheet(&doc.doc, &indices, columns, dpi as f64, &ctx.pool()?)?;
+        let output = directory.join(format!("{stem}_sheet.{format}"));
+        let (width, height) = (sheet.width, sheet.height);
+        save_rgb(
+            ctx,
+            &output,
+            &sheet.rgb,
+            (width, height),
+            format,
+            dpi as f64,
+        )?;
+        return Ok(Map::from_iter([
+            ("verb".into(), json!("render")),
+            ("inputs".into(), json!([source])),
+            ("outputs".into(), json!([output])),
+            ("dpi".into(), json!(dpi)),
+            ("format".into(), json!(format)),
+            ("width".into(), json!(width)),
+            ("height".into(), json!(height)),
+            ("cells".into(), json!(sheet.cells)),
+        ]));
+    }
     let task = RenderTask {
-        source: source.clone(),
+        doc: Arc::clone(&doc.doc),
         directory,
         stem,
         format: format.clone(),
@@ -323,9 +380,132 @@ fn render(args: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError>
     ]))
 }
 
+/// The resolution of a sheet's pages when `--dpi` is not given: a Letter page comes 425 pixels
+/// wide, with headings and layout clear.
+const SHEET_DPI: i64 = 50;
+/// The pixels between a sheet's cells and around them, and the gray they are.
+const GAP: usize = 8;
+const GROUND: u8 = 160;
+/// The digits page numbers are drawn with, three columns by five rows, top row first.
+const DIGITS: [[u8; 5]; 10] = [
+    [7, 5, 5, 5, 7],
+    [2, 6, 2, 2, 7],
+    [7, 1, 7, 4, 7],
+    [7, 1, 7, 1, 7],
+    [5, 5, 7, 1, 1],
+    [7, 4, 7, 1, 7],
+    [7, 4, 7, 5, 7],
+    [7, 1, 1, 1, 1],
+    [7, 5, 7, 5, 7],
+    [7, 5, 7, 1, 7],
+];
+/// Pixels to a dot of a digit, and the height of the strip a page's number stands in.
+const DOT: usize = 3;
+const LABEL: usize = 5 * DOT + 6;
+
+/// Pages side by side in one image.
+struct Sheet {
+    width: u32,
+    height: u32,
+    rgb: Vec<u8>,
+    /// Each page's number and its rectangle in pixels.
+    cells: Vec<Value>,
+}
+
+/// `pages` in rows of `columns`, each under its number.
+fn sheet(
+    doc: &Arc<Document>,
+    pages: &[usize],
+    columns: usize,
+    dpi: f64,
+    tuning: &PoolTuning,
+) -> Result<Sheet, GoatError> {
+    let sizes = RenderDoc::over(Arc::clone(doc));
+    let sizes: Vec<(usize, usize)> = pages
+        .iter()
+        .map(|&index| {
+            let (width, height) = sizes.size(index, dpi, None)?;
+            Ok((width as usize, height as usize))
+        })
+        .collect::<Result<_, GoatError>>()?;
+    let columns = columns.min(pages.len()).max(1);
+    let column = sizes.iter().map(|&(width, _)| width).max().unwrap_or(0);
+    let width = GAP + columns * (column + GAP);
+    let mut tops = Vec::with_capacity(pages.len());
+    let mut height = GAP;
+    for row in sizes.chunks(columns) {
+        tops.extend(row.iter().map(|_| height));
+        height += row.iter().map(|&(_, height)| height).max().unwrap_or(0) + LABEL + GAP;
+    }
+    // The sheet, and its rows filtered and packed as it is written.
+    pdf_host::memory::check_items(width as u64 * 3 * 3, height as u64)
+        .map_err(|shortfall| GoatError::message(format!("a {width}x{height} sheet {shortfall}")))?;
+    let mut rgb = vec![GROUND; width * height * 3];
+    let mut cells = Vec::with_capacity(pages.len());
+    for (at, ((&index, &size), &top)) in pages.iter().zip(&sizes).zip(&tops).enumerate() {
+        let left = GAP + at % columns * (column + GAP);
+        label(&mut rgb, width, left, top, index + 1);
+        let top = top + LABEL;
+        cells.push([left, top, left + size.0, top + size.1]);
+    }
+    let sheet = Mutex::new(rgb);
+    let budget = Budget::of_available_memory();
+    let places: Vec<usize> = (0..pages.len()).collect();
+    let draw = |reader: &RenderDoc, place: usize| {
+        let (page_width, page_height) = sizes[place];
+        let _reservation = budget.reserve((page_width * page_height * 7) as u64);
+        let pixmap = reader.page(pages[place], dpi, None, &[])?;
+        let (row, pixels) = (pixmap.width() as usize * 3, pixmap.to_rgb8([255; 3]));
+        let ([left, top, ..], bytes) = (cells[place], row.min(page_width * 3));
+        let mut rgb = sheet.lock().unwrap_or_else(PoisonError::into_inner);
+        for (y, line) in pixels
+            .chunks_exact(row.max(1))
+            .take(page_height)
+            .enumerate()
+        {
+            let start = ((top + y) * width + left) * 3;
+            rgb[start..start + bytes].copy_from_slice(&line[..bytes]);
+        }
+        Ok(())
+    };
+    map_open(&places, tuning, || RenderDoc::over(Arc::clone(doc)), draw)?;
+    let cells = pages
+        .iter()
+        .zip(&cells)
+        .map(|(index, rect)| json!({"page": index + 1, "rect": rect}))
+        .collect();
+    let side = |length: usize| {
+        u32::try_from(length).map_err(|_| GoatError::message("the sheet is too large for an image"))
+    };
+    Ok(Sheet {
+        width: side(width)?,
+        height: side(height)?,
+        rgb: sheet.into_inner().unwrap_or_else(PoisonError::into_inner),
+        cells,
+    })
+}
+
+/// Draws `number` in black with its top left at `left`, `top` of an image `width` pixels wide.
+/// Digits past the image's edge are left out.
+fn label(rgb: &mut [u8], width: usize, left: usize, top: usize, number: usize) {
+    for (place, digit) in number.to_string().bytes().enumerate() {
+        let x = left + place * 4 * DOT;
+        if x + 3 * DOT > width {
+            break;
+        }
+        for (row, bits) in DIGITS[usize::from(digit - b'0')].iter().enumerate() {
+            for column in (0..3).filter(|column| bits >> (2 - column) & 1 == 1) {
+                for y in 0..DOT {
+                    let start = ((top + row * DOT + y) * width + x + column * DOT) * 3;
+                    rgb[start..start + DOT * 3].fill(0);
+                }
+            }
+        }
+    }
+}
+
 struct VisualTask {
-    left: PathBuf,
-    right: PathBuf,
+    docs: (Arc<Document>, Arc<Document>),
     directory: PathBuf,
     dpi: f64,
     budget: Budget,
@@ -337,7 +517,10 @@ impl PageTask for VisualTask {
     type Value = (String, Value);
 
     fn open(&self) -> Result<Self::Doc, GoatError> {
-        Ok((RenderDoc::open(&self.left)?, RenderDoc::open(&self.right)?))
+        Ok((
+            RenderDoc::over(Arc::clone(&self.docs.0)),
+            RenderDoc::over(Arc::clone(&self.docs.1)),
+        ))
     }
 
     fn page(&self, doc: &mut Self::Doc, index: usize) -> Result<Self::Value, GoatError> {
@@ -435,9 +618,9 @@ fn visual(args: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError>
         &left.to_string_lossy(),
         "diff",
     )?;
+    let docs = (RenderDoc::open(&left)?.doc, RenderDoc::open(&right)?.doc);
     let task = VisualTask {
-        left,
-        right,
+        docs,
         directory,
         dpi: *required::<i64>(args, "dpi")? as f64,
         budget: Budget::of_available_memory(),
@@ -456,7 +639,7 @@ fn visual(args: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError>
         .unzip();
     Ok(Map::from_iter([
         ("verb".into(), json!("compare-visual")),
-        ("inputs".into(), json!([task.left, task.right])),
+        ("inputs".into(), json!([left, right])),
         ("outputs".into(), json!(outputs)),
         ("pages".into(), json!(pages)),
     ]))
@@ -549,8 +732,8 @@ fn resize_rgb(
 #[cfg(test)]
 mod tests {
     use pdf_core::{Dict, Document, Object, Rect, Stream};
-    use pdf_interp::Interpreter;
 
+    use std::sync::Arc;
     use std::time::Duration;
 
     use goat_common::Ctx;
@@ -583,10 +766,7 @@ mod tests {
         dict.insert("Contents", content);
         dict.insert("Rotate", Object::Integer(rotation));
         doc.set(page, dict);
-        RenderDoc {
-            doc,
-            interpreter: Interpreter::new(),
-        }
+        RenderDoc::over(Arc::new(doc))
     }
 
     /// A mark given the rectangle `search` reports for a shape rings that shape on the
@@ -652,12 +832,13 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let source = root.join("pages.pdf");
         doc.save(&source, &SaveOptions::default()).unwrap();
+        let doc = RenderDoc::open(&source).unwrap().doc;
         let indices: Vec<usize> = (0..24).collect();
         let run = |name: &str, tuning: PoolTuning, budget: u64| {
             let directory = root.join(name);
             std::fs::create_dir_all(&directory).unwrap();
             let task = RenderTask {
-                source: source.clone(),
+                doc: Arc::clone(&doc),
                 directory,
                 stem: "pages".to_owned(),
                 format: "png".to_owned(),
@@ -667,7 +848,7 @@ mod tests {
                 budget: Budget::new(budget),
                 ctx: Ctx::new(root.join("home")),
             };
-            let mut handle = RenderDoc::open(&source).unwrap();
+            let mut handle = RenderDoc::over(Arc::clone(&doc));
             map_pages(&task, &mut handle, &indices, &tuning)
                 .unwrap()
                 .into_iter()
