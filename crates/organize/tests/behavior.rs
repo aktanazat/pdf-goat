@@ -244,7 +244,7 @@ fn rotate_adds_to_a_rotation_inherited_seventy_levels_up() {
 #[test]
 fn extract_selection_is_required_in_capabilities() {
     let case = Case::new();
-    let map = case.cli.capabilities(Some("extract")).expect("schema");
+    let map = case.cli.capabilities(&["extract"]).expect("schema");
     let pages = map["schemas"]["extract"]["arguments"]
         .as_array()
         .expect("arguments")
@@ -465,7 +465,7 @@ fn malformed_page_ranges_are_rejected() {
     let case = Case::new();
     let input = case.text("source.pdf", &["one", "two"]);
     for (verb, flag, spec) in [
-        ("reorder", "--order", "2-"),
+        ("reorder", "--order", "-"),
         ("delete", "--pages", "x"),
         ("extract", "--pages", "-2"),
         ("reorder", "--order", "1-2-3"),

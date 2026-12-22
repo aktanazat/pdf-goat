@@ -1422,3 +1422,116 @@ fn a_command_that_writes_nothing_still_removes_what_a_killed_write_left() {
     assert!(!left.exists(), "the killed write's temporary file stays");
     assert!(!journals.join("1.0.journal").exists(), "the journal stays");
 }
+
+fn text_pdf(home: &Path, texts: &[&str]) -> String {
+    let path = home.join("text.pdf");
+    std::fs::write(&path, goat_fixtures::text_pages(texts)).expect("write a PDF");
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn plain_prints_the_text_alone_and_output_flags_stand_anywhere() {
+    let home = home();
+    let source = text_pdf(home.path(), &["one hit here", "two"]);
+    let plain = Command::new(env!("CARGO_BIN_EXE_pdf-goat"))
+        .args(["search", &source, "hit", "--plain"])
+        .env("PDF_GOAT_HOME", home.path())
+        .output()
+        .expect("run pdf-goat");
+    let text = String::from_utf8(plain.stdout).expect("UTF-8");
+    assert!(text.starts_with("1 hit(s)\n  p1  ["), "{text}");
+    assert!(text.ends_with("]  one hit here\n"), "{text}");
+    let late = Command::new(env!("CARGO_BIN_EXE_pdf-goat"))
+        .args(["count", &source, "--agent"])
+        .env("PDF_GOAT_HOME", home.path())
+        .output()
+        .expect("run pdf-goat");
+    let value: Value = serde_json::from_slice(&late.stdout).expect("JSON on stdout");
+    assert_eq!(value["pages"], 2);
+}
+
+/// A usage error says what to type instead, and repeats nothing that might be a value.
+#[test]
+fn usage_errors_name_the_option_and_what_was_meant() {
+    let home = home();
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["ocr", "scan.pdf"],
+            "no such command; did you mean convert ocr?",
+        ),
+        (
+            &["convert", "dox", "a.pdf"],
+            "no such convert command; did you mean convert docx?",
+        ),
+        (
+            &["text", "a.pdf", "--pgaes", "3"],
+            "text takes no --pgaes; did you mean --pages? It takes <file>, ",
+        ),
+        (
+            &["text", "a.pdf", "--pasword", "--hunter-two"],
+            "text takes no --pasword. It takes <file>, ",
+        ),
+        (
+            &["text", "a.pdf", "--hunter2=x", "s3cret"],
+            "text was given an argument it does not take. It takes <file>, ",
+        ),
+    ];
+    for (args, expected) in cases {
+        let (code, body) = run(home.path(), args);
+        assert_eq!(code, 1, "{args:?}");
+        let error = body["error"].as_str().expect("an error");
+        assert!(error.starts_with(expected), "{args:?}: {error}");
+        assert!(
+            !error.contains("hunter") && !error.contains("s3cret"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn capabilities_of_more_than_a_command_says_there_is_nothing_under_it() {
+    let home = home();
+    let (code, body) = run(home.path(), &["capabilities", "convert", "ocr", "more"]);
+    assert_eq!(
+        (code, &body["error"]),
+        (1, &json!("ocr has no commands under it"))
+    );
+    let (code, body) = run(home.path(), &["capabilities", "convert ocr"]);
+    assert_eq!(code, 0, "{body}");
+    assert!(body["schemas"]["convert ocr"].is_object(), "{body}");
+}
+
+#[test]
+fn a_sheet_holds_the_pages_asked_for_and_says_where() {
+    let home = home();
+    let source = text_pdf(home.path(), &["one", "two", "three", "four"]);
+    let outdir = home.path().join("sheet");
+    let (code, body) = run(
+        home.path(),
+        &[
+            "render",
+            &source,
+            "--pages",
+            "2-",
+            "--sheet",
+            "2",
+            "-o",
+            &outdir.to_string_lossy(),
+        ],
+    );
+    assert_eq!(code, 0, "{body}");
+    let cells = body["cells"].as_array().expect("cells");
+    let pages: Vec<&Value> = cells.iter().map(|cell| &cell["page"]).collect();
+    assert_eq!(pages, [2, 3, 4]);
+    let corner = |cell: usize| {
+        (
+            cells[cell]["rect"][0].as_i64(),
+            cells[cell]["rect"][1].as_i64(),
+        )
+    };
+    assert_eq!(corner(0).1, corner(1).1, "one row");
+    assert_eq!(corner(0).0, corner(2).0, "the next row begins at the left");
+    assert!(corner(2).1 > corner(0).1);
+    let sheet = std::fs::read(body["outputs"][0].as_str().expect("sheet")).expect("read sheet");
+    assert!(sheet.starts_with(b"\x89PNG"));
+}

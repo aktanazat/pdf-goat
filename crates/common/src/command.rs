@@ -283,17 +283,19 @@ impl Cli {
     /// them after its other checks.
     pub fn parse(&self, args: &[OsString]) -> Result<Invocation<'_>, ParseFailure> {
         let mut args = args.to_vec();
-        let mut unrecognized = false;
+        let mut unrecognized: Vec<OsString> = Vec::new();
+        // Where the last unrecognized token stood, and so where one right after it stands now.
+        let mut after: Option<usize> = None;
         loop {
             let error = match self.root.clone().try_get_matches_from(with_program(&args)) {
-                Ok(matches) if !unrecognized => {
+                Ok(matches) if unrecognized.is_empty() => {
                     let invocation = self.invocation(matches)?;
                     if invocation.traits.exact_flags && self.abbreviates_a_flag(&args) {
-                        return Err(usage("unrecognized arguments"));
+                        return Err(usage(&self.unrecognized(&args, &[])));
                     }
                     return Ok(invocation);
                 }
-                Ok(_) => return Err(usage("unrecognized arguments")),
+                Ok(_) => return Err(usage(&self.unrecognized(&args, &unrecognized))),
                 Err(error) => error,
             };
             match error.kind() {
@@ -317,10 +319,13 @@ impl Cli {
                         })
                     });
                     let Some(position) = position else {
-                        return Err(usage("unrecognized arguments"));
+                        return Err(usage(&self.unrecognized(&args, &[])));
                     };
-                    args.remove(position);
-                    unrecognized = true;
+                    let token = args.remove(position);
+                    // What follows an unknown option may be its value, dashes and all.
+                    let value = after == Some(position);
+                    unrecognized.push(if value { OsString::new() } else { token });
+                    after = Some(position);
                 }
                 _ => return Err(usage(&self.message(&args, &error))),
             }
@@ -384,6 +389,77 @@ impl Cli {
             })
     }
 
+    /// What to say of `tokens` no argument of the command takes: which, what may have been
+    /// meant, and what the command takes. A token that may be a value is empty. An option is named, never a value or an extra
+    /// argument: a password typed after a mistyped option would be repeated into logs.
+    fn unrecognized(&self, args: &[OsString], tokens: &[OsString]) -> String {
+        let path = command_path(&self.built, args);
+        let command = path.last().copied().unwrap_or(&self.built);
+        let words: Vec<&str> = path.iter().skip(1).map(|sub| sub.get_name()).collect();
+        let name = if words.is_empty() {
+            "pdf-goat".to_owned()
+        } else {
+            words.join(" ")
+        };
+        let known: Vec<String> = command.get_arguments().flat_map(flags).collect();
+        let mut said = Vec::new();
+        for token in tokens.iter().filter_map(option_name) {
+            said.push(match closest(&token, known.iter().map(String::as_str)) {
+                Some(meant) => format!("{name} takes no {token}; did you mean {meant}?"),
+                None => format!("{name} takes no {token}."),
+            });
+        }
+        if said.is_empty() {
+            said.push(format!("{name} was given an argument it does not take."));
+        }
+        let takes: Vec<String> = schema_arguments(command)
+            .map(|arg| {
+                if arg.is_positional() {
+                    format!("<{}>", argparse_name(arg))
+                } else {
+                    argparse_name(arg)
+                }
+            })
+            .collect();
+        format!("{} It takes {}", said.join(" "), takes.join(", "))
+    }
+
+    /// What to say when `command` has no subcommand `asked`: the command of that name in a
+    /// family, or one spelled much like it, or all there are.
+    fn no_such_command(&self, command: &Command, nested: bool, asked: &str) -> String {
+        let names: Vec<&str> = command.get_subcommands().map(Command::get_name).collect();
+        if names.is_empty() {
+            return format!("{} has no commands under it", command.get_name());
+        }
+        let (kind, whole) = if nested {
+            (
+                format!("{} command", command.get_name()),
+                command.get_name(),
+            )
+        } else {
+            ("command".to_owned(), "")
+        };
+        let elsewhere: Vec<String> = self
+            .leaves
+            .iter()
+            .filter(|leaf| leaf.name == asked)
+            .map(|leaf| match leaf.family {
+                Some(family) => format!("{family} {}", leaf.name),
+                None => leaf.name.clone(),
+            })
+            .collect();
+        let meant = if elsewhere.is_empty() {
+            closest(asked, names.iter().copied())
+                .map(|name| format!("{whole} {name}").trim_start().to_owned())
+        } else {
+            Some(elsewhere.join(" or "))
+        };
+        match meant {
+            Some(meant) => format!("no such {kind}; did you mean {meant}?"),
+            None => format!("no such {kind}; there are {}", names.join(", ")),
+        }
+    }
+
     /// The Python parser's message for a clap error other than help or unknown arguments.
     fn message(&self, args: &[OsString], error: &clap::Error) -> String {
         // Clap prints an argument only once its command is built.
@@ -396,10 +472,8 @@ impl Cli {
         };
         match error.kind() {
             ErrorKind::InvalidSubcommand => {
-                format!(
-                    "argument {}",
-                    subcommand_dest(command.get_name(), path.len() > 1)
-                )
+                let asked = context_string(error, ContextKind::InvalidSubcommand);
+                self.no_such_command(command, path.len() > 1, asked.unwrap_or_default())
             }
             ErrorKind::MissingSubcommand => format!(
                 "the following arguments are required: {}",
@@ -460,7 +534,7 @@ impl Cli {
                     |name| format!("argument {name}"),
                 )
             }
-            ErrorKind::TooManyValues => "unrecognized arguments".to_owned(),
+            ErrorKind::TooManyValues => self.unrecognized(args, &[]),
             other => kind_text(other),
         }
     }
@@ -501,8 +575,8 @@ impl Cli {
         ))
     }
 
-    /// `pdf-goat capabilities [family]`: the command tree as JSON schemas.
-    pub fn capabilities(&self, requested: Option<&str>) -> Result<Map<String, Value>, GoatError> {
+    /// `pdf-goat capabilities [family [verb]]`: the command tree as JSON schemas.
+    pub fn capabilities(&self, words: &[&str]) -> Result<Map<String, Value>, GoatError> {
         let tops: Vec<&Command> = self.built.get_subcommands().collect();
         let mut families: Vec<&str> = Vec::new();
         let mut commands: Vec<&str> = Vec::new();
@@ -516,12 +590,15 @@ impl Cli {
         families.sort_unstable();
         commands.sort_unstable();
         let mut schemas = Map::new();
-        if let Some(name) = requested.filter(|name| !name.is_empty()) {
-            let top = tops
-                .iter()
-                .find(|top| top.get_name() == name)
-                .ok_or_else(|| GoatError::message(format!("unknown top-level command: {name}")))?;
-            schemas.insert(name.to_owned(), self.command_schema(top, &[name]));
+        let requested = (!words.is_empty()).then(|| words.join(" "));
+        if let Some(name) = &requested {
+            let mut command = &self.built;
+            for (depth, word) in words.iter().enumerate() {
+                command = command.find_subcommand(word).ok_or_else(|| {
+                    GoatError::message(self.no_such_command(command, depth > 0, word))
+                })?;
+            }
+            schemas.insert(name.clone(), self.command_schema(command, words));
         }
         let root_arguments: Vec<Value> = schema_arguments(&self.built)
             .map(|arg| Value::Object(argument_schema(arg, None)))
@@ -643,6 +720,57 @@ fn command_path<'a>(root: &'a Command, args: &[OsString]) -> Vec<&'a Command> {
         current = sub;
     }
     path
+}
+
+/// `token` as an option's name to repeat in an error, without its value: `--word`, or one
+/// letter after one dash. Anything else might be a value.
+fn option_name(token: &OsString) -> Option<String> {
+    let token = token.to_string_lossy();
+    let name = token
+        .split_once('=')
+        .map_or(token.as_ref(), |(name, _)| name);
+    let letters = name.strip_prefix("--").or_else(|| {
+        name.strip_prefix('-')
+            .filter(|letter| letter.chars().count() == 1)
+    })?;
+    letters
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c == '-')
+        .then(|| name.to_owned())
+}
+
+/// The name nearest `asked`: one it begins or that begins it, else one at most a third of its
+/// letters away.
+fn closest<'a>(asked: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let bare = |name: &'a str| name.trim_start_matches('-');
+    let asked = asked.trim_start_matches('-');
+    if asked.len() < 2 {
+        return None;
+    }
+    names
+        .filter(|name| bare(name).len() > 1)
+        .map(|name| {
+            let other = bare(name);
+            let begins = other.starts_with(asked) || asked.starts_with(other);
+            (if begins { 0 } else { distance(asked, other) }, name)
+        })
+        .filter(|(steps, _)| *steps <= asked.len().div_ceil(3))
+        .min_by_key(|(steps, _)| *steps)
+        .map(|(_, name)| name)
+}
+
+/// How many letters must be put in, taken out or changed to make `a` into `b`.
+fn distance(a: &str, b: &str) -> usize {
+    let mut row: Vec<usize> = (0..=b.chars().count()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.chars().enumerate() {
+            let changed = corner + usize::from(x != y);
+            corner = row[j + 1];
+            row[j + 1] = changed.min(row[j] + 1).min(corner + 1);
+        }
+    }
+    row.last().copied().unwrap_or(0)
 }
 
 /// The argument clap printed as `shown` in an error.

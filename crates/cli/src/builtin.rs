@@ -1,7 +1,7 @@
 //! `capabilities` and `jobs`: the verbs that describe the tool and its history.
 
 use clap::{Arg, ArgMatches, Command};
-use goat_common::args::{int_value, optional, required};
+use goat_common::args::{int_value, many, required};
 use goat_common::ledger::recent_jobs;
 use goat_common::{Ctx, GoatError, Registry, Verb};
 use serde_json::{Map, Value};
@@ -15,8 +15,8 @@ pub fn register(registry: &mut Registry) {
                 .about("discover command schemas for agents")
                 .arg(
                     Arg::new("family")
-                        .num_args(0..=1)
-                        .help("top-level command family"),
+                        .num_args(0..)
+                        .help("a command or family, or a family and one of its commands"),
                 ),
             capabilities,
         )
@@ -37,8 +37,12 @@ pub fn register(registry: &mut Registry) {
 }
 
 fn capabilities(matches: &ArgMatches, _ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {
-    let family = optional::<String>(matches, "family")?;
-    cli().capabilities(family.map(String::as_str))
+    // `convert ocr` may come as one word or two.
+    let words: Vec<&str> = many::<String>(matches, "family")?
+        .into_iter()
+        .flat_map(|word| word.split_whitespace())
+        .collect();
+    cli().capabilities(&words)
 }
 
 fn jobs(matches: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError> {

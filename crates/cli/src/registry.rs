@@ -101,4 +101,10 @@ fn root() -> Command {
                 .action(ArgAction::SetTrue)
                 .help("write JSON output even on a TTY"),
         )
+        .arg(
+            Arg::new("plain")
+                .long("plain")
+                .action(ArgAction::SetTrue)
+                .help("write the text a terminal shows, not JSON, even when piped"),
+        )
 }

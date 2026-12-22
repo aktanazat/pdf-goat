@@ -3,8 +3,8 @@
 use crate::error::GoatError;
 use crate::py::{PyInt, parse_float, parse_hex, parse_int, repr_str, strip};
 
-/// `parse_pages(spec, n)`: `'2-5,9'` (1-based, inclusive, ranges may run downward) into
-/// 0-based indices in spec order, duplicates kept.
+/// `parse_pages(spec, n)`: `'2-5,9'` (1-based, inclusive, ranges may run downward, `7-` runs to
+/// the last page) into 0-based indices in spec order, duplicates kept.
 ///
 /// A part that is not a number or range fails at once; otherwise the first value outside
 /// `1..=page_count`, in spec order, fails.
@@ -21,6 +21,10 @@ pub fn parse_pages(spec: &str, page_count: usize) -> Result<Vec<usize>, GoatErro
             })
         };
         spans.push(match part.split_once('-') {
+            Some((first, "")) if !first.is_empty() => (
+                number(first)?,
+                PyInt::Small(i64::try_from(page_count).unwrap_or(i64::MAX)),
+            ),
             Some((first, last)) => (number(first)?, number(last)?),
             None => {
                 let page = number(part)?;

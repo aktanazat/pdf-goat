@@ -1,5 +1,6 @@
 //! The `pdf-goat` binary: parses the command line, runs the verb, writes the job ledger,
-//! and prints JSON (with `--agent` or when stdout is not a terminal) or human text.
+//! and prints JSON (with `--agent`, or when stdout is not a terminal and `--plain` does not ask
+//! for the text) or human text.
 
 mod builtin;
 mod human;
@@ -16,11 +17,14 @@ use goat_common::{Ctx, ParseFailure};
 use serde_json::{Map, Value};
 
 fn main() -> ExitCode {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if pdf_ocr::serve(&args) {
         return ExitCode::SUCCESS;
     }
-    let json_mode = args.iter().any(|arg| arg == "--agent") || !std::io::stdout().is_terminal();
+    // How to write the result says nothing about the verb, so it may stand anywhere.
+    let agent = take_flag(&mut args, "--agent");
+    let plain = take_flag(&mut args, "--plain");
+    let json_mode = agent || !(plain || std::io::stdout().is_terminal());
     let start = Instant::now();
     let (mut result, status, message, ledger) = match registry::cli().parse(&args) {
         Err(ParseFailure::Help(text)) => {
@@ -89,6 +93,20 @@ fn main() -> ExitCode {
         write(std::io::stderr(), &format!("error: {error}\n"))
     };
     if status { written } else { ExitCode::FAILURE }
+}
+
+/// Takes every `flag` before a `--` out of `args`; whether there was one.
+fn take_flag(args: &mut Vec<OsString>, flag: &str) -> bool {
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let rest = args.split_off(end);
+    let before = args.len();
+    args.retain(|arg| arg != flag);
+    let found = args.len() < before;
+    args.extend(rest);
+    found
 }
 
 /// `{"verb", "inputs": [], "outputs": [], "error"}`.
