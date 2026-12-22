@@ -37,6 +37,12 @@ pub struct JpegInfo {
     pub adobe_transform: Option<u8>,
     /// A JFIF APP0 segment is present.
     pub jfif: bool,
+    /// The quantization table of each component, in rows, empty when one is missing: how
+    /// coarsely the file rounds what it holds.
+    pub quantization: Vec<[u16; 64]>,
+    /// Some component is stored at less than full size, so its samples spread over their
+    /// neighbours.
+    pub subsampled: bool,
     /// Component identifiers from the frame header.
     pub component_ids: Vec<u8>,
     /// Resolution as Pillow reports it: JFIF density when its unit is
@@ -89,6 +95,8 @@ pub fn jpeg_info(data: &[u8]) -> Result<JpegInfo> {
         unsupported_process: false,
         adobe_transform: None,
         jfif: false,
+        quantization: Vec::new(),
+        subsampled: false,
         component_ids: Vec::new(),
         dpi: None,
         icc_profile: None,
@@ -98,6 +106,8 @@ pub fn jpeg_info(data: &[u8]) -> Result<JpegInfo> {
     let mut exif_dpi: Option<(f64, f64)> = None;
     let mut have_exif = false;
     let mut found_sof = false;
+    let mut tables: [Option<[u16; 64]>; 4] = [None; 4];
+    let mut table_of: Vec<u8> = Vec::new();
     let mut pos = 2usize;
     loop {
         // Skip to the next 0xFF, then over fill bytes.
@@ -150,7 +160,10 @@ pub fn jpeg_info(data: &[u8]) -> Result<JpegInfo> {
                     return Err(CodecError::malformed(CODEC, "short frame header"));
                 }
                 info.component_ids = (0..n).map(|i| seg[6 + i * 3]).collect();
+                info.subsampled = (1..n).any(|i| seg[7 + i * 3] != seg[7]);
+                table_of = (0..n).map(|i| seg[8 + i * 3]).collect();
             }
+            0xDB => read_tables(seg, &mut tables),
             0xE0 => {
                 if seg.len() >= 14 && &seg[..5] == b"JFIF\0" {
                     info.jfif = true;
@@ -186,6 +199,11 @@ pub fn jpeg_info(data: &[u8]) -> Result<JpegInfo> {
     if !found_sof {
         return Err(CodecError::malformed(CODEC, "no frame header before scan"));
     }
+    info.quantization = table_of
+        .iter()
+        .map(|&id| tables.get(usize::from(id)).copied().flatten())
+        .collect::<Option<_>>()
+        .unwrap_or_default();
     if info.dpi.is_none() && have_exif {
         info.dpi = Some(exif_dpi.unwrap_or((72.0, 72.0)));
     }
@@ -198,6 +216,34 @@ pub fn jpeg_info(data: &[u8]) -> Result<JpegInfo> {
         info.icc_profile = Some(profile);
     }
     Ok(info)
+}
+
+/// The place in rows of each coefficient of an 8 by 8 block, in the zigzag order files use.
+const ZIGZAG: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// Reads the quantization tables of a DQT segment into `tables`, up to where it is cut short.
+fn read_tables(mut segment: &[u8], tables: &mut [Option<[u16; 64]>; 4]) {
+    while let Some((&head, rest)) = segment.split_first() {
+        let bytes = if head >> 4 == 0 { 1 } else { 2 };
+        let (Some(values), Some(table)) = (
+            rest.get(..64 * bytes),
+            tables.get_mut(usize::from(head & 15)),
+        ) else {
+            return;
+        };
+        let mut rows = [0; 64];
+        for (value, &at) in values.chunks_exact(bytes).zip(&ZIGZAG) {
+            rows[at] = value
+                .iter()
+                .fold(0, |value, &byte| value << 8 | u16::from(byte));
+        }
+        *table = Some(rows);
+        segment = &rest[64 * bytes..];
+    }
 }
 
 /// Orientation and resolution from an EXIF TIFF structure, following
@@ -339,7 +385,7 @@ pub fn is_jpeg(data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jpeg_enc::{JpegColor, encode_jpeg};
+    use crate::jpeg_enc::{JpegColor, JpegRounding, encode_jpeg, encode_jpeg_blocks};
 
     /// Smooth gradients so quantisation error stays small.
     fn gradient(w: u32, h: u32, channels: usize) -> Vec<u8> {
@@ -499,5 +545,37 @@ mod tests {
             crate::jpx::decode_jpx(b"\x00\x00\x00\x0cjP  \r\n\x87\nxx", None),
             Err(CodecError::Malformed { .. })
         ));
+    }
+
+    /// A file coded again by its own tables is rounded no further, however coarse they are; by
+    /// finer ones it is.
+    #[test]
+    fn coding_again_by_the_same_tables_keeps_the_most() {
+        let src = gradient(64, 48, 3);
+        let halved = encode_jpeg(&src, 64, 48, JpegColor::Rgb, 60, None).unwrap();
+        assert!(jpeg_info(&halved).unwrap().subsampled);
+        let code = |data: &[u8], rounding| {
+            let jpeg = encode_jpeg_blocks(data, 64, 48, JpegColor::Rgb, rounding).unwrap();
+            decode_dct(&jpeg, &DctParams::default()).unwrap()
+        };
+        let once = code(&src, JpegRounding::Quality(60));
+        assert!(!once.info.subsampled);
+        assert_eq!(
+            once.info.quantization,
+            jpeg_info(&halved).unwrap().quantization
+        );
+        let off = |image: &DctImage| -> u64 {
+            let pairs = image.data.iter().zip(&once.data);
+            pairs.map(|(a, b)| u64::from(a.abs_diff(*b)).pow(2)).sum()
+        };
+        let same = code(&once.data, JpegRounding::Like(&once.info.quantization));
+        assert_eq!(same.info.quantization, once.info.quantization);
+        let finer = code(&once.data, JpegRounding::Quality(80));
+        assert!(
+            off(&same) * 2 < off(&finer),
+            "{} {}",
+            off(&same),
+            off(&finer)
+        );
     }
 }

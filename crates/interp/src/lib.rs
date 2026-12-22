@@ -36,7 +36,9 @@ pub use device::{
     StrokeEvent, TextRun, Type3GlyphEvent, UnreadEvent, Unreadable,
 };
 pub use font::{FontFlags, FontSubtype, GlyphOutline, PdfFont};
-pub use image::{AlphaChannel, ColorFamily, ImagePixels, ImageSamples, PdfImage, StencilPixels};
+pub use image::{
+    AlphaChannel, ColorFamily, ImageCoding, ImagePixels, ImageSamples, PdfImage, StencilPixels,
+};
 pub use path::{FillRule, LineCap, LineJoin, Path, PathEl, StrokeStyle};
 pub use pattern::{ShadingPaint, SoftMask, TilingPaint};
 pub use pdf_font::PathOp as GlyphOp;

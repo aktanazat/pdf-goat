@@ -33,7 +33,7 @@ pub use imagefile::{
     png_passthrough, probe_image_file, round_dpi,
 };
 pub use jbig2::{decode_jbig2, decode_jbig2_file, is_jbig2_file};
-pub use jpeg_enc::{JpegColor, encode_jpeg};
-pub use jpx::{JpxColorSpace, JpxImage, JpxInfo, decode_jpx, is_jpx, jpx_info};
+pub use jpeg_enc::{JpegColor, JpegRounding, encode_jpeg, encode_jpeg_blocks};
+pub use jpx::{JpxColorSpace, JpxImage, JpxInfo, decode_jpx, is_jpx, jpx_info, jpx_is_reversible};
 pub use png::{PngColor, PngInfo, decode_png, encode_png, encode_predicted, is_png, png_info};
 pub use tiff::{Group4Strip, TiffPageInfo, TiffPages};

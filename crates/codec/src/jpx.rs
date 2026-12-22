@@ -149,6 +149,24 @@ pub fn decode_jpx(data: &[u8], at_least: Option<(u32, u32)>) -> Result<JpxImage>
     })
 }
 
+/// Whether the coding of `data` can give back exactly the samples it was made from: its wavelet
+/// is the whole-number one.
+pub fn jpx_is_reversible(data: &[u8]) -> bool {
+    let start = data
+        .windows(4)
+        .position(|four| four == [0xFF, 0x4F, 0xFF, 0x51]);
+    let mut pos = start.map_or(data.len(), |start| start + 2);
+    while let Some(&[0xFF, marker, high, low]) = data.get(pos..pos + 4) {
+        match marker {
+            // The wavelet is the last byte of the fixed part of the coding style.
+            0x52 => return data.get(pos + 13) == Some(&1),
+            0x90 => return false,
+            _ => pos += 2 + usize::from(u16::from_be_bytes([high, low])),
+        }
+    }
+    false
+}
+
 /// True when the bytes start with a JP2 signature box or a J2K SOC marker.
 pub fn is_jpx(data: &[u8]) -> bool {
     data.starts_with(b"\x00\x00\x00\x0CjP  ") || data.starts_with(b"\xFF\x4F\xFF\x51")
@@ -201,4 +219,23 @@ fn find_box<'a>(mut data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
         data = &data[len..];
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_whole_number_wavelet_is_told_from_the_rounding_one() {
+        let file = |wavelet: u8| {
+            let mut out = b"boxes before".to_vec();
+            out.extend([0xFF, 0x4F, 0xFF, 0x51, 0, 4, 1, 2]);
+            out.extend([0xFF, 0x52, 0, 12, 0, 0, 0, 1, 1, 5, 4, 4, 0, wavelet]);
+            out.extend([0xFF, 0x90, 0, 10]);
+            out
+        };
+        assert!(jpx_is_reversible(&file(1)));
+        assert!(!jpx_is_reversible(&file(0)));
+        assert!(!jpx_is_reversible(b"no codestream"));
+    }
 }

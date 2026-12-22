@@ -47,6 +47,21 @@ pub struct ImageSamples {
     pub data: Vec<u8>,
 }
 
+/// How the file coded an image's samples, for whoever codes them again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageCoding {
+    /// To the last bit, or by JPEG 2000's whole-number wavelet, which can be.
+    Exact,
+    /// As a JPEG that rounds by these tables, one for each component.
+    Jpeg {
+        tables: Vec<[u16; 64]>,
+        /// Some component is stored at less than full size.
+        subsampled: bool,
+    },
+    /// As a JPEG 2000 file that rounds.
+    Jpx,
+}
+
 #[derive(Debug)]
 pub struct PdfImage {
     xobject: Option<ObjRef>,
@@ -60,6 +75,7 @@ pub struct PdfImage {
     components: u8,
     color_space: Arc<ColorSpace>,
     filter: Option<Vec<u8>>,
+    coding: ImageCoding,
     samples: Vec<u16>,
     decode: Vec<[f64; 2]>,
     alpha: Option<AlphaChannel>,
@@ -153,6 +169,9 @@ impl PdfImage {
     }
     pub fn filter(&self) -> Option<&[u8]> {
         self.filter.as_deref()
+    }
+    pub fn coding(&self) -> &ImageCoding {
+        &self.coding
     }
 
     /// RGB8 display pixels after /Decode, colour conversion, and matte
@@ -399,6 +418,7 @@ fn load(
     let mut data = decoded.data;
     let mut sample_bits = bpc;
     let mut alpha = None;
+    let mut coding = ImageCoding::Exact;
     let mut components = color_space.components();
     if let Some(stop) = decoded.stopped {
         let parms = stop.parms.unwrap_or_default();
@@ -423,10 +443,17 @@ fn load(
                     };
                 }
                 components = usize::from(image.components);
+                coding = ImageCoding::Jpeg {
+                    tables: image.info.quantization,
+                    subsampled: image.info.subsampled,
+                };
                 data = image.data;
             }
             b"JPXDecode" => {
                 let image = pdf_codec::decode_jpx(&data, at_least).map_err(codec)?;
+                if !pdf_codec::jpx_is_reversible(&data) {
+                    coding = ImageCoding::Jpx;
+                }
                 width = image.info.width;
                 height = image.info.height;
                 bpc = image.info.bit_depth;
@@ -577,6 +604,7 @@ fn load(
         components: components as u8,
         color_space,
         filter,
+        coding,
         samples,
         decode,
         alpha,

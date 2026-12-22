@@ -26,6 +26,65 @@ fn run(home: &Path, args: &[&str]) -> Result<Map<String, Value>, GoatError> {
         .run(&Ctx::new(home))
 }
 
+/// A 400 by 400 picture with the grain a scanned page has, so nothing codes it for free.
+fn grain() -> Vec<u8> {
+    let mut state = 7u32;
+    (0..400 * 400)
+        .flat_map(|at| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let ink = (at / 400 / 12) % 3 == 0 && (at % 400 / 7) % 2 == 0;
+            let level = if ink { 60 } else { 200 } + (state >> 28) as u8;
+            [level, level - 10, level - 30]
+        })
+        .collect()
+}
+
+/// Redacts `region` (points of a 200 by 200 page) of the one image `image` draws over it all;
+/// the images of the result, and the sizes of both files.
+fn cut(image: Stream, region: &str) -> (Vec<Stream>, Document, [u64; 2]) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut builder = PdfBuilder::new();
+    builder
+        .page(200.0, 200.0)
+        .image_xobject([0.0, 0.0, 200.0, 200.0], image);
+    let source = builder.save(dir.path().join("scan.pdf"));
+    let digest = goat_common::selection::sha256(&fs::read(&source).expect("source"));
+    let source = source.to_string_lossy();
+    let region = format!("1:{region}");
+    let args = [
+        "redact",
+        &source,
+        "--region",
+        &region,
+        "--if-sha256",
+        &digest,
+    ];
+    let result = run(dir.path(), &args).expect("redact");
+    assert_eq!(result["removed"]["images"], 1);
+    let sizes = [&*source, output(&result)].map(|path| fs::metadata(path).expect("file").len());
+    let doc = Document::open(output(&result)).expect("open");
+    let images = doc
+        .object_ids()
+        .into_iter()
+        .filter_map(|id| doc.get(id).ok()?.as_stream().cloned())
+        .filter(|stream| stream.dict.get_name(b"Subtype") == Some(b"Image"))
+        .collect();
+    (images, doc, sizes)
+}
+
+fn jpeg_scan(rgb: &[u8], quality: u8) -> Stream {
+    let color = pdf_codec::JpegColor::Rgb;
+    let jpeg = pdf_codec::encode_jpeg(rgb, 400, 400, color, quality, None).expect("encode");
+    let mut dict = Dict::new();
+    dict.insert("Subtype", Object::name("Image"));
+    dict.insert("Width", 400);
+    dict.insert("Height", 400);
+    dict.insert("BitsPerComponent", 8);
+    dict.insert("ColorSpace", Object::name("DeviceRGB"));
+    dict.insert("Filter", Object::name("DCTDecode"));
+    Stream::new(dict, jpeg)
+}
+
 fn fixture(dir: &Path, text: &str) -> String {
     let mut builder = PdfBuilder::new();
     builder.page(612.0, 792.0).text(72.0, 72.0, text);
@@ -3640,4 +3699,237 @@ fn editing_text_over_an_image_leaves_the_image_alone() {
         |id| matches!(doc.get(id), Ok(Object::Stream(stream)) if stream.raw() == bytes.as_slice()),
     );
     assert!(kept, "the image is still there");
+}
+
+/// A JPEG scan stays a JPEG when it is cut, rounded as it was: about its size, the same to look
+/// at, and white inside the region. Kept to the last bit it was several times as large.
+#[test]
+fn a_cut_jpeg_scan_keeps_its_size_and_its_look() {
+    let before = jpeg_scan(&grain(), 70);
+    let shown = |jpeg: &[u8]| {
+        pdf_codec::decode_dct(jpeg, &pdf_codec::DctParams::default())
+            .expect("a JPEG")
+            .data
+    };
+    let old = shown(before.raw());
+    let (images, doc, [source, cut]) = cut(before, "20,40,120,60");
+    assert!(cut < source * 5 / 4, "{source} bytes became {cut}");
+    let [image] = images.as_slice() else {
+        panic!("{} images", images.len());
+    };
+    let new = shown(&doc.decode_stream(image).expect("image").data);
+    let (mut most, mut inside) = (0, 0);
+    for (at, (old, new)) in old.iter().zip(&new).enumerate() {
+        let (x, y) = (at / 3 % 400, at / 3 / 400);
+        if (40..240).contains(&x) && (80..120).contains(&y) {
+            inside += 1;
+            assert_eq!(*new, 255, "a sample of {x}, {y} shows");
+        } else if !(32..248).contains(&x) || !(72..128).contains(&y) {
+            most = most.max(old.abs_diff(*new));
+        }
+    }
+    assert_eq!(inside, 200 * 40 * 3);
+    assert!(most <= 12, "a kept sample moved by {most}");
+}
+
+/// No whole block of a JPEG lies in a region this thin, so none could prove it was cut: the
+/// image is kept to the last bit instead.
+#[test]
+fn a_region_thinner_than_a_jpeg_block_is_cut_exactly() {
+    let (images, doc, _) = cut(jpeg_scan(&grain(), 70), "20,41,120,43");
+    let data = doc.decode_stream(&images[0]).expect("image").data;
+    assert_eq!(data.len(), 400 * 400 * 3, "samples, not a JPEG");
+    let row = |y: usize| &data[(y * 400 + 40) * 3..(y * 400 + 240) * 3];
+    assert!((82..86).all(|y| row(y).iter().all(|&sample| sample == 255)));
+    assert!(row(81).iter().chain(row(86)).any(|&sample| sample != 255));
+}
+
+/// The colour a mask hides is evened out from the cut image: a region in the hidden part stays
+/// white, and the colour it held is not spread over the rest.
+#[test]
+fn a_masked_scan_is_white_where_it_was_cut() {
+    let mut rgb = grain();
+    for (at, pixel) in rgb.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        if (40..240).contains(&(at % 400)) && (80..120).contains(&(at / 400)) {
+            *pixel = [255, 0, 0];
+        }
+    }
+    let mut image = jpeg_scan(&rgb, 60);
+    let coded = image.raw().len();
+    let mut mask = Dict::new();
+    mask.insert("Subtype", Object::name("Image"));
+    mask.insert("Width", 400);
+    mask.insert("Height", 400);
+    mask.insert("BitsPerComponent", 8);
+    mask.insert("ColorSpace", Object::name("DeviceGray"));
+    let alpha = (0..400 * 400).map(|at| if at / 400 < 300 { 0 } else { 255 });
+    let mask = Stream::new(mask, alpha.collect());
+    image.dict.insert("SMask", mask);
+    let (images, doc, [source, cut]) = cut(image, "20,40,120,60");
+    assert!(cut < source, "{source} bytes became {cut}");
+    let (masks, colours): (Vec<_>, Vec<_>) = images
+        .iter()
+        .partition(|image| image.dict.get_i64(b"BitsPerComponent") == Some(1));
+    assert_eq!(
+        (masks.len(), colours.len()),
+        (1, 1),
+        "the mask has two levels"
+    );
+    let left = colours[0].raw().len();
+    assert!(
+        left < coded / 3,
+        "a colour layer of {coded} bytes became {left}"
+    );
+    let jpeg = doc.decode_stream(colours[0]).expect("colour").data;
+    let shown = pdf_codec::decode_dct(&jpeg, &pdf_codec::DctParams::default())
+        .expect("a JPEG")
+        .data;
+    for (at, [red, green, _]) in shown.as_chunks::<3>().0.iter().enumerate() {
+        let (x, y) = (at % 400, at / 400);
+        if (40..240).contains(&x) && (80..120).contains(&y) {
+            assert_eq!([*red, *green], [255, 255], "{x}, {y} shows");
+        }
+        // The scan's own blocks had spread its red as far as one of them reaches.
+        let far = !(24..256).contains(&x) || !(64..136).contains(&y);
+        assert!(
+            !far || red.abs_diff(*green) < 60,
+            "{x}, {y} took the colour of the cut"
+        );
+    }
+}
+
+/// A black and white scan stays one bit to a sample.
+#[test]
+fn a_cut_fax_page_is_still_black_and_white() {
+    let mut dict = Dict::new();
+    dict.insert("Subtype", Object::name("Image"));
+    dict.insert("Width", 400);
+    dict.insert("Height", 400);
+    dict.insert("BitsPerComponent", 1);
+    dict.insert("ColorSpace", Object::name("DeviceGray"));
+    let rows = (0..400).flat_map(|y| [if y % 40 < 8 { 0x0F } else { 0xFF }; 50]);
+    let (images, doc, _) = cut(Stream::new(dict, rows.collect()), "20,40,120,60");
+    assert!(
+        images[0].raw().len() < 1000,
+        "20,000 bytes of bits are coded"
+    );
+    assert_eq!(images[0].dict.get_i64(b"BitsPerComponent"), Some(1));
+    let page = doc.page(0).expect("page");
+    let image = pdf_render::render_page(
+        &doc,
+        &pdf_interp::Interpreter::new(),
+        &page,
+        &pdf_render::RenderOptions {
+            dpi: 144.0,
+            ..Default::default()
+        },
+    )
+    .expect("render");
+    assert_eq!(
+        image.pixel(2, 82),
+        Some([0, 0, 0, 255]),
+        "ink beside the cut"
+    );
+    assert_eq!(image.pixel(6, 82), Some([255, 255, 255, 255]), "paper");
+    assert_eq!(image.pixel(2, 100), Some([255, 255, 255, 255]), "paper");
+}
+
+/// However coarse a scan was, and with a region on it too thin to hold a block of a JPEG, it
+/// does not grow by half.
+#[test]
+fn a_coarse_scan_and_a_thin_region_do_not_grow_the_file() {
+    for quality in [30, 50, 85] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut builder = PdfBuilder::new();
+        builder
+            .page(200.0, 200.0)
+            .image_xobject([0.0, 0.0, 200.0, 200.0], jpeg_scan(&grain(), quality));
+        let source = builder.save(dir.path().join("scan.pdf"));
+        let bytes = fs::read(&source).expect("source");
+        let digest = goat_common::selection::sha256(&bytes);
+        let source = source.to_string_lossy();
+        let args = [
+            "redact",
+            &source,
+            "--region",
+            "1:20,40,120,60",
+            "--region",
+            "1:20,101,120,103",
+            "--if-sha256",
+            &digest,
+        ];
+        let result = run(dir.path(), &args).expect("redact");
+        let cut = fs::metadata(output(&result)).expect("result").len();
+        assert!(
+            cut < bytes.len() as u64 * 3 / 2,
+            "{quality}: {} became {cut}",
+            bytes.len()
+        );
+    }
+}
+
+/// Two pages that differ only in what is cut from them come out the same to the last byte, in
+/// the colour a mask hides too: a mask read before it was cut decided what became of that.
+#[test]
+fn nothing_outside_a_region_tells_what_was_inside() {
+    let scan = |letters: bool| {
+        let mut rgb = grain();
+        let mut alpha = vec![0; 400 * 400];
+        for at in 0..400 * 400 {
+            let (x, y) = (at % 400, at / 400);
+            if letters && (42..238).contains(&x) && (82..118).contains(&y) && x % 9 < 4 {
+                alpha[at] = 255;
+                rgb[at * 3..at * 3 + 3].copy_from_slice(&[10, 0, 90]);
+            }
+            if y > 300 && x % 11 < 5 {
+                alpha[at] = 255;
+            }
+        }
+        // Coded exactly, so the two differ in the region alone before they are cut.
+        let color = pdf_codec::JpegColor::Rgb;
+        let rounding = pdf_codec::JpegRounding::Quality(70);
+        let jpeg = pdf_codec::encode_jpeg_blocks(&rgb, 400, 400, color, rounding).expect("encode");
+        let mut image = Stream::new(jpeg_scan(&rgb, 70).dict, jpeg);
+        let mut mask = Dict::new();
+        mask.insert("Subtype", Object::name("Image"));
+        mask.insert("Width", 400);
+        mask.insert("Height", 400);
+        mask.insert("BitsPerComponent", 8);
+        mask.insert("ColorSpace", Object::name("DeviceGray"));
+        image.dict.insert("SMask", Stream::new(mask, alpha));
+        let (images, ..) = cut(image, "20,40,120,60");
+        let mut images: Vec<Vec<u8>> = images.iter().map(|image| image.raw().to_vec()).collect();
+        images.sort();
+        images
+    };
+    assert!(scan(true) == scan(false), "the cut images differ");
+}
+
+/// A JPEG whose numbers are not its colours is not rounded a second time as coarsely as the
+/// first: that would lose as much again.
+#[test]
+fn a_scan_in_other_colours_is_not_rounded_as_coarsely_twice() {
+    let gray: Vec<u8> = grain().iter().step_by(3).copied().collect();
+    let color = pdf_codec::JpegColor::Gray;
+    let jpeg = pdf_codec::encode_jpeg(&gray, 400, 400, color, 40, None).expect("encode");
+    let shown = |jpeg: &[u8]| {
+        pdf_codec::decode_dct(jpeg, &pdf_codec::DctParams::default())
+            .expect("a JPEG")
+            .data
+    };
+    let held = shown(&jpeg);
+    let mut dict = jpeg_scan(&grain(), 70).dict;
+    dict.insert("ColorSpace", Object::name("DeviceGray"));
+    dict.insert("Decode", vec![Object::Real(0.5), Object::Integer(1)]);
+    let (images, doc, _) = cut(Stream::new(dict, jpeg), "20,40,120,60");
+    let new = shown(&doc.decode_stream(&images[0]).expect("image").data);
+    let (mut sum, mut count) = (0.0, 0.0);
+    for (at, (&held, &new)) in held.iter().zip(&new).enumerate() {
+        if at / 400 > 136 {
+            let meant = 127.5 + f64::from(held) / 2.0;
+            sum += (meant - f64::from(new)).powi(2);
+            count += 1.0;
+        }
+    }
+    assert!(sum < count * 4.0, "off by {} on average", sum / count);
 }

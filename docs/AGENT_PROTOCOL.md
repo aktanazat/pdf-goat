@@ -225,7 +225,22 @@ serialized candidate is reopened and read as a viewer shows it, annotations and
 hidden content included: if a glyph, image sample, annotation, fill, stroke or
 path clip, or (for `--region`) widget, other than the appended black boxes still
 shows inside a selected rectangle, nothing is written. Paths are held to the
-rectangle's edges within 0.01 pt, the precision content is written at. This does
+rectangle's edges within 0.01 pt, the precision content is written at.
+An image that is cut is stored about as closely as it came. A gray or RGB JPEG is coded
+again by its own tables, or by them halved or quartered where that is what a clean cut
+takes. A JPEG 2000 image that rounds becomes the coarsest JPEG within 1.4 levels of 255
+of it, or one of quality 95, and so does a JPEG in CMYK or in colours that are not its
+own numbers. A two-level image or mask takes the smaller of a fax code
+and deflated bits; any other image is kept to the last bit. Colour that a mask hides,
+the mask itself being cut first, is evened out. In such a JPEG the 8 by 8 blocks wholly
+inside a rectangle must read back pure white, and some rectangle on the image must hold
+one; a sample in a block across an edge may be 64 levels of 255 from white, spread from
+beside the region. An image that cannot meet this is stored to the last bit.
+A scan that was a JPEG or a rounding JPEG 2000 image had already spread what stood in a
+region a little beyond it when it was made: up to 8 of its samples for a JPEG, 16 where
+its colour is stored at half size, further and fainter for JPEG 2000. That blur is
+outside the rectangle and stays. Where it matters, select the region with that margin.
+This does
 not sanitize unselected content, metadata, bookmarks or attachments. A successful
 command alone is not the full redaction proof: independently inspect extraction,
 decoded objects and images, rendered pixels, and re-OCR the affected pages before
