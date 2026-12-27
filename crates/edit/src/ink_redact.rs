@@ -330,7 +330,7 @@ impl Picture {
             own.y1 - window.y0,
         );
         let (found, sure) = printed(
-            &mended(blobs(ink(&gray)?, columns), line),
+            &mended(blobs(ink(&gray, columns)?, columns), line),
             own,
             [columns, rows],
         )?;
@@ -572,12 +572,19 @@ fn accent(blob: &Blob, blobs: &[Blob], letters: &[Span], limits: [usize; 2], lin
 
 /// `blobs` with a `g` whose loop is printed apart made whole: the loop is right under the rest,
 /// and lower than a fifth of a line it is a dot or an accent of the line below.
-fn mended(mut blobs: Vec<Blob>, line: f64) -> Vec<Blob> {
+///
+/// Any blob shorter than `0.22 * line` (halftone specks, periods) or taller than `0.9 * line`
+/// (frames, touching multi-line strokes) can never participate as either half of a mend, so
+/// partitioning them out first turns `O(blobs^3)` halftone scans into `O(candidates^2)`.
+fn mended(blobs: Vec<Blob>, line: f64) -> Vec<Blob> {
+    let (mut active, untouched): (Vec<Blob>, Vec<Blob>) = blobs
+        .into_iter()
+        .partition(|blob| (line * 0.22..=line * 0.9).contains(&length(blob.span.y)));
     let mut at = 0;
-    while at < blobs.len() {
-        let Span { x, y } = blobs[at].span;
-        let rest = (0..blobs.len()).find(|&other| {
-            let span = blobs[other].span;
+    while at < active.len() {
+        let Span { x, y } = active[at].span;
+        let rest = (0..active.len()).find(|&other| {
+            let span = active[other].span;
             other != at
                 && length(y) <= length(span.y)
                 && length(y) >= line * 0.22
@@ -591,10 +598,10 @@ fn mended(mut blobs: Vec<Blob>, line: f64) -> Vec<Blob> {
             at += 1;
             continue;
         };
-        let piece = blobs.swap_remove(at);
+        let piece = active.swap_remove(at);
         // The last blob took the piece's place.
-        let rest = if rest == blobs.len() { at } else { rest };
-        let rest = &mut blobs[rest];
+        let rest = if rest == active.len() { at } else { rest };
+        let rest = &mut active[rest];
         rest.span = Span {
             x: join(rest.span.x, x),
             y: join(rest.span.y, y),
@@ -604,12 +611,14 @@ fn mended(mut blobs: Vec<Blob>, line: f64) -> Vec<Blob> {
         }
         at = 0;
     }
-    blobs
+    active.extend(untouched);
+    active
 }
 
-/// Which samples of `gray` are ink: the fewer of the light and the dark, parted where the two
-/// differ most (Otsu). `None` for bare paper.
-fn ink(gray: &[u8]) -> Option<Vec<bool>> {
+/// Which samples of `gray` (`columns` wide) are ink: parted where light and dark differ most
+/// (Otsu), using the window's outer perimeter ring when decisive so dense bold black print
+/// filling >50% of a tight box on white paper does not invert polarity. `None` for bare paper.
+fn ink(gray: &[u8], columns: usize) -> Option<Vec<bool>> {
     let mut histogram = [0u32; 256];
     for &level in gray {
         histogram[usize::from(level)] += 1;
@@ -633,13 +642,37 @@ fn ink(gray: &[u8]) -> Option<Vec<bool>> {
             (best, split, contrast) = (score, level, apart);
         }
     }
-    let dark: u32 = histogram[..=split].iter().sum();
-    let dark_ink = f64::from(dark) * 2.0 <= count;
-    (contrast >= CONTRAST).then(|| {
+    if contrast < CONTRAST {
+        return None;
+    }
+    let rows = gray.len().checked_div(columns).unwrap_or(0);
+    let mut border_dark = 0usize;
+    let mut border_total = 0usize;
+    if columns >= 3 && rows >= 3 {
+        for x in 0..columns {
+            border_dark += usize::from(usize::from(gray[x]) <= split);
+            border_dark += usize::from(usize::from(gray[(rows - 1) * columns + x]) <= split);
+            border_total += 2;
+        }
+        for y in 1..(rows - 1) {
+            border_dark += usize::from(usize::from(gray[y * columns]) <= split);
+            border_dark += usize::from(usize::from(gray[y * columns + columns - 1]) <= split);
+            border_total += 2;
+        }
+    }
+    let dark_ink = if border_total > 0 && border_dark * 3 <= border_total {
+        true
+    } else if border_total > 0 && (border_total - border_dark) * 3 <= border_total {
+        false
+    } else {
+        let dark_all: u32 = histogram[..=split].iter().sum();
+        f64::from(dark_all) * 2.0 <= count
+    };
+    Some(
         gray.iter()
             .map(|&level| (usize::from(level) <= split) == dark_ink)
-            .collect()
-    })
+            .collect(),
+    )
 }
 
 /// The connected parts of `ink`, `columns` wide, corners touching too.
@@ -794,5 +827,37 @@ mod tests {
     fn print_taller_than_its_text_is_not_sure() {
         let window = ["..###..###..###.."; 14];
         assert!(read(&window, [2, 15], [5, 9]).is_none_or(|(_, sure)| !sure));
+    }
+
+    #[test]
+    fn heavy_dark_letters_over_half_the_window_keep_dark_ink_polarity() {
+        let (cols, rows) = (10usize, 10usize);
+        // White 1-px border (36 px = 250), solid dark interior 8x8 (64 px = 20 -> 64% dark!).
+        let mut gray = vec![250u8; cols * rows];
+        for y in 1..(rows - 1) {
+            for x in 1..(cols - 1) {
+                gray[y * cols + x] = 20;
+            }
+        }
+        let mask = ink(&gray, cols).expect("high contrast");
+        assert!(
+            mask[5 * cols + 5],
+            "dark interior on light paper border is ink"
+        );
+        assert!(!mask[0], "light border is paper");
+
+        // Inverted: dark border (20), light interior (250) -> light interior is ink.
+        let mut banner = vec![20u8; cols * rows];
+        for y in 1..(rows - 1) {
+            for x in 1..(cols - 1) {
+                banner[y * cols + x] = 250;
+            }
+        }
+        let banner_mask = ink(&banner, cols).expect("high contrast");
+        assert!(
+            banner_mask[5 * cols + 5],
+            "light interior on dark banner border is ink"
+        );
+        assert!(!banner_mask[0], "dark banner border is background");
     }
 }

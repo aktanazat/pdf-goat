@@ -184,16 +184,21 @@ fn colour(
         roundings.clear();
     }
     for (rounding, enough) in roundings {
+        if !crops_clean(&samples, width, height, components, color, rounding, cut)? {
+            continue;
+        }
         // An image larger than a JPEG can be, or tables it cannot hold.
         let Ok(jpeg) = pdf_codec::encode_jpeg_blocks(&samples, width, height, color, rounding)
         else {
             continue;
         };
+        if enough {
+            return Ok(jpeg_image(width, height, components, jpeg));
+        }
         let shown = pdf_codec::decode_dct(&jpeg, &DctParams::default())
             .map_err(|error| EditError::Message(error.to_string()))?
             .data;
-        let near = enough || mean_square(&samples, &shown) <= NEAR;
-        if near && !painted(&shown, width, height, components, cut, true, |c| c != 255)? {
+        if mean_square(&samples, &shown) <= NEAR {
             return Ok(jpeg_image(width, height, components, jpeg));
         }
     }
@@ -545,6 +550,69 @@ fn holds_block(width: u32, height: u32, cut: &Cut<'_>) -> bool {
     })
 }
 
+/// Tests `rounding` on only the 8 by 8 block-aligned crops covering each cut rectangle. Because
+/// [`pdf_codec::encode_jpeg_blocks`] uses 1x1 sampling, every 8 by 8 block encodes and decodes
+/// identically to the full page, rejecting smearing tables in microseconds instead of encoding
+/// and decoding a 25-megapixel scan repeatedly.
+fn crops_clean(
+    samples: &[u8],
+    width: u32,
+    height: u32,
+    components: usize,
+    color: JpegColor,
+    rounding: JpegRounding<'_>,
+    cut: &Cut<'_>,
+) -> Result<bool, EditError> {
+    check_dimensions(samples, width, height, components)?;
+    let exact = !holds_block(width, height, cut);
+    let (w, h) = (width as usize, height as usize);
+    let mut crop = Vec::new();
+    for (columns, rows) in spans(width, height, cut.inverse, cut.rects) {
+        let x0 = columns.start / 8 * 8;
+        let x1 = if columns.end == w {
+            w
+        } else {
+            columns.end.next_multiple_of(8).min(w)
+        };
+        let y0 = rows.start / 8 * 8;
+        let y1 = if rows.end == h {
+            h
+        } else {
+            rows.end.next_multiple_of(8).min(h)
+        };
+        let (crop_w, crop_h) = (x1 - x0, y1 - y0);
+        crop.clear();
+        crop.reserve(crop_w * crop_h * components);
+        for y in y0..y1 {
+            let begin = (y * w + x0) * components;
+            let end = (y * w + x1) * components;
+            crop.extend_from_slice(&samples[begin..end]);
+        }
+        let Ok(jpeg) =
+            pdf_codec::encode_jpeg_blocks(&crop, crop_w as u32, crop_h as u32, color, rounding)
+        else {
+            return Ok(false);
+        };
+        let shown = pdf_codec::decode_dct(&jpeg, &DctParams::default())
+            .map_err(|error| EditError::Message(error.to_string()))?
+            .data;
+        let (inner_columns, inner_rows) = (whole(&columns, width), whole(&rows, height));
+        for y in rows {
+            for x in columns.clone() {
+                let at = ((y - y0) * crop_w + (x - x0)) * components;
+                let inside = inner_columns.contains(&x) && inner_rows.contains(&y);
+                if shown[at..at + components]
+                    .iter()
+                    .any(|&c| c != 255 && (exact || inside || c < u8::MAX - SMEAR))
+                {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Whether a sample inside the cut `shows`. In a JPEG of whole blocks (`blocks`), the ones that
 /// lie inside a rectangle must be clean to the last sample, and some rectangle must hold one:
 /// that is what tells a cut image from one that is not. A block across an edge may smear.
@@ -600,5 +668,40 @@ mod tests {
         assert!(shows(5, 10, 150, true), "and shows no ink");
         assert!(shows(5, 10, 254, false), "other images smear nowhere");
         assert!(!shows(2, 10, 0, true), "outside is not looked at");
+    }
+
+    #[test]
+    fn block_aligned_crop_preflight_matches_full_image_jpeg_residue() {
+        let (w, h) = (53u32, 37u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgb.extend_from_slice(&[
+                    ((x * 19 + y * 7) % 200) as u8,
+                    ((x * 11 + y * 23) % 200) as u8,
+                    ((x * 5 + y * 29) % 200) as u8,
+                ]);
+            }
+        }
+        let rects = [
+            Rect::new(7.0, 6.0, 34.0, 27.0),
+            Rect::new(38.0, 8.0, 53.0, 37.0),
+        ];
+        let inverse = Matrix::scale(1.0 / f64::from(w), 1.0 / f64::from(h));
+        blank(&mut rgb, w, h, 3, 255, inverse, &rects).unwrap();
+        let cut = Cut {
+            inverse,
+            rects: &rects,
+        };
+        for quality in [30u8, 60, 85, 95] {
+            let rounding = JpegRounding::Quality(quality);
+            let crop_ok = crops_clean(&rgb, w, h, 3, JpegColor::Rgb, rounding, &cut).unwrap();
+            let jpeg = pdf_codec::encode_jpeg_blocks(&rgb, w, h, JpegColor::Rgb, rounding).unwrap();
+            let shown = pdf_codec::decode_dct(&jpeg, &DctParams::default())
+                .unwrap()
+                .data;
+            let full_ok = !painted(&shown, w, h, 3, &cut, true, |c| c != 255).unwrap();
+            assert_eq!(crop_ok, full_ok, "mismatch at quality {quality}");
+        }
     }
 }
