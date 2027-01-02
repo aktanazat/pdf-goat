@@ -62,9 +62,19 @@ impl PoolTuning {
         };
         Ok(Self {
             max_workers,
-            min_pages: 8,
+            min_pages: 2,
             switch_after: Duration::from_millis(200),
         })
+    }
+
+    /// Tuning for heavy per-page operations (render, visual compare, OCR) where even
+    /// 2-7 page documents benefit immediately from parallel workers without waiting.
+    pub fn for_heavy(self) -> Self {
+        Self {
+            max_workers: self.max_workers,
+            min_pages: 2,
+            switch_after: Duration::ZERO,
+        }
     }
 
     fn switch_now(&self, remaining: usize, started: Instant) -> bool {

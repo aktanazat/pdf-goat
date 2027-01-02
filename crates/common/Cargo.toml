@@ -18,6 +18,7 @@ rusqlite = { version = "0.40.2", features = ["bundled"] }
 # Python dicts keep insertion order; every JSON object the CLI prints must too.
 serde_json = { version = "1.0.151", features = ["preserve_order"] }
 sha2 = "0.10.9"
+zstd = "0.13"
 
 [dev-dependencies]
 tempfile = "3.27.0"

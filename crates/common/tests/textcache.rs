@@ -221,3 +221,76 @@ fn cache_enables_incremental_auto_vacuum_and_last_used_index() {
         .expect("index check");
     assert_eq!(has_idx, 1);
 }
+
+#[test]
+fn f32_zstd_compact_cache_roundtrips_and_migrates_legacy_rows() {
+    let (_dir, path) = cache_file();
+    let cache = Cache::open(&path, 8 * ROOMY);
+
+    // 400 words with realistic PDF coordinates and line/block IDs.
+    let word_count = 400usize;
+    let text = (0..word_count)
+        .map(|i| format!("token_{i:04}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut rects = Vec::with_capacity(word_count * 4);
+    let mut lines = Vec::with_capacity(word_count * 2);
+    for i in 0..word_count {
+        let x = (i % 10) as f64 * 50.0 + 36.0;
+        let y = (i / 10) as f64 * 14.0 + 72.0;
+        rects.extend_from_slice(&[x, y, x + 42.5, y + 11.25]);
+        lines.extend_from_slice(&[(i / 40) as i32, (i / 10) as i32]);
+    }
+    let expected = PageEntry::Words(WordColumns {
+        text: text.clone(),
+        rects: rects.clone(),
+        lines: lines.clone(),
+    });
+    prime(
+        &cache,
+        &key(9),
+        Form::Words,
+        std::slice::from_ref(&expected),
+        1,
+    );
+
+    let hits = cache.lookup(&key(9), Form::Words, &[0]);
+    assert_eq!(hits.get(&0), Some(&expected));
+
+    // Verify compressed size is far smaller than raw f64 rects (400*4*8 = 12,800 B) + lines + text.
+    let raw_bytes = text.len() + rects.len() * 8 + lines.len() * 4;
+    let stored_bytes: i64 = Connection::open(&path)
+        .expect("open")
+        .query_row("SELECT row_bytes FROM pages WHERE page_index = 0", [], |r| {
+            r.get(0)
+        })
+        .expect("row_bytes");
+    assert!(
+        (stored_bytes as usize) * 3 < raw_bytes,
+        "expected >3x compression: stored={stored_bytes} raw={raw_bytes}"
+    );
+
+    // Inject a legacy uncompressed f64/i32 row directly and verify backward-compatible decode + migration.
+    let legacy_rects: Vec<u8> = rects.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let legacy_lines: Vec<u8> = lines.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    {
+        let conn = Connection::open(&path).expect("open");
+        conn.execute(
+            "UPDATE pages SET word_text=?, rects=?, lines=?, row_bytes=? WHERE page_index = 0",
+            rusqlite::params![&text, &legacy_rects, &legacy_lines, raw_bytes as i64],
+        )
+        .expect("inject legacy");
+    }
+    assert_eq!(cache.lookup(&key(9), Form::Words, &[0]).get(&0), Some(&expected));
+
+    let migrated = cache.compact_legacy().expect("compact_legacy");
+    assert_eq!(migrated, 1);
+    assert_eq!(cache.lookup(&key(9), Form::Words, &[0]).get(&0), Some(&expected));
+    let after_bytes: i64 = Connection::open(&path)
+        .expect("open")
+        .query_row("SELECT row_bytes FROM pages WHERE page_index = 0", [], |r| {
+            r.get(0)
+        })
+        .expect("row_bytes");
+    assert!((after_bytes as usize) * 3 < raw_bytes);
+}

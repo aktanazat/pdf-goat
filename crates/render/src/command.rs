@@ -190,15 +190,13 @@ fn save_image(
     save_rgb(ctx, path, &rgb, size, format, dpi)
 }
 
-fn save_rgb(
-    ctx: &Ctx,
-    path: &Path,
+fn encode_rgb(
     rgb: &[u8],
     (width, height): (u32, u32),
     format: &str,
     dpi: f64,
-) -> Result<(), GoatError> {
-    let data = match format {
+) -> Result<Vec<u8>, GoatError> {
+    match format {
         "png" => pdf_codec::encode_png(
             rgb,
             width,
@@ -206,24 +204,167 @@ fn save_rgb(
             pdf_codec::PngColor::Rgb,
             Some((dpi, dpi)),
         )
-        .map_err(error)?,
+        .map_err(error),
         "jpg" => pdf_codec::encode_jpeg(
             rgb,
             width,
             height,
             pdf_codec::JpegColor::Rgb,
-            95,
+            88,
             Some((dpi, dpi)),
         )
-        .map_err(error)?,
+        .map_err(error),
         "ppm" => {
             let mut bytes = format!("P6\n{} {}\n255\n", width, height).into_bytes();
             bytes.extend_from_slice(rgb);
-            bytes
+            Ok(bytes)
         }
-        _ => return Err(GoatError::value_error("unsupported image format")),
-    };
+        _ => Err(GoatError::value_error("unsupported image format")),
+    }
+}
+
+fn save_rgb(
+    ctx: &Ctx,
+    path: &Path,
+    rgb: &[u8],
+    size: (u32, u32),
+    format: &str,
+    dpi: f64,
+) -> Result<(), GoatError> {
+    let data = encode_rgb(rgb, size, format, dpi)?;
     save_bytes(ctx, path, &data)
+}
+
+/// One encoded image returned directly from memory (no disk write/read round-trip).
+pub struct MemoryImage {
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Result of an in-process memory render (single page, multi-page batch, or contact sheet).
+pub struct InMemoryRender {
+    pub metadata: Map<String, Value>,
+    pub images: Vec<MemoryImage>,
+}
+
+/// Renders pages or a contact sheet from an already-open `Arc<Document>` directly into
+/// memory-encoded PNG/JPEG bytes, using the parallel page pool for multi-page requests.
+#[allow(clippy::too_many_arguments)]
+pub fn render_in_memory(
+    doc: Arc<Document>,
+    source: &Path,
+    pages_spec: Option<&str>,
+    dpi: Option<i64>,
+    format: &str,
+    clip_spec: Option<&str>,
+    mark_specs: &[String],
+    sheet_cols: Option<i64>,
+    tuning: &PoolTuning,
+) -> Result<InMemoryRender, GoatError> {
+    if format != "png" && format != "jpg" {
+        return Err(GoatError::value_error("format must be 'png' or 'jpg'"));
+    }
+    let mime = if format == "jpg" {
+        "image/jpeg"
+    } else {
+        "image/png"
+    };
+    let clip = clip_spec
+        .map(|value| area(value, "--clip"))
+        .transpose()?;
+    let marks = mark_specs
+        .iter()
+        .map(|value| area(value, "--mark"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if sheet_cols.is_some() && (clip.is_some() || !marks.is_empty()) {
+        return Err(GoatError::message(
+            "--sheet cannot be combined with --clip or --mark",
+        ));
+    }
+    let indices = page_indices(pages_spec, doc.page_count().map_err(error)?)?;
+    if let Some(clip) = clip {
+        for &index in &indices {
+            let page = doc.page(index).map_err(error)?;
+            if pdf_interp::page_bounds(&page).intersect(&clip).is_empty() {
+                return Err(GoatError::message(format!(
+                    "--clip does not overlap page {}",
+                    index + 1
+                )));
+            }
+        }
+    }
+    let heavy = tuning.for_heavy();
+    if let Some(columns) = sheet_cols {
+        let columns = usize::try_from(columns)
+            .ok()
+            .filter(|&columns| columns > 0)
+            .ok_or_else(|| GoatError::message("--sheet must be 1 or more pages across"))?;
+        let dpi_val = dpi.unwrap_or(SHEET_DPI);
+        let built = sheet(&doc, &indices, columns, dpi_val as f64, &heavy)?;
+        let bytes = encode_rgb(&built.rgb, (built.width, built.height), format, dpi_val as f64)?;
+        let metadata = Map::from_iter([
+            ("verb".into(), json!("render")),
+            ("inputs".into(), json!([source])),
+            ("outputs".into(), json!([])),
+            ("dpi".into(), json!(dpi_val)),
+            ("format".into(), json!(format)),
+            ("width".into(), json!(built.width)),
+            ("height".into(), json!(built.height)),
+            ("cells".into(), json!(built.cells)),
+            ("marks".into(), json!([])),
+            ("ok".into(), json!(true)),
+        ]);
+        return Ok(InMemoryRender {
+            metadata,
+            images: vec![MemoryImage {
+                bytes,
+                mime,
+                width: built.width,
+                height: built.height,
+            }],
+        });
+    }
+
+    let dpi_val = dpi.unwrap_or(96);
+    let budget = Budget::of_available_memory();
+    let doc_ref = Arc::clone(&doc);
+    let marks_ref = &marks;
+    let images = map_open(
+        &indices,
+        &heavy,
+        || RenderDoc::over(Arc::clone(&doc_ref)),
+        |reader, index| {
+            let (width, height) = reader.size(index, dpi_val as f64, clip)?;
+            let _reservation =
+                budget.reserve(width.saturating_mul(height).saturating_mul(BYTES_PER_PIXEL));
+            let pixmap = reader.page(index, dpi_val as f64, clip, marks_ref)?;
+            let size = (pixmap.width(), pixmap.height());
+            let rgb = pixmap.to_rgb8([255; 3]);
+            drop(pixmap);
+            let bytes = encode_rgb(&rgb, size, format, dpi_val as f64)?;
+            Ok(MemoryImage {
+                bytes,
+                mime,
+                width: size.0,
+                height: size.1,
+            })
+        },
+    )?;
+    let marks_json: Vec<[f64; 4]> = marks.iter().map(|r| [r.x0, r.y0, r.x1, r.y1]).collect();
+    let metadata = Map::from_iter([
+        ("verb".into(), json!("render")),
+        ("inputs".into(), json!([source])),
+        ("outputs".into(), json!([])),
+        ("pages".into(), json!(indices.iter().map(|i| i + 1).collect::<Vec<_>>())),
+        ("dpi".into(), json!(dpi_val)),
+        ("format".into(), json!(format)),
+        ("clip".into(), json!(clip.map(|r| [r.x0, r.y0, r.x1, r.y1]))),
+        ("marks".into(), json!(marks_json)),
+        ("ok".into(), json!(true)),
+    ]);
+    Ok(InMemoryRender { metadata, images })
 }
 
 fn save_bytes(ctx: &Ctx, path: &Path, data: &[u8]) -> Result<(), GoatError> {
@@ -330,7 +471,7 @@ fn render(args: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError>
             Some(ValueSource::CommandLine) => dpi,
             _ => SHEET_DPI,
         };
-        let sheet = sheet(&doc.doc, &indices, columns, dpi as f64, &ctx.pool()?)?;
+        let sheet = sheet(&doc.doc, &indices, columns, dpi as f64, &ctx.pool()?.for_heavy())?;
         let output = directory.join(format!("{stem}_sheet.{format}"));
         let (width, height) = (sheet.width, sheet.height);
         save_rgb(
@@ -363,7 +504,7 @@ fn render(args: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError>
         budget: Budget::of_available_memory(),
         ctx: ctx.clone(),
     };
-    let outputs = map_pages(&task, &mut doc, &indices, &ctx.pool()?)?;
+    let outputs = map_pages(&task, &mut doc, &indices, &ctx.pool()?.for_heavy())?;
     let marks: Vec<[f64; 4]> = task
         .marks
         .iter()
@@ -634,9 +775,10 @@ fn visual(args: &ArgMatches, ctx: &Ctx) -> Result<Map<String, Value>, GoatError>
         .map_err(error)?
         .min(docs.1.doc.page_count().map_err(error)?);
     let indices: Vec<_> = (0..count).collect();
-    let (outputs, pages): (Vec<_>, Vec<_>) = map_pages(&task, &mut docs, &indices, &ctx.pool()?)?
-        .into_iter()
-        .unzip();
+    let (outputs, pages): (Vec<_>, Vec<_>) =
+        map_pages(&task, &mut docs, &indices, &ctx.pool()?.for_heavy())?
+            .into_iter()
+            .unzip();
     Ok(Map::from_iter([
         ("verb".into(), json!("compare-visual")),
         ("inputs".into(), json!([left, right])),

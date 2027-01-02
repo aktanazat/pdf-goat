@@ -2,9 +2,9 @@
 //! and prints JSON (with `--agent`, or when stdout is not a terminal and `--plain` does not ask
 //! for the text) or human text.
 
-mod builtin;
 mod human;
-mod registry;
+
+use pdf_goat::registry;
 
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};

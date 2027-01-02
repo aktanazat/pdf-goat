@@ -4,6 +4,15 @@ import PDFKit
 private struct Passage: Decodable {
     let page: Int
     let rect: [CGFloat]
+    let text: String?
+    let score: Double?
+}
+
+struct SearchMatch: Equatable {
+    let index: Int
+    let page: Int
+    let text: String
+    let score: Double?
 }
 
 private enum SearchResponse: Decodable {
@@ -31,6 +40,9 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate, @MainActor PDFDocum
     let view = NSView()
     /// What the bar says: the result shown and how many there are, or why there are none.
     let status = NSTextField(labelWithString: "")
+    /// Called on the main actor whenever search matches or the active selection index changes.
+    var onMatchesChanged: (([SearchMatch], Int) -> Void)?
+    private(set) var matches: [SearchMatch] = []
     private let pdfView: PDFView
     /// The pdf-goat command line a semantic search runs.
     private let executable: URL
@@ -94,6 +106,12 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate, @MainActor PDFDocum
         let total = resultCount
         guard total > 0 else { return }
         active = (active + offset + total) % total
+        reveal()
+    }
+
+    func selectMatch(at index: Int) {
+        guard index >= 0, index < resultCount else { return }
+        active = index
         reveal()
     }
 
@@ -191,12 +209,14 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate, @MainActor PDFDocum
         wordSelections = []
         pendingWordSelections = []
         passages = []
+        matches = []
         active = 0
         previous.isEnabled = false
         next.isEnabled = false
         pdfView.highlightedSelections = nil
         pdfView.clearSelection()
         message("")
+        onMatchesChanged?([], 0)
     }
 
     func controlTextDidChange(_ notification: Notification) {
@@ -257,6 +277,15 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate, @MainActor PDFDocum
         activeWordSearch = false
         wordSelections = pendingWordSelections
         pendingWordSelections = []
+        matches = wordSelections.enumerated().map { idx, sel in
+            let pageNum = sel.pages.first.flatMap { pdfView.document?.index(for: $0) }.map { $0 + 1 } ?? 1
+            let copy = (sel.copy() as? PDFSelection) ?? sel
+            copy.extendForLineBoundaries()
+            let snippet = (copy.string ?? sel.string ?? "")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return SearchMatch(index: idx, page: pageNum, text: snippet, score: nil)
+        }
         previous.isEnabled = hasResults
         next.isEnabled = hasResults
         reveal()
@@ -321,6 +350,11 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate, @MainActor PDFDocum
                     return
                 }
                 passages = found
+                matches = found.enumerated().map { idx, p in
+                    let raw = (p.text ?? "").replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let fallback = raw.isEmpty ? "Page \(p.page)" : raw
+                    return SearchMatch(index: idx, page: p.page, text: fallback, score: p.score)
+                }
                 previous.isEnabled = hasResults
                 next.isEnabled = hasResults
                 reveal()
@@ -380,5 +414,6 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate, @MainActor PDFDocum
             ? (total == 1 ? "passage" : "passages")
             : (total == 1 ? "match" : "matches")
         message("\(active + 1) of \(total) \(noun)")
+        onMatchesChanged?(matches, active)
     }
 }

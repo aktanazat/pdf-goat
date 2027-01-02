@@ -3,6 +3,7 @@
 //! The SQLite schema, keys, and encodings retain the on-disk format of existing
 //! installations. Every failure disables or skips the cache and never fails the verb.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -30,6 +31,13 @@ const HASH_WINDOW: u64 = 2 * MIB;
 /// Budgeted per row for the SQLite record and key fields, so empty pages still count.
 const ROW_OVERHEAD: i64 = 64;
 const SQL_VARIABLE_LIMIT: usize = 900;
+/// Magic version prefix for zstd-compressed compact cache blobs (f32 rects, i32 lines, UTF-8 text).
+const COMPACT_MAGIC: u8 = 0x01;
+/// Standard 4-byte zstd frame magic (little-endian 0xFD2FB528), preventing collision with legacy raw blobs.
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const ZSTD_LEVEL: i32 = 1;
+/// Minimum UTF-8 length before compressing `text_value` / `word_text` into a zstd blob.
+const TEXT_COMPRESS_THRESHOLD: usize = 128;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS documents (
@@ -318,7 +326,7 @@ impl Cache {
         let Some(connection) = &self.connection else {
             return;
         };
-        let encoded: Option<Vec<(i64, Encoded<'e>)>> = entries
+        let encoded: Option<Vec<(i64, Encoded)>> = entries
             .into_iter()
             .map(|(index, entry)| Some((i64::try_from(index).ok()?, encode(form, entry)?)))
             .collect();
@@ -339,7 +347,7 @@ impl Cache {
         source: &Path,
         page_count: i64,
         form: Form,
-        encoded: &[(i64, Encoded<'_>)],
+        encoded: &[(i64, Encoded)],
     ) -> rusqlite::Result<()> {
         let transaction = connection.unchecked_transaction()?;
         transaction.execute(
@@ -433,6 +441,99 @@ impl Cache {
         }
         Ok(())
     }
+
+    /// Re-encodes any legacy uncompressed rows in `pages` into `f32 + zstd -1` compact form
+    /// and reclaims freed space with `VACUUM`. Returns the number of migrated rows.
+    pub fn compact_legacy(&self) -> rusqlite::Result<usize> {
+        let Some(connection) = &self.connection else {
+            return Ok(0);
+        };
+        let mut read_stmt = connection.prepare(
+            "SELECT document_id, form, page_index, text_value, char_count, word_count, word_text, rects, lines \
+             FROM pages",
+        )?;
+        let mut updates: Vec<(i64, String, i64, Encoded)> = Vec::new();
+        let mut rows = read_stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let doc_id: i64 = row.get(0)?;
+            let form_str: String = row.get(1)?;
+            let page_index: i64 = row.get(2)?;
+            let form = match form_str.as_str() {
+                "text" => Form::Text,
+                "count" => Form::Count,
+                "words" => Form::Words,
+                _ => continue,
+            };
+            let already_compact = match form {
+                Form::Count => true,
+                Form::Text => match row.get_ref(3) {
+                    Ok(ValueRef::Blob(b)) => is_compact_zstd(b),
+                    Ok(ValueRef::Text(b)) => b.len() < TEXT_COMPRESS_THRESHOLD,
+                    _ => true,
+                },
+                Form::Words => {
+                    let rects_ok = matches!(row.get_ref(7), Ok(ValueRef::Blob(b)) if is_compact_zstd(b));
+                    let lines_ok = matches!(row.get_ref(8), Ok(ValueRef::Blob(b)) if is_compact_zstd(b));
+                    let text_ok = match row.get_ref(6) {
+                        Ok(ValueRef::Blob(b)) => is_compact_zstd(b),
+                        Ok(ValueRef::Text(b)) => b.len() < TEXT_COMPRESS_THRESHOLD,
+                        _ => false,
+                    };
+                    rects_ok && lines_ok && text_ok
+                }
+            };
+            if already_compact {
+                continue;
+            }
+            if let Some(entry) = decode_columns(
+                row.get_ref(3).ok(),
+                row.get_ref(4).ok(),
+                row.get_ref(5).ok(),
+                row.get_ref(6).ok(),
+                row.get_ref(7).ok(),
+                row.get_ref(8).ok(),
+                form,
+            ) && let Some(enc) = encode(form, &entry)
+            {
+                updates.push((doc_id, form_str, page_index, enc));
+            }
+        }
+        drop(rows);
+        drop(read_stmt);
+
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let migrated = updates.len();
+        let tx = connection.unchecked_transaction()?;
+        {
+            let mut upd = tx.prepare(
+                "UPDATE pages SET text_value=?, char_count=?, word_count=?, word_text=?, rects=?, lines=?, row_bytes=? \
+                 WHERE document_id=? AND form=? AND page_index=?",
+            )?;
+            for (doc_id, form_str, page_index, enc) in &updates {
+                upd.execute(params![
+                    enc.text_value,
+                    enc.char_count,
+                    enc.word_count,
+                    enc.word_text,
+                    enc.rects,
+                    enc.lines,
+                    enc.row_bytes,
+                    doc_id,
+                    form_str,
+                    page_index,
+                ])?;
+            }
+        }
+        tx.execute(
+            "UPDATE documents SET row_bytes = COALESCE((SELECT SUM(row_bytes) FROM pages WHERE pages.document_id = documents.id), 0)",
+            [],
+        )?;
+        tx.commit()?;
+        let _ = connection.execute_batch("VACUUM; PRAGMA auto_vacuum=INCREMENTAL;");
+        Ok(migrated)
+    }
 }
 
 fn connect(path: &Path) -> Option<Connection> {
@@ -455,33 +556,66 @@ fn connect(path: &Path) -> Option<Connection> {
 }
 
 /// The `pages` columns of one entry.
-struct Encoded<'e> {
-    text_value: Option<&'e str>,
+struct Encoded {
+    text_value: SqlValue,
     char_count: Option<i64>,
     word_count: Option<i64>,
-    word_text: Option<&'e str>,
+    word_text: SqlValue,
     rects: Option<Vec<u8>>,
     lines: Option<Vec<u8>>,
     row_bytes: i64,
 }
 
+fn is_compact_zstd(bytes: &[u8]) -> bool {
+    bytes.len() >= 5 && bytes[0] == COMPACT_MAGIC && bytes[1..5] == ZSTD_MAGIC
+}
+
+fn compress_compact(raw: &[u8]) -> Option<Vec<u8>> {
+    let compressed = zstd::bulk::compress(raw, ZSTD_LEVEL).ok()?;
+    let mut out = Vec::with_capacity(1 + compressed.len());
+    out.push(COMPACT_MAGIC);
+    out.extend_from_slice(&compressed);
+    Some(out)
+}
+
+fn decompress_compact(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !is_compact_zstd(bytes) {
+        return None;
+    }
+    zstd::stream::decode_all(&bytes[1..]).ok()
+}
+
+fn encode_text_column(text: &str) -> (SqlValue, usize) {
+    if text.len() >= TEXT_COMPRESS_THRESHOLD
+        && let Some(blob) = compress_compact(text.as_bytes())
+        && blob.len() < text.len()
+    {
+        let len = blob.len();
+        return (SqlValue::Blob(blob), len);
+    }
+    (SqlValue::Text(text.to_owned()), text.len())
+}
+
 /// `_encode(form, value)`, or `None` for a value of another form.
-fn encode(form: Form, entry: &PageEntry) -> Option<Encoded<'_>> {
+fn encode(form: Form, entry: &PageEntry) -> Option<Encoded> {
     let empty = Encoded {
-        text_value: None,
+        text_value: SqlValue::Null,
         char_count: None,
         word_count: None,
-        word_text: None,
+        word_text: SqlValue::Null,
         rects: None,
         lines: None,
         row_bytes: ROW_OVERHEAD,
     };
     match (form, entry) {
-        (Form::Text, PageEntry::Text(text)) => Some(Encoded {
-            text_value: Some(text),
-            row_bytes: byte_len(text.len()) + ROW_OVERHEAD,
-            ..empty
-        }),
+        (Form::Text, PageEntry::Text(text)) => {
+            let (text_value, len) = encode_text_column(text);
+            Some(Encoded {
+                text_value,
+                row_bytes: byte_len(len) + ROW_OVERHEAD,
+                ..empty
+            })
+        }
         (Form::Count, PageEntry::Count { chars, words }) => Some(Encoded {
             char_count: Some(*chars),
             word_count: Some(*words),
@@ -489,22 +623,23 @@ fn encode(form: Form, entry: &PageEntry) -> Option<Encoded<'_>> {
             ..empty
         }),
         (Form::Words, PageEntry::Words(columns)) => {
-            let rects: Vec<u8> = columns
-                .rects
-                .iter()
-                .flat_map(|value| value.to_ne_bytes())
-                .collect();
-            let lines: Vec<u8> = columns
-                .lines
-                .iter()
-                .flat_map(|value| value.to_ne_bytes())
-                .collect();
-            let row_bytes = byte_len(columns.text.len())
+            let (word_text, text_len) = encode_text_column(&columns.text);
+            let mut raw_rects = Vec::with_capacity(columns.rects.len() * 4);
+            for &value in &columns.rects {
+                raw_rects.extend_from_slice(&(value as f32).to_le_bytes());
+            }
+            let rects = compress_compact(&raw_rects).unwrap_or(raw_rects);
+            let mut raw_lines = Vec::with_capacity(columns.lines.len() * 4);
+            for &value in &columns.lines {
+                raw_lines.extend_from_slice(&value.to_le_bytes());
+            }
+            let lines = compress_compact(&raw_lines).unwrap_or(raw_lines);
+            let row_bytes = byte_len(text_len)
                 + byte_len(rects.len())
                 + byte_len(lines.len())
                 + ROW_OVERHEAD;
             Some(Encoded {
-                word_text: Some(&columns.text),
+                word_text,
                 rects: Some(rects),
                 lines: Some(lines),
                 row_bytes,
@@ -577,42 +712,98 @@ fn decodable(row: &Row<'_>) -> bool {
 
 /// One row as a `form` value, or `None` when its columns have the wrong shape.
 fn decode(row: &Row<'_>, form: Form) -> Option<PageEntry> {
-    let text = |column: usize| match row.get_ref(column) {
-        Ok(ValueRef::Text(bytes)) => std::str::from_utf8(bytes).ok().map(str::to_owned),
+    decode_columns(
+        row.get_ref(1).ok(),
+        row.get_ref(2).ok(),
+        row.get_ref(3).ok(),
+        row.get_ref(4).ok(),
+        row.get_ref(5).ok(),
+        row.get_ref(6).ok(),
+        form,
+    )
+}
+
+fn decode_text_ref(val: Option<ValueRef<'_>>) -> Option<String> {
+    match val? {
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        ValueRef::Blob(bytes) => {
+            let raw = decompress_compact(bytes)?;
+            String::from_utf8(raw).ok()
+        }
+        _ => None,
+    }
+}
+
+fn decode_columns(
+    text_val: Option<ValueRef<'_>>,
+    char_val: Option<ValueRef<'_>>,
+    word_val: Option<ValueRef<'_>>,
+    word_text_val: Option<ValueRef<'_>>,
+    rects_val: Option<ValueRef<'_>>,
+    lines_val: Option<ValueRef<'_>>,
+    form: Form,
+) -> Option<PageEntry> {
+    let count = |val: Option<ValueRef<'_>>| match val? {
+        ValueRef::Integer(value) if value >= 0 => Some(value),
         _ => None,
     };
-    let count = |column: usize| match row.get_ref(column) {
-        Ok(ValueRef::Integer(value)) if value >= 0 => Some(value),
-        _ => None,
-    };
-    let blob = |column: usize| match row.get_ref(column) {
-        Ok(ValueRef::Blob(bytes)) => Some(bytes),
-        _ => None,
-    };
+    fn blob<'a>(val: Option<ValueRef<'a>>) -> Option<&'a [u8]> {
+        match val? {
+            ValueRef::Blob(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
     match form {
-        Form::Text => text(1).map(PageEntry::Text),
+        Form::Text => decode_text_ref(text_val).map(PageEntry::Text),
         Form::Count => Some(PageEntry::Count {
-            chars: count(2)?,
-            words: count(3)?,
+            chars: count(char_val)?,
+            words: count(word_val)?,
         }),
         Form::Words => {
-            let words = text(4)?;
-            let (rects, lines) = (blob(5)?, blob(6)?);
-            if !rects.len().is_multiple_of(8) || !lines.len().is_multiple_of(4) {
-                return None;
-            }
-            let rects: Vec<f64> = rects
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|bytes| f64::from_ne_bytes(*bytes))
-                .collect();
-            let lines: Vec<i32> = lines
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|bytes| i32::from_ne_bytes(*bytes))
-                .collect();
+            let words = decode_text_ref(word_text_val)?;
+            let (rects_raw, lines_raw) = (blob(rects_val)?, blob(lines_val)?);
+            let rects: Vec<f64> = if let Some(decompressed) = decompress_compact(rects_raw) {
+                if !decompressed.len().is_multiple_of(4) {
+                    return None;
+                }
+                decompressed
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| f64::from(f32::from_le_bytes(*bytes)))
+                    .collect()
+            } else {
+                if !rects_raw.len().is_multiple_of(8) {
+                    return None;
+                }
+                rects_raw
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|bytes| f64::from_ne_bytes(*bytes))
+                    .collect()
+            };
+            let lines: Vec<i32> = if let Some(decompressed) = decompress_compact(lines_raw) {
+                if !decompressed.len().is_multiple_of(4) {
+                    return None;
+                }
+                decompressed
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| i32::from_le_bytes(*bytes))
+                    .collect()
+            } else {
+                if !lines_raw.len().is_multiple_of(4) {
+                    return None;
+                }
+                lines_raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| i32::from_ne_bytes(*bytes))
+                    .collect()
+            };
             let word_count = if words.is_empty() {
                 0
             } else {
@@ -655,6 +846,23 @@ pub trait CachedTask: PageTask<Value = PageEntry> {
     fn page_count(&self, doc: &Self::Doc) -> usize;
 }
 
+thread_local! {
+    static PERSISTENT_CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) };
+}
+
+fn with_persistent_cache<R>(path: &Path, cap_bytes: u64, f: impl FnOnce(&Cache) -> R) -> R {
+    PERSISTENT_CACHE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let reuse = guard
+            .as_ref()
+            .is_some_and(|c| c.path() == path && c.cap_bytes() == cap_bytes && c.enabled());
+        if !reuse {
+            *guard = Some(Cache::open(path, cap_bytes));
+        }
+        f(guard.as_ref().expect("cache populated"))
+    })
+}
+
 /// `_cache_page_values(src, task, arg, form, no_cache, page_spec)`: the page count and the
 /// `form` entry of every page `page_spec` selects (every page when absent), in spec order.
 ///
@@ -680,55 +888,58 @@ pub fn cached_page_entries<T: CachedTask>(
         return live_entries(task, &tuning, select);
     }
     let key = document_key(source);
-    let cache = Cache::open(ctx.cache_path(), ctx.cache_cap_bytes());
-    let Some(key) = key.filter(|_| cache.enabled()) else {
-        return live_entries(task, &tuning, select);
-    };
+    let cache_path = ctx.cache_path();
+    let cap_bytes = ctx.cache_cap_bytes();
+    with_persistent_cache(&cache_path, cap_bytes, |cache| {
+        let Some(key) = key.filter(|_| cache.enabled()) else {
+            return live_entries(task, &tuning, select);
+        };
 
-    let mut stored = cache.document(&key);
-    let mut selected = None;
-    let mut values = HashMap::new();
-    let mut missing = Vec::new();
-    if let Some(document) = stored {
-        let chosen = select(document.page_count)?;
-        values = cache.lookup(&key, form, &chosen);
-        missing = unique(&chosen)
-            .into_iter()
-            .filter(|index| !values.contains_key(index))
-            .collect();
-        if missing.is_empty() {
-            let entries = pick(values, &chosen)?;
-            return Ok((document.page_count, entries));
+        let mut stored = cache.document(&key);
+        let mut selected = None;
+        let mut values = HashMap::new();
+        let mut missing = Vec::new();
+        if let Some(document) = stored {
+            let chosen = select(document.page_count)?;
+            values = cache.lookup(&key, form, &chosen);
+            missing = unique(&chosen)
+                .into_iter()
+                .filter(|index| !values.contains_key(index))
+                .collect();
+            if missing.is_empty() {
+                let entries = pick(values, &chosen)?;
+                return Ok((document.page_count, entries));
+            }
+            selected = Some(chosen);
         }
-        selected = Some(chosen);
-    }
 
-    let mut doc = task.open()?;
-    let page_count = task.page_count(&doc);
-    if stored.is_some_and(|document| document.page_count != page_count) {
-        cache.discard_document(&key);
-        stored = None;
-        selected = None;
-        values.clear();
-    }
-    let selected = match (page_spec, selected) {
-        (None, Some(selected)) => selected,
-        _ => select(page_count)?,
-    };
-    if stored.is_none() {
-        missing = unique(&selected);
-    }
-    let store = CacheStore {
-        path: cache.path(),
-        cap_bytes: cache.cap_bytes(),
-        key: &key,
-        source,
-        page_count,
-        form,
-    };
-    let computed = map_with_store(task, &mut doc, &missing, &tuning, &store, &cache)?;
-    values.extend(missing.into_iter().zip(computed));
-    Ok((page_count, pick(values, &selected)?))
+        let mut doc = task.open()?;
+        let page_count = task.page_count(&doc);
+        if stored.is_some_and(|document| document.page_count != page_count) {
+            cache.discard_document(&key);
+            stored = None;
+            selected = None;
+            values.clear();
+        }
+        let selected = match (page_spec, selected) {
+            (None, Some(selected)) => selected,
+            _ => select(page_count)?,
+        };
+        if stored.is_none() {
+            missing = unique(&selected);
+        }
+        let store = CacheStore {
+            path: cache.path(),
+            cap_bytes: cache.cap_bytes(),
+            key: &key,
+            source,
+            page_count,
+            form,
+        };
+        let computed = map_with_store(task, &mut doc, &missing, &tuning, &store, cache)?;
+        values.extend(missing.into_iter().zip(computed));
+        Ok((page_count, pick(values, &selected)?))
+    })
 }
 
 /// `_live_page_values`: every selected page computed, the cache untouched.

@@ -148,6 +148,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(fileMenu())
         mainMenu.addItem(editMenu())
         mainMenu.addItem(viewMenu())
+        mainMenu.addItem(toolsMenu())
 
         let (windowItem, windowMenu) = submenu(named: "Window")
         windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
@@ -176,7 +177,20 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         let openItem = menu.addItem(withTitle: "Open…", action: #selector(presentOpenPanel(_:)), keyEquivalent: "o")
         openItem.target = self
         menu.addItem(.separator())
+        menu.addItem(withTitle: "Save", action: #selector(DocumentWindowController.saveDocument(_:)), keyEquivalent: "s")
+        menu.addItem(withTitle: "Save As…", action: #selector(DocumentWindowController.saveDocumentAs(_:)), keyEquivalent: "s").keyEquivalentModifierMask = [.command, .shift]
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Compare with…", action: #selector(DocumentWindowController.compareWithDocument(_:)), keyEquivalent: "c").keyEquivalentModifierMask = [.command, .option]
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        return item
+    }
+
+    private func toolsMenu() -> NSMenuItem {
+        let (item, menu) = submenu(named: "Tools")
+        menu.addItem(withTitle: "Fill Form", action: #selector(DocumentWindowController.toggleFormFillMode(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "Sign…", action: #selector(DocumentWindowController.presentSignSheet(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "Redact Mode", action: #selector(DocumentWindowController.toggleRedactMode(_:)), keyEquivalent: "")
         return item
     }
 

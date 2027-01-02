@@ -903,3 +903,46 @@ fn tools_expose_accurate_annotations_and_inspect_enforces_read_only() {
     );
     assert!(blocked_out.is_error(), "-o flag must be blocked");
 }
+
+#[test]
+fn render_supports_multipage_sheet_and_jpeg_in_memory() {
+    let scratch = Scratch::new();
+    let doc = scratch.path("deck.pdf");
+    fs::write(&doc, text_pages(&["one", "two", "three", "four"])).expect("fixture");
+    let doc = path_arg(&doc);
+    let mut client = Client::start(&scratch.home());
+
+    // Multi-page batch JPEG render directly from memory
+    let batch = client.call(
+        "render",
+        json!({ "file": &doc, "pages": "1-3", "format": "jpg", "dpi": 72 }),
+    );
+    assert!(!batch.is_error(), "{}", batch.0);
+    let images = batch.images();
+    assert_eq!(images.len(), 3);
+    for (mime, bytes) in &images {
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(&bytes[..2], &[0xFF, 0xD8], "valid JPEG SOI");
+    }
+
+    // Contact sheet render
+    let sheet = client.call(
+        "render",
+        json!({ "file": &doc, "pages": "1-4", "sheet": 2, "format": "jpg" }),
+    );
+    assert!(!sheet.is_error(), "{}", sheet.0);
+    let sheet_imgs = sheet.images();
+    assert_eq!(sheet_imgs.len(), 1);
+    assert_eq!(sheet_imgs[0].0, "image/jpeg");
+    assert_eq!(sheet.json()["cells"].as_array().map(Vec::len), Some(4));
+
+    // In-process capabilities repeat call stays sub-millisecond
+    let _warm = client.call("capabilities", json!({}));
+    let started = Instant::now();
+    for _ in 0..10 {
+        let cap = client.call("capabilities", json!({}));
+        assert!(!cap.is_error());
+    }
+    let avg_ms = started.elapsed().as_secs_f64() * 1000.0 / 10.0;
+    assert!(avg_ms < 10.0, "expected fast in-process capabilities, got {avg_ms:.2} ms");
+}

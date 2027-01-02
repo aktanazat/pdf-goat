@@ -97,6 +97,57 @@ struct PDFGoatDocumentTests {
         #expect(link.isReadOnly == false)
     }
 
+    @Test("Opt-in Fill Form mode unlocks widgets and locks them again when toggled off")
+    func optInFormFillTogglesWidgets() {
+        let page = PDFPage()
+        let widget = formWidget()
+        page.addAnnotation(widget)
+
+        let (controller, _) = shownController(pages: [page])
+        defer { controller.close() }
+
+        #expect(waitFor(true) { widget.isReadOnly } == true)
+        controller.toggleFormFillMode(nil)
+        #expect(widget.isReadOnly == false)
+        controller.toggleFormFillMode(nil)
+        #expect(widget.isReadOnly == true)
+    }
+
+    @Test("Semantic search decodes passage text and score into ranked matches")
+    func semanticSearchDecodesPassages() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let docURL = directory.appendingPathComponent("semantic.pdf")
+        let source = PDFDocument()
+        source.insert(PDFPage(), at: 0)
+        try #require(source.write(to: docURL))
+        let cli = directory.appendingPathComponent("pdf-goat")
+        try """
+        #!/bin/sh
+        printf '%s' '{"ok":true,"hits":[{"page":1,"rect":[72,72,200,96],"text":"Payment is due within 30 days.","score":0.91}],"truncated":false}'
+        """.write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+
+        let document = try #require(PDFDocument(url: docURL))
+        let pdfView = PDFView()
+        pdfView.document = document
+        let search = DocumentSearch(pdfView: pdfView, executable: cli)
+        var observed: [SearchMatch] = []
+        search.onMatchesChanged = { matches, _ in observed = matches }
+
+        search.show(meaning: true)
+        search.run(query: "payment terms")
+        let deadline = Date().addingTimeInterval(5)
+        while observed.isEmpty, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(observed.count == 1)
+        #expect(observed[0].page == 1)
+        #expect(observed[0].text == "Payment is due within 30 days.")
+        #expect(observed[0].score == 0.91)
+    }
+
     @Test("A widget added after opening becomes read-only when its page appears")
     func lateWidgetsAreReadOnly() throws {
         let firstPage = PDFPage()

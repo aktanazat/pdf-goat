@@ -168,3 +168,5 @@ fn area_size(page: &Page, dpi: f64, clip: Option<Rect>) -> (u64, u64) {
 pub fn register(registry: &mut goat_common::Registry) {
     command::register(registry);
 }
+
+pub use command::{InMemoryRender, MemoryImage, render_in_memory};

@@ -36,20 +36,6 @@ pub fn outcome(finished: &Finished) -> (Option<Value>, bool) {
     (json, failed)
 }
 
-/// pdf-goat's own words for a failed run: the JSON `error`, else the end of stderr,
-/// else the exit status.
-pub fn failure_message(finished: &Finished, json: Option<&Value>) -> String {
-    match json
-        .and_then(|value| value.get("error"))
-        .and_then(Value::as_str)
-    {
-        Some(error) => error.to_owned(),
-        None => stderr_tail(&finished.stderr)
-            .map(|(tail, _)| tail)
-            .unwrap_or_else(|| format!("pdf-goat ended with {}", finished.status)),
-    }
-}
-
 /// The tool result for a finished run; `isError` is set when the run failed.
 pub async fn tool_result(finished: &Finished, session: &Session) -> CallToolResult {
     let (json, failed) = outcome(finished);
