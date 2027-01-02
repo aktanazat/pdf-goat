@@ -199,6 +199,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Zoom In", action: #selector(DocumentWindowController.zoomInPage(_:)), keyEquivalent: "+")
         menu.addItem(withTitle: "Zoom Out", action: #selector(DocumentWindowController.zoomOutPage(_:)), keyEquivalent: "-")
         menu.addItem(withTitle: "Fit Page", action: #selector(DocumentWindowController.fitPage(_:)), keyEquivalent: "0")
+        menu.addItem(withTitle: "Rotate Right", action: #selector(DocumentWindowController.rotateRight(_:)), keyEquivalent: "r")
         menu.addItem(.separator())
         menu.addItem(
             withTitle: "Previous Page",

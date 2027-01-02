@@ -59,9 +59,13 @@ pub async fn tool_result(finished: &Finished, session: &Session) -> CallToolResu
         Some(value) => {
             let size = compact_len(value);
             if size <= INLINE_BYTES {
-                content.push(ContentBlock::text(value.to_string()));
+                let compact =
+                    serde_json::to_string(value).expect("a JSON value serializes to compact JSON");
+                content.push(ContentBlock::text(compact));
             } else {
-                content.push(ContentBlock::text(summary(value).to_string()));
+                let compact = serde_json::to_string(&summary(value))
+                    .expect("a JSON summary serializes to compact JSON");
+                content.push(ContentBlock::text(compact));
                 let path = session.fresh("result", ".json");
                 notes.push(match tokio::fs::write(&path, &finished.stdout).await {
                     Ok(()) => format!(

@@ -184,7 +184,7 @@ struct PDFGoatDocumentTests {
 
         #expect(waitFor(1, until: { currentPageIndex(of: pdfView, in: document) }) == 1)
         #expect(waitFor("2", until: { field.stringValue }) == "2")
-        #expect(waitFor("of 2 · ii", until: { suffix.stringValue }) == "of 2 · ii")
+        #expect(waitFor("of 2 (ii)", until: { suffix.stringValue }) == "of 2 (ii)")
     }
 
     @Test("A page change while editing refreshes both indicator halves")
@@ -203,7 +203,7 @@ struct PDFGoatDocumentTests {
         #expect(waitFor(1, until: { currentPageIndex(of: pdfView, in: document) }) == 1)
         #expect(field.currentEditor() != nil)
         #expect(waitFor("2", until: { field.stringValue }) == "2")
-        #expect(waitFor("of 2 · ii", until: { suffix.stringValue }) == "of 2 · ii")
+        #expect(waitFor("of 2 (ii)", until: { suffix.stringValue }) == "of 2 (ii)")
     }
 
     @Test("Focusing the page field after an aborted edit clears the stale request")
@@ -484,7 +484,7 @@ struct PDFGoatDocumentTests {
         try #require(waitFor([0]) { visiblePageIndexes(of: pdfView, in: document) } == [0])
         let suffix = try #require(pageSuffixField(of: controller))
 
-        #expect(waitFor("of 1 · i", until: { suffix.stringValue }) == "of 1 · i")
+        #expect(waitFor("of 1 (i)", until: { suffix.stringValue }) == "of 1 (i)")
     }
 
     @Test("Page status omits a page label equal to its numeric page")
@@ -530,6 +530,31 @@ struct PDFGoatDocumentTests {
 
         controller.previousPage(nil)
         #expect(waitFor("4", until: { field.stringValue }) == "4")
+    }
+
+    @Test("Rotate Right rotates the current page by 90 degrees and toolbar exposes Find and Rotate")
+    func rotateRightAndToolbarButtons() throws {
+        let page = PDFPage()
+        let (controller, _) = shownController(pages: [page])
+        defer { controller.close() }
+        let toolbar = try #require(controller.window?.toolbar)
+        #expect(toolbar.items.contains { $0.label == "Find" })
+        #expect(toolbar.items.contains { $0.label == "Rotate" })
+
+        #expect(page.rotation == 0)
+        controller.rotateRight(nil)
+        #expect(page.rotation == 90)
+        controller.rotateRight(nil)
+        #expect(page.rotation == 180)
+    }
+
+    @Test("Thumbnail view has clear background inside the translucent sidebar")
+    func thumbnailViewUsesClearBackground() throws {
+        let (controller, _) = shownController(pages: [PDFPage()])
+        defer { controller.close() }
+        controller.linkThumbnailSidebar()
+        let thumbnails = try #require(thumbnailView(of: controller))
+        #expect(thumbnails.backgroundColor == .clear)
     }
 
     private func nextMainQueueTurn() async {

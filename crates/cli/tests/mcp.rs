@@ -857,3 +857,49 @@ fn stderr_longer_than_comes_back_inline_is_saved_whole() {
     assert_eq!(saved.len(), 5000);
     assert!(saved.starts_with(b"a line on stderr\n"));
 }
+
+#[test]
+fn tools_expose_accurate_annotations_and_inspect_enforces_read_only() {
+    let scratch = Scratch::new();
+    let doc = path_arg(&scratch.path("one.pdf"));
+    fs::write(&doc, text_pages(&["alpha"])).expect("fixture");
+    let mut client = Client::start(&scratch.home());
+
+    let listed = client.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    let by_name = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+    };
+    for ro in ["capabilities", "inspect", "render"] {
+        let ann = &by_name(ro)["annotations"];
+        assert_eq!(ann["readOnlyHint"], json!(true), "{ro}: {ann}");
+        assert_eq!(ann["destructiveHint"], json!(false), "{ro}: {ann}");
+        assert_eq!(ann["idempotentHint"], json!(true), "{ro}: {ann}");
+        assert_eq!(ann["openWorldHint"], json!(false), "{ro}: {ann}");
+    }
+    let run_ann = &by_name("run")["annotations"];
+    assert_eq!(run_ann["readOnlyHint"], json!(false), "{run_ann}");
+
+    let ok = client.call("inspect", json!({ "command": "info", "args": [&doc] }));
+    assert!(!ok.is_error(), "{}", ok.0);
+    let raw = ok.texts()[0];
+    assert!(!raw.contains("\n  "), "compact JSON expected: {raw}");
+    assert_eq!(ok.json()["pages"], 1);
+
+    let blocked_write = client.call(
+        "inspect",
+        json!({ "command": "edit add-text", "args": [&doc, "--text", "x", "--at", "10,10", "-o", "/tmp/out.pdf"] }),
+    );
+    assert!(blocked_write.is_error(), "write command must be blocked");
+
+    let blocked_out = client.call(
+        "inspect",
+        json!({ "command": "text", "args": [&doc, "-o", "/tmp/out.txt"] }),
+    );
+    assert!(blocked_out.is_error(), "-o flag must be blocked");
+}

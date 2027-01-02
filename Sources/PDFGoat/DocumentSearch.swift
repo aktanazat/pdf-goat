@@ -25,12 +25,14 @@ private enum SearchResponse: Decodable {
 }
 
 @MainActor
-final class DocumentSearch: NSObject, NSSearchFieldDelegate {
+final class DocumentSearch: NSObject, NSSearchFieldDelegate, @MainActor PDFDocumentDelegate {
+    private static let barHeight: CGFloat = 36
+
     let view = NSView()
     /// What the bar says: the result shown and how many there are, or why there are none.
     let status = NSTextField(labelWithString: "")
     private let pdfView: PDFView
-    /// The pdf-goat command line a search runs.
+    /// The pdf-goat command line a semantic search runs.
     private let executable: URL
     private let field = NSSearchField()
     private let mode = NSSegmentedControl()
@@ -38,12 +40,17 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
     private let next = NSButton()
     private var height: NSLayoutConstraint?
     private var process: Process?
-    /// Every result, in the order pdf-goat returned them. A result's selection is made only
-    /// when it is shown, so a search with many thousands of results stays fast.
+    /// Instant PDFKit results in Words mode.
+    private var wordSelections: [PDFSelection] = []
+    private var pendingWordSelections: [PDFSelection] = []
+    private var activeWordSearch = false
+    /// Semantic results returned by `pdf-goat search --meaning`.
     private var passages: [Passage] = []
     private var active = 0
 
-    var hasResults: Bool { !passages.isEmpty }
+    private var isMeaningMode: Bool { mode.selectedSegment == 1 }
+    private var resultCount: Int { isMeaningMode ? passages.count : wordSelections.count }
+    var hasResults: Bool { resultCount > 0 }
 
     init(
         pdfView: PDFView,
@@ -62,15 +69,18 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
     }
 
     func show(meaning: Bool) {
-        if mode.selectedSegment != (meaning ? 1 : 0) {
+        let targetSegment = meaning ? 1 : 0
+        if mode.selectedSegment != targetSegment {
             clear()
         }
-        mode.selectedSegment = meaning ? 1 : 0
-        height?.constant = 76
+        mode.selectedSegment = targetSegment
+        height?.constant = Self.barHeight
         view.isHidden = false
         view.window?.makeFirstResponder(field)
         field.selectText(nil)
-        prompt()
+        if !isMeaningMode, !field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !hasResults {
+            run(query: field.stringValue)
+        }
     }
 
     @objc func close() {
@@ -81,8 +91,9 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
     }
 
     func move(by offset: Int) {
-        guard hasResults else { return }
-        active = (active + offset + passages.count) % passages.count
+        let total = resultCount
+        guard total > 0 else { return }
+        active = (active + offset + total) % total
         reveal()
     }
 
@@ -92,7 +103,7 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
         height = view.heightAnchor.constraint(equalToConstant: 0)
         height?.isActive = true
 
-        field.placeholderString = "Find in document"
+        field.placeholderString = "Find"
         field.setAccessibilityLabel("Find in document")
         field.sendsWholeSearchString = true
         field.sendsSearchStringImmediately = false
@@ -101,6 +112,7 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
         field.target = self
         field.action = #selector(search)
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.widthAnchor.constraint(greaterThanOrEqualToConstant: 160).isActive = true
 
         mode.segmentCount = 2
         mode.setLabel("Words", forSegment: 0)
@@ -110,34 +122,29 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
         mode.action = #selector(modeChanged)
         mode.setAccessibilityLabel("Search mode")
 
-        let done = NSButton(title: "Done", target: self, action: #selector(close))
-        done.bezelStyle = .rounded
-        let queryRow = NSStackView(views: [field, mode, done])
-        queryRow.spacing = 8
-        queryRow.alignment = .centerY
-        queryRow.translatesAutoresizingMaskIntoConstraints = false
-
-        status.font = .systemFont(ofSize: 11)
+        status.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         status.textColor = .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        status.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        status.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+
         configureNavigation(previous, symbol: "chevron.up", label: "Previous result", action: #selector(previousResult))
         configureNavigation(next, symbol: "chevron.down", label: "Next result", action: #selector(nextResult))
-        let resultRow = NSStackView(views: [status, previous, next])
-        resultRow.spacing = 8
-        resultRow.alignment = .centerY
-        resultRow.translatesAutoresizingMaskIntoConstraints = false
 
-        view.addSubview(queryRow)
-        view.addSubview(resultRow)
+        let done = NSButton(title: "Done", target: self, action: #selector(close))
+        done.bezelStyle = .rounded
+
+        let row = NSStackView(views: [field, mode, status, previous, next, done])
+        row.orientation = .horizontal
+        row.spacing = 8
+        row.alignment = .centerY
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        view.addSubview(row)
         NSLayoutConstraint.activate([
-            queryRow.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            queryRow.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
-            queryRow.topAnchor.constraint(equalTo: view.topAnchor, constant: 8),
-            resultRow.leadingAnchor.constraint(equalTo: queryRow.leadingAnchor),
-            resultRow.trailingAnchor.constraint(equalTo: queryRow.trailingAnchor),
-            resultRow.topAnchor.constraint(equalTo: queryRow.bottomAnchor, constant: 4),
+            row.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            row.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            row.centerYAnchor.constraint(equalTo: view.centerYAnchor),
         ])
     }
 
@@ -156,20 +163,18 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
 
     @objc private func modeChanged() {
         clear()
-        prompt()
+        if !isMeaningMode {
+            let query = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !query.isEmpty {
+                run(query: query)
+            }
+        }
         view.window?.makeFirstResponder(field)
-    }
-
-    private func prompt() {
-        guard !hasResults, process == nil else { return }
-        message(mode.selectedSegment == 1
-            ? "Press Return to rank related passages locally. Results may not match."
-            : "Press Return to find these words.")
     }
 
     private func message(_ text: String, error: Bool = false) {
         status.stringValue = text
-        status.toolTip = text
+        status.toolTip = text.isEmpty ? nil : text
         status.textColor = error ? .systemRed : .secondaryLabelColor
         status.setAccessibilityValue(text)
     }
@@ -179,17 +184,27 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
             process.terminate()
         }
         process = nil
+        if activeWordSearch {
+            pdfView.document?.cancelFindString()
+            activeWordSearch = false
+        }
+        wordSelections = []
+        pendingWordSelections = []
         passages = []
         active = 0
         previous.isEnabled = false
         next.isEnabled = false
         pdfView.highlightedSelections = nil
         pdfView.clearSelection()
+        message("")
     }
 
     func controlTextDidChange(_ notification: Notification) {
-        clear()
-        prompt()
+        if isMeaningMode {
+            clear()
+        } else {
+            run(query: field.stringValue)
+        }
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -199,23 +214,61 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
     }
 
     @objc private func search() {
+        if !isMeaningMode, hasResults {
+            move(by: 1)
+            return
+        }
         run(query: field.stringValue)
     }
 
-    /// Searches the document for `query` with pdf-goat and shows the first of every result.
+    /// Searches the document for `query`: incrementally via PDFKit in Words mode,
+    /// or via `pdf-goat search --meaning` in Meaning mode.
     func run(query: String) {
         clear()
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else {
-            prompt()
             return
         }
+        if !isMeaningMode {
+            runWordSearch(query: query)
+            return
+        }
+        runMeaningSearch(query: query)
+    }
+
+    private func runWordSearch(query: String) {
+        guard let document = pdfView.document else {
+            return
+        }
+        document.delegate = self
+        activeWordSearch = true
+        pendingWordSelections = []
+        message("Searching…")
+        document.beginFindString(query, withOptions: .caseInsensitive)
+    }
+
+    func didMatchString(_ instance: PDFSelection) {
+        guard activeWordSearch else { return }
+        pendingWordSelections.append(instance)
+    }
+
+    func documentDidEndDocumentFind(_ notification: Notification) {
+        guard activeWordSearch else { return }
+        activeWordSearch = false
+        wordSelections = pendingWordSelections
+        pendingWordSelections = []
+        previous.isEnabled = hasResults
+        next.isEnabled = hasResults
+        reveal()
+    }
+
+    private func runMeaningSearch(query: String) {
         guard let url = pdfView.document?.documentURL else {
-            message("Save this document before searching it.", error: true)
+            message("Save this document before searching by meaning.", error: true)
             return
         }
         guard FileManager.default.isExecutableFile(atPath: executable.path) else {
-            message("Install the pdf-goat command-line tool to search this document.", error: true)
+            message("Install pdf-goat to search by meaning.", error: true)
             return
         }
 
@@ -223,9 +276,7 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
         let output = Pipe()
         let errors = Pipe()
         child.executableURL = executable
-        child.arguments = ["--agent", "search"]
-            + (mode.selectedSegment == 1 ? ["--meaning"] : [])
-            + ["--", url.path, query]
+        child.arguments = ["--agent", "search", "--meaning", "--", url.path, query]
         // A find must not spawn the CLI's parallel extraction pool. Cancelling
         // the single child also cancels all work started by this search.
         var environment = ProcessInfo.processInfo.environment
@@ -240,7 +291,7 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
             return
         }
         process = child
-        message("Searching locally…")
+        message("Searching…")
         let diagnostics = Task.detached {
             errors.fileHandleForReading.readDataToEndOfFile()
         }
@@ -307,18 +358,27 @@ final class DocumentSearch: NSObject, NSSearchFieldDelegate {
     }
 
     private func reveal() {
-        guard hasResults else {
-            message(mode.selectedSegment == 1 ? "No readable passages. Scanned pages need OCR first." : "No matches.")
+        let total = resultCount
+        guard total > 0 else {
+            message(isMeaningMode ? "No passages found." : "No matches.")
             return
         }
-        guard let selection = selection(for: passages[active]) else {
+        let selection: PDFSelection?
+        if isMeaningMode {
+            selection = self.selection(for: passages[active])
+        } else {
+            selection = wordSelections[active].copy() as? PDFSelection ?? wordSelections[active]
+        }
+        guard let selection else {
             message(Self.unplaceable, error: true)
             return
         }
         selection.color = .systemYellow.withAlphaComponent(0.45)
         pdfView.highlightedSelections = [selection]
         pdfView.go(to: selection)
-        let kind = mode.selectedSegment == 1 ? "related passages, ranked" : "matches"
-        message("\(active + 1) of \(passages.count) \(kind)")
+        let noun = isMeaningMode
+            ? (total == 1 ? "passage" : "passages")
+            : (total == 1 ? "match" : "matches")
+        message("\(active + 1) of \(total) \(noun)")
     }
 }

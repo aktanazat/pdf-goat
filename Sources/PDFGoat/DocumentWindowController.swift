@@ -17,7 +17,13 @@ private final class PageField: NSTextField {
 }
 
 @MainActor
-final class DocumentWindowController: NSWindowController, NSToolbarDelegate, @MainActor PDFViewDelegate, NSTextFieldDelegate, NSMenuItemValidation, NSToolbarItemValidation {
+private struct OutlineEntry {
+    let outline: PDFOutline
+    let depth: Int
+}
+
+@MainActor
+final class DocumentWindowController: NSWindowController, NSToolbarDelegate, @MainActor PDFViewDelegate, NSTextFieldDelegate, NSMenuItemValidation, NSToolbarItemValidation, NSTableViewDataSource, NSTableViewDelegate {
     private static let defaultContentSize = NSSize(width: 1120, height: 780)
     private static let motionDuration: TimeInterval = 0.3
     private static let motionTimingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
@@ -27,6 +33,13 @@ final class DocumentWindowController: NSWindowController, NSToolbarDelegate, @Ma
     private let pdfView = PDFView()
     private lazy var documentSearch = DocumentSearch(pdfView: pdfView)
     private let sidebar = NSVisualEffectView()
+    private let sidebarMode = NSSegmentedControl(labels: ["Thumbnails", "Contents"], trackingMode: .selectOne, target: nil, action: nil)
+    private let sidebarContent = NSView()
+    private let outlineScrollView = NSScrollView()
+    private let outlineTableView = NSTableView()
+    private var outlineEntries: [OutlineEntry] = []
+    private var sidebarContentTopToMode: NSLayoutConstraint?
+    private var sidebarContentTopToEdge: NSLayoutConstraint?
     private let splitViewController = NSSplitViewController()
     private var thumbnailView: PDFThumbnailView?
     private var pageField: NSTextField?
@@ -229,6 +242,16 @@ final class DocumentWindowController: NSWindowController, NSToolbarDelegate, @Ma
         setScaleFactor(pdfView.scaleFactorForSizeToFit, restoresAutoScale: true)
     }
 
+    @objc func rotateRight(_: NSObject?) {
+        guard let document = pdfView.document,
+              let page = logicalPage(in: document) ?? pdfView.currentPage else {
+            return
+        }
+        page.rotation = (page.rotation + 90) % 360
+        pdfView.layoutDocumentView()
+        refreshPageStatus()
+    }
+
     private func zoom(by multiplier: CGFloat) {
         let current = zoomTarget ?? pdfView.scaleFactor
         let target = min(max(current * multiplier, pdfView.minScaleFactor), pdfView.maxScaleFactor)
@@ -299,17 +322,24 @@ final class DocumentWindowController: NSWindowController, NSToolbarDelegate, @Ma
         refreshPageStatus()
     }
 
-    func pdfViewWillClick(onLink _: PDFView, with _: URL) {
+    func pdfViewWillClick(onLink _: PDFView, with url: URL) {
         guard let window, window.attachedSheet == nil else {
             return
         }
 
         let alert = NSAlert()
         alert.messageText = "External Link Blocked"
-        alert.informativeText = "PDF Goat does not let documents open apps or websites."
+        alert.informativeText = "\(url.absoluteString)\n\nPDF Goat blocks documents from opening external apps or websites."
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
-        alert.beginSheetModal(for: window)
+        alert.addButton(withTitle: "Copy Link")
+        alert.beginSheetModal(for: window) { response in
+            guard response == .alertSecondButtonReturn else {
+                return
+            }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(url.absoluteString, forType: .string)
+        }
     }
 
     private func configureDocumentView() {
@@ -324,6 +354,7 @@ final class DocumentWindowController: NSWindowController, NSToolbarDelegate, @Ma
         sidebar.material = .sidebar
         sidebar.blendingMode = .behindWindow
         sidebar.state = .followsWindowActiveState
+        configureSidebarViews()
 
         let sidebarController = NSViewController()
         sidebarController.view = sidebar
@@ -363,8 +394,153 @@ final class DocumentWindowController: NSWindowController, NSToolbarDelegate, @Ma
         }
         observeLiveScroll()
         showDocumentStart(document)
+        refreshOutlineSidebar()
         refreshPageStatus()
         firstVisibleInterval = LaunchTrace.signposter.beginInterval("first.visible")
+    }
+
+    private func configureSidebarViews() {
+        sidebarMode.selectedSegment = 0
+        sidebarMode.segmentStyle = .rounded
+        sidebarMode.target = self
+        sidebarMode.action = #selector(sidebarModeChanged(_:))
+        sidebarMode.setAccessibilityLabel("Sidebar view")
+        sidebarMode.translatesAutoresizingMaskIntoConstraints = false
+        sidebarMode.isHidden = true
+
+        sidebarContent.translatesAutoresizingMaskIntoConstraints = false
+
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("OutlineTitle"))
+        column.isEditable = false
+        column.resizingMask = .autoresizingMask
+        outlineTableView.addTableColumn(column)
+        outlineTableView.headerView = nil
+        outlineTableView.style = .sourceList
+        outlineTableView.backgroundColor = .clear
+        outlineTableView.rowSizeStyle = .default
+        outlineTableView.dataSource = self
+        outlineTableView.delegate = self
+        outlineTableView.target = self
+        outlineTableView.action = #selector(outlineRowClicked(_:))
+
+        outlineScrollView.documentView = outlineTableView
+        outlineScrollView.drawsBackground = false
+        outlineScrollView.hasVerticalScroller = true
+        outlineScrollView.autohidesScrollers = true
+        outlineScrollView.borderType = .noBorder
+        outlineScrollView.translatesAutoresizingMaskIntoConstraints = false
+        outlineScrollView.isHidden = true
+
+        sidebar.addSubview(sidebarMode)
+        sidebar.addSubview(sidebarContent)
+        sidebarContent.addSubview(outlineScrollView)
+
+        let topToMode = sidebarContent.topAnchor.constraint(equalTo: sidebarMode.bottomAnchor, constant: 8)
+        let topToEdge = sidebarContent.topAnchor.constraint(equalTo: sidebar.safeAreaLayoutGuide.topAnchor, constant: 8)
+        sidebarContentTopToMode = topToMode
+        sidebarContentTopToEdge = topToEdge
+
+        NSLayoutConstraint.activate([
+            sidebarMode.topAnchor.constraint(equalTo: sidebar.safeAreaLayoutGuide.topAnchor, constant: 8),
+            sidebarMode.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 8),
+            sidebarMode.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -8),
+            topToEdge,
+            sidebarContent.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 8),
+            sidebarContent.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -8),
+            sidebarContent.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor, constant: -8),
+            outlineScrollView.leadingAnchor.constraint(equalTo: sidebarContent.leadingAnchor),
+            outlineScrollView.trailingAnchor.constraint(equalTo: sidebarContent.trailingAnchor),
+            outlineScrollView.topAnchor.constraint(equalTo: sidebarContent.topAnchor),
+            outlineScrollView.bottomAnchor.constraint(equalTo: sidebarContent.bottomAnchor),
+        ])
+    }
+
+    private func collectOutlineEntries(from root: PDFOutline, depth: Int, into entries: inout [OutlineEntry]) {
+        for index in 0..<root.numberOfChildren {
+            guard let child = root.child(at: index) else {
+                continue
+            }
+            entries.append(OutlineEntry(outline: child, depth: depth))
+            if child.numberOfChildren > 0 {
+                collectOutlineEntries(from: child, depth: depth + 1, into: &entries)
+            }
+        }
+    }
+
+    private func refreshOutlineSidebar() {
+        var collected: [OutlineEntry] = []
+        if let root = pdfView.document?.outlineRoot {
+            collectOutlineEntries(from: root, depth: 0, into: &collected)
+        }
+        outlineEntries = collected
+        let hasOutline = !outlineEntries.isEmpty
+        sidebarMode.isHidden = !hasOutline
+        sidebarContentTopToMode?.isActive = hasOutline
+        sidebarContentTopToEdge?.isActive = !hasOutline
+        if !hasOutline {
+            sidebarMode.selectedSegment = 0
+        }
+        outlineTableView.reloadData()
+        updateSidebarVisibility()
+    }
+
+    @objc private func sidebarModeChanged(_: NSObject?) {
+        updateSidebarVisibility()
+    }
+
+    private func updateSidebarVisibility() {
+        let showingContents = !sidebarMode.isHidden && sidebarMode.selectedSegment == 1
+        outlineScrollView.isHidden = !showingContents
+        thumbnailView?.isHidden = showingContents
+    }
+
+    @objc private func outlineRowClicked(_: NSObject?) {
+        let row = outlineTableView.clickedRow >= 0 ? outlineTableView.clickedRow : outlineTableView.selectedRow
+        guard row >= 0, row < outlineEntries.count else {
+            return
+        }
+        let outline = outlineEntries[row].outline
+        if let destination = outline.destination {
+            if let page = destination.page {
+                preferredNavigationPageIndex = pdfView.document?.index(for: page)
+            }
+            pdfView.go(to: destination)
+        } else if let action = outline.action as? PDFActionGoTo {
+            if let page = action.destination.page {
+                preferredNavigationPageIndex = pdfView.document?.index(for: page)
+            }
+            pdfView.go(to: action.destination)
+        }
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        outlineEntries.count
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard row >= 0, row < outlineEntries.count else {
+            return nil
+        }
+        let entry = outlineEntries[row]
+        let identifier = NSUserInterfaceItemIdentifier("OutlineCell")
+        let cell = (tableView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView) ?? {
+            let cell = NSTableCellView()
+            cell.identifier = identifier
+            let label = NSTextField(labelWithString: "")
+            label.lineBreakMode = .byTruncatingTail
+            label.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(label)
+            cell.textField = label
+            NSLayoutConstraint.activate([
+                label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
+                label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
+                label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            ])
+            return cell
+        }()
+        let indent = String(repeating: "  ", count: min(entry.depth, 6))
+        cell.textField?.stringValue = indent + (entry.outline.label ?? "")
+        return cell
     }
 
     private func showDocumentStart(_ document: PDFDocument) {
@@ -390,19 +566,20 @@ final class DocumentWindowController: NSWindowController, NSToolbarDelegate, @Ma
         thumbnails.maximumNumberOfColumns = 1
         thumbnails.allowsDragging = false
         thumbnails.allowsMultipleSelection = false
-        thumbnails.backgroundColor = NSColor.unemphasizedSelectedContentBackgroundColor.withAlphaComponent(0.15)
+        thumbnails.backgroundColor = .clear
         thumbnails.translatesAutoresizingMaskIntoConstraints = false
-        sidebar.addSubview(thumbnails)
+        sidebarContent.addSubview(thumbnails)
 
         NSLayoutConstraint.activate([
-            thumbnails.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 8),
-            thumbnails.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -8),
-            thumbnails.topAnchor.constraint(equalTo: sidebar.safeAreaLayoutGuide.topAnchor, constant: 8),
-            thumbnails.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor, constant: -8),
+            thumbnails.leadingAnchor.constraint(equalTo: sidebarContent.leadingAnchor),
+            thumbnails.trailingAnchor.constraint(equalTo: sidebarContent.trailingAnchor),
+            thumbnails.topAnchor.constraint(equalTo: sidebarContent.topAnchor),
+            thumbnails.bottomAnchor.constraint(equalTo: sidebarContent.bottomAnchor),
         ])
 
         thumbnails.pdfView = pdfView
         thumbnailView = thumbnails
+        updateSidebarVisibility()
         LaunchTrace.signposter.endInterval("sidebar.ready", interval)
     }
 
@@ -499,7 +676,7 @@ final class DocumentWindowController: NSWindowController, NSToolbarDelegate, @Ma
         let number = document.index(for: page) + 1
         let label = page.label?.trimmingCharacters(in: .whitespacesAndNewlines)
         let suffix = if let label, !label.isEmpty, label != String(number) {
-            "of \(document.pageCount) · \(label)"
+            "of \(document.pageCount) (\(label))"
         } else {
             "of \(document.pageCount)"
         }
@@ -595,6 +772,8 @@ final class DocumentWindowController: NSWindowController, NSToolbarDelegate, @Ma
             return pageField?.window != nil
         case #selector(nextFindResult(_:)), #selector(previousFindResult(_:)):
             return documentSearch.hasResults
+        case #selector(rotateRight(_:)):
+            return pdfView.document != nil
         default:
             return true
         }
@@ -602,11 +781,11 @@ final class DocumentWindowController: NSWindowController, NSToolbarDelegate, @Ma
 
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleNavigator, .openDocument, .previousPage, .pageStatus, .nextPage, .zoomOut, .zoomIn, .fitPage, .flexibleSpace]
+        [.toggleNavigator, .openDocument, .findDocument, .rotateRight, .previousPage, .pageStatus, .nextPage, .zoomOut, .zoomIn, .fitPage, .flexibleSpace]
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleNavigator, .openDocument, .flexibleSpace, .previousPage, .pageStatus, .nextPage, .flexibleSpace, .zoomOut, .zoomIn, .fitPage]
+        [.toggleNavigator, .openDocument, .flexibleSpace, .previousPage, .pageStatus, .nextPage, .flexibleSpace, .findDocument, .rotateRight, .zoomOut, .zoomIn, .fitPage]
     }
 
     func toolbar(
@@ -619,6 +798,10 @@ final class DocumentWindowController: NSWindowController, NSToolbarDelegate, @Ma
             actionItem(itemIdentifier, label: "Sidebar", symbol: "sidebar.left", action: #selector(toggleSidebar(_:)))
         case .openDocument:
             actionItem(itemIdentifier, label: "Open", symbol: "folder", action: #selector(presentOpenPanel(_:)))
+        case .findDocument:
+            actionItem(itemIdentifier, label: "Find", symbol: "magnifyingglass", action: #selector(findWords(_:)))
+        case .rotateRight:
+            actionItem(itemIdentifier, label: "Rotate", symbol: "rotate.right", action: #selector(rotateRight(_:)))
         case .previousPage:
             actionItem(itemIdentifier, label: "Previous Page", symbol: "chevron.up", action: #selector(previousPage(_:)))
         case .pageStatus:
@@ -695,6 +878,8 @@ final class DocumentWindowController: NSWindowController, NSToolbarDelegate, @Ma
 private extension NSToolbarItem.Identifier {
     static let toggleNavigator = Self("PDFGoat.toggleNavigator")
     static let openDocument = Self("PDFGoat.openDocument")
+    static let findDocument = Self("PDFGoat.findDocument")
+    static let rotateRight = Self("PDFGoat.rotateRight")
     static let previousPage = Self("PDFGoat.previousPage")
     static let pageStatus = Self("PDFGoat.pageStatus")
     static let nextPage = Self("PDFGoat.nextPage")

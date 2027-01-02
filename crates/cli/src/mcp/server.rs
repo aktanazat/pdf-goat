@@ -25,12 +25,13 @@ use crate::reply;
 
 const INSTRUCTIONS: &str = "\
 pdf-goat reads, searches, renders, edits, fills, signs, redacts, OCRs, converts, compares \
-and optimizes PDFs. Use `capabilities` to find a command and its arguments, `run` to run \
-it, `render` to look at a page.
+and optimizes PDFs. Use `capabilities` to find a command and its arguments, `inspect` for \
+read-only inspection/search/text/verify commands, `run` for write/edit/export commands, and \
+`render` to look at a page.
 
 Paths are absolute. A change never touches its input; it writes the file named by `-o`. \
-Before reporting a change, read the output back through another command (text, search, \
-form list, security verify, compare) and look at the changed region with render.
+Before reporting a change, read the output back through `inspect` (text, search, \
+form list, security verify, compare-text) and look at the changed region with render.
 
 Coordinates are PDF points from the top-left, y down. Search rects, the --at and --rect \
 of edit add-text, the --rect of edit add-image, annotate, form create, links add and \
@@ -38,6 +39,30 @@ security sign, and render's marks are measured on the unrotated crop box, /Rotat
 ignored; add-text and add-image return the bbox they used in that frame. Render's clip is \
 measured on the page as displayed, rotation applied. The two frames agree only on a page \
 without /Rotate (inspect reports rotation).";
+
+const INSPECT: &str = "\
+Run a read-only pdf-goat inspection command without modifying files. Allowed commands: \
+`info`, `inspect`, `count`, `text`, `search`, `preflight`, `form list`, `bookmarks list`, \
+`links list`, `attachments list`, `security verify`, `compare-text`, `metadata`, \
+`accessibility check`, `jobs`. Refuses `-o` / `--output` flags.";
+
+const READ_ONLY_COMMANDS: &[&str] = &[
+    "info",
+    "inspect",
+    "count",
+    "text",
+    "search",
+    "preflight",
+    "form list",
+    "bookmarks list",
+    "links list",
+    "attachments list",
+    "security verify",
+    "compare-text",
+    "metadata",
+    "accessibility check",
+    "jobs",
+];
 
 const CAPABILITIES: &str = "\
 Describe pdf-goat's commands as JSON. Without `selector`: every command family and \
@@ -209,6 +234,33 @@ fn run_args(RunArgs { command, args }: RunArgs) -> Vec<OsString> {
         .collect()
 }
 
+fn inspect_args(RunArgs { command, args }: RunArgs) -> Result<Vec<OsString>, String> {
+    let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !READ_ONLY_COMMANDS.contains(&normalized.as_str()) {
+        return Err(format!(
+            "inspect only allows read-only commands ({}); use `run` for `{normalized}`",
+            READ_ONLY_COMMANDS.join(", ")
+        ));
+    }
+    let extra = args.unwrap_or_default();
+    let end = extra.iter().position(|a| a == "--").unwrap_or(extra.len());
+    for token in &extra[..end] {
+        if token == "-o"
+            || token == "--output"
+            || token.starts_with("-o=")
+            || token.starts_with("--output=")
+        {
+            return Err(format!(
+                "inspect refuses output flag `{token}`; use `run` to write files"
+            ));
+        }
+    }
+    Ok(run_args(RunArgs {
+        command: normalized,
+        args: Some(extra),
+    }))
+}
+
 fn parse<T: DeserializeOwned>(arguments: JsonObject) -> Result<T, String> {
     serde_json::from_value(Value::Object(arguments))
         .map_err(|error| format!("invalid arguments: {error}"))
@@ -242,6 +294,34 @@ fn tools() -> Vec<Tool> {
         .with_annotations(
             ToolAnnotations::new()
                 .read_only(true)
+                .destructive(false)
+                .idempotent(true)
+                .open_world(false),
+        ),
+        Tool::new(
+            "inspect",
+            INSPECT,
+            object(json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "a read-only command path, for example `info`, `search`, `text`, or `form list`",
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "the rest of the command line, one token per item (no -o/--output)",
+                    },
+                },
+                "required": ["command"],
+                "additionalProperties": false,
+            })),
+        )
+        .with_annotations(
+            ToolAnnotations::new()
+                .read_only(true)
+                .destructive(false)
                 .idempotent(true)
                 .open_world(false),
         ),
@@ -295,6 +375,7 @@ fn tools() -> Vec<Tool> {
         .with_annotations(
             ToolAnnotations::new()
                 .read_only(true)
+                .destructive(false)
                 .idempotent(true)
                 .open_world(false),
         ),
@@ -331,6 +412,7 @@ impl ServerHandler for Server {
             "capabilities" => {
                 parse(arguments).map(|args: CapabilitiesArgs| capabilities_args(args.selector))
             }
+            "inspect" => parse(arguments).and_then(inspect_args),
             "run" => parse(arguments).map(run_args),
             "render" => parse(arguments).map(|args| self.render_args(args)),
             unknown => {
@@ -409,7 +491,7 @@ impl ServerHandler for Server {
             ));
         }
         let text = match json {
-            Some(value) => value.to_string(),
+            Some(value) => serde_json::to_string(&value).unwrap_or_else(|_| value.to_string()),
             None => String::from_utf8_lossy(&finished.stdout).into_owned(),
         };
         Ok(ReadResourceResult::new(vec![

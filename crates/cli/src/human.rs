@@ -5,7 +5,7 @@ use std::fmt::Write;
 use goat_common::GoatError;
 use goat_common::output::human_size;
 use goat_common::paths::name;
-use goat_common::py::{repr_str, rstrip, str_value, truthy};
+use goat_common::py::{rstrip, str_value, truthy};
 use serde_json::{Map, Value};
 
 /// The result rendered for a terminal, one `\n` after each line.
@@ -159,12 +159,13 @@ fn info(result: &Map<String, Value>, out: &mut Out) -> Result<(), GoatError> {
         size(result, "file_size_bytes")?
     ));
     out.line(format_args!("encrypted   {}", field(result, "encrypted")?));
+    let form_fields = field(result, "form_field_count")?;
     out.line(format_args!(
-        "has_forms   {} ({} fields)",
+        "forms       {} ({form_fields} {})",
         field(result, "has_forms")?,
-        field(result, "form_field_count")?
+        plural(&form_fields, "field", "fields")
     ));
-    out.line(format_args!("has_text    {}", field(result, "has_text")?));
+    out.line(format_args!("text        {}", field(result, "has_text")?));
     let sizes = list(result, "page_sizes_pt")?
         .iter()
         .map(|size| {
@@ -176,7 +177,7 @@ fn info(result: &Map<String, Value>, out: &mut Out) -> Result<(), GoatError> {
             ))
         })
         .collect::<Result<Vec<_>, GoatError>>()?;
-    out.line(format_args!("page_sizes  {}", sizes.join(", ")));
+    out.line(format_args!("page sizes  {}", sizes.join(", ")));
     let metadata = get(result, "metadata")?;
     if truthy(metadata) {
         out.line(format_args!("metadata"));
@@ -223,7 +224,8 @@ fn text(result: &Map<String, Value>, out: &mut Out) -> Result<(), GoatError> {
 }
 
 fn search(result: &Map<String, Value>, out: &mut Out) -> Result<(), GoatError> {
-    out.line(format_args!("{} hit(s)", field(result, "count")?));
+    let count = field(result, "count")?;
+    out.line(format_args!("{count} {}", plural(&count, "hit", "hits")));
     for hit in list(result, "hits")? {
         let hit = object(hit)?;
         out.line(format_args!(
@@ -240,9 +242,10 @@ fn search(result: &Map<String, Value>, out: &mut Out) -> Result<(), GoatError> {
 }
 
 fn form_list(result: &Map<String, Value>, out: &mut Out) -> Result<(), GoatError> {
+    let count = field(result, "field_count")?;
     out.line(format_args!(
-        "{} form widget(s):",
-        field(result, "field_count")?
+        "{count} form {}:",
+        plural(&count, "widget", "widgets")
     ));
     for item in list(result, "fields")? {
         let item = object(item)?;
@@ -338,9 +341,13 @@ impl Out {
     }
 }
 
+fn plural<'a>(count: &str, singular: &'a str, plural: &'a str) -> &'a str {
+    if count == "1" { singular } else { plural }
+}
+
 fn get<'r>(map: &'r Map<String, Value>, key: &str) -> Result<&'r Value, GoatError> {
     map.get(key)
-        .ok_or_else(|| GoatError::exception("KeyError", repr_str(key)))
+        .ok_or_else(|| GoatError::message(format!("missing '{key}' field in output")))
 }
 
 /// `str(result[key])`.
@@ -351,14 +358,14 @@ fn field(map: &Map<String, Value>, key: &str) -> Result<String, GoatError> {
 fn object(value: &Value) -> Result<&Map<String, Value>, GoatError> {
     match value {
         Value::Object(map) => Ok(map),
-        other => Err(not_subscriptable(other)),
+        other => Err(expected_type("object", other)),
     }
 }
 
 fn items(value: &Value) -> Result<&[Value], GoatError> {
     match value {
         Value::Array(items) => Ok(items),
-        other => Err(not_subscriptable(other)),
+        other => Err(expected_type("array", other)),
     }
 }
 
@@ -370,7 +377,7 @@ fn first(map: &Map<String, Value>, key: &str) -> Result<String, GoatError> {
     list(map, key)?
         .first()
         .map(str_value)
-        .ok_or_else(|| GoatError::exception("IndexError", "list index out of range"))
+        .ok_or_else(|| GoatError::message(format!("'{key}' list is empty")))
 }
 
 fn joined(map: &Map<String, Value>, key: &str) -> Result<String, GoatError> {
@@ -386,23 +393,17 @@ fn length(value: &Value) -> Result<usize, GoatError> {
         Value::Array(items) => Ok(items.len()),
         Value::Object(map) => Ok(map.len()),
         Value::String(text) => Ok(text.chars().count()),
-        other => Err(GoatError::exception(
-            "TypeError",
-            format!("object of type '{}' has no len()", type_name(other)),
-        )),
+        other => Err(GoatError::message(format!(
+            "cannot measure length of {}",
+            type_name(other)
+        ))),
     }
 }
 
 fn integer(value: &Value) -> Result<i64, GoatError> {
-    value.as_i64().ok_or_else(|| {
-        GoatError::exception(
-            "TypeError",
-            format!(
-                "unsupported operand type(s) for +: '{}' and 'int'",
-                type_name(value)
-            ),
-        )
-    })
+    value
+        .as_i64()
+        .ok_or_else(|| expected_type("integer", value))
 }
 
 /// `human_size(result[key])`.
@@ -410,21 +411,102 @@ fn size(map: &Map<String, Value>, key: &str) -> Result<String, GoatError> {
     integer(get(map, key)?).map(human_size)
 }
 
-fn not_subscriptable(value: &Value) -> GoatError {
-    GoatError::exception(
-        "TypeError",
-        format!("'{}' object is not subscriptable", type_name(value)),
-    )
+fn expected_type(expected: &str, value: &Value) -> GoatError {
+    GoatError::message(format!("expected {expected}, got {}", type_name(value)))
 }
 
 fn type_name(value: &Value) -> &'static str {
     match value {
-        Value::Null => "NoneType",
-        Value::Bool(_) => "bool",
-        Value::Number(number) if number.is_f64() => "float",
-        Value::Number(_) => "int",
-        Value::String(_) => "str",
-        Value::Array(_) => "list",
-        Value::Object(_) => "dict",
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(number) if number.is_f64() => "number",
+        Value::Number(_) => "integer",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render;
+    use serde_json::{Map, Value, json};
+
+    fn as_map(value: Value) -> Map<String, Value> {
+        value.as_object().expect("object").clone()
+    }
+
+    #[test]
+    fn info_uses_plain_labels_and_singular_plural_fields() {
+        let rendered = render(&as_map(json!({
+            "verb": "info",
+            "inputs": ["/tmp/doc.pdf"],
+            "pages": 2,
+            "file_size_bytes": 1024,
+            "encrypted": false,
+            "has_forms": true,
+            "form_field_count": 1,
+            "has_text": true,
+            "page_sizes_pt": [{ "width": 612, "height": 792 }],
+            "metadata": {}
+        })))
+        .expect("render info");
+        assert!(rendered.contains("forms       True (1 field)\n"), "{rendered}");
+        assert!(rendered.contains("text        True\n"), "{rendered}");
+        assert!(rendered.contains("page sizes  612x792pt\n"), "{rendered}");
+        assert!(!rendered.contains("has_forms"), "{rendered}");
+        assert!(!rendered.contains("has_text"), "{rendered}");
+        assert!(!rendered.contains("page_sizes"), "{rendered}");
+    }
+
+    #[test]
+    fn search_and_form_list_pluralize_naturally() {
+        let one_hit = render(&as_map(json!({
+            "verb": "search",
+            "count": 1,
+            "hits": [],
+            "truncated": false
+        })))
+        .expect("render 1 hit");
+        assert_eq!(one_hit, "1 hit\n");
+
+        let two_hits = render(&as_map(json!({
+            "verb": "search",
+            "count": 2,
+            "hits": [],
+            "truncated": false
+        })))
+        .expect("render 2 hits");
+        assert_eq!(two_hits, "2 hits\n");
+
+        let one_widget = render(&as_map(json!({
+            "verb": "form-list",
+            "field_count": 1,
+            "fields": []
+        })))
+        .expect("render 1 widget");
+        assert_eq!(one_widget, "1 form widget:\n");
+
+        let zero_widgets = render(&as_map(json!({
+            "verb": "form-list",
+            "field_count": 0,
+            "fields": []
+        })))
+        .expect("render 0 widgets");
+        assert_eq!(zero_widgets, "0 form widgets:\n");
+    }
+
+    #[test]
+    fn malformed_output_uses_plain_error_messages() {
+        let err = render(&as_map(json!({ "verb": "search" }))).expect_err("missing count");
+        let text = err.envelope_text();
+        assert_eq!(text, "missing 'count' field in output");
+        assert!(!text.contains("KeyError"));
+
+        let err = render(&as_map(json!({ "verb": "search", "count": 1, "hits": 42 })))
+            .expect_err("non-array hits");
+        let text = err.envelope_text();
+        assert_eq!(text, "expected array, got integer");
+        assert!(!text.contains("TypeError"));
     }
 }

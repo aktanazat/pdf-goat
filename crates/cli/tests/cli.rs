@@ -1439,7 +1439,7 @@ fn plain_prints_the_text_alone_and_output_flags_stand_anywhere() {
         .output()
         .expect("run pdf-goat");
     let text = String::from_utf8(plain.stdout).expect("UTF-8");
-    assert!(text.starts_with("1 hit(s)\n  p1  ["), "{text}");
+    assert!(text.starts_with("1 hit\n  p1  ["), "{text}");
     assert!(text.ends_with("]  one hit here\n"), "{text}");
     let late = Command::new(env!("CARGO_BIN_EXE_pdf-goat"))
         .args(["count", &source, "--agent"])
