@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS pages (
     row_bytes INTEGER NOT NULL,
     PRIMARY KEY(document_id, form, page_index)
 );
+CREATE INDEX IF NOT EXISTS idx_documents_last_used ON documents(last_used, id);
 ";
 
 /// A document's disposable identity: size, modification time, and a BLAKE2b-512 digest of
@@ -410,6 +411,7 @@ impl Cache {
             [],
             |row| row.get::<_, i64>(0),
         )?);
+        let mut evicted = false;
         while total > i128::from(self.cap_bytes) {
             let oldest = transaction
                 .query_row(
@@ -423,8 +425,13 @@ impl Cache {
             };
             transaction.execute("DELETE FROM documents WHERE id=?", [&id])?;
             total -= i128::from(bytes);
+            evicted = true;
         }
-        transaction.commit()
+        transaction.commit()?;
+        if evicted {
+            let _ = connection.execute_batch("PRAGMA incremental_vacuum(200);");
+        }
+        Ok(())
     }
 }
 
@@ -437,8 +444,9 @@ fn connect(path: &Path) -> Option<Connection> {
     connection
         .execute_batch(
             "PRAGMA busy_timeout=2000;
+             PRAGMA auto_vacuum=INCREMENTAL;
              PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=OFF;
+             PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;",
         )
         .ok()?;

@@ -197,3 +197,27 @@ fn a_write_past_the_budget_evicts_the_older_document() {
         .expect("row bytes");
     assert!(stored <= cap, "{stored} > {cap}");
 }
+
+#[test]
+fn cache_enables_incremental_auto_vacuum_and_last_used_index() {
+    let (_dir, path) = cache_file();
+    let cache = Cache::open(&path, ROOMY);
+    assert!(cache.enabled());
+    let conn = Connection::open(&path).expect("open");
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("journal_mode");
+    assert_eq!(mode.to_lowercase(), "wal");
+    let auto_vacuum: i64 = conn
+        .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+        .expect("auto_vacuum");
+    assert_eq!(auto_vacuum, 2, "expected INCREMENTAL auto_vacuum (2)");
+    let has_idx: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='idx_documents_last_used'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("index check");
+    assert_eq!(has_idx, 1);
+}

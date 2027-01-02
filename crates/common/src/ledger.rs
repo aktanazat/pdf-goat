@@ -13,6 +13,15 @@ use crate::py::{json_compact, repr_bytes, repr_str};
 /// The ledger file inside the state directory.
 pub const LEDGER_FILE: &str = "ledger.db";
 
+/// Maximum rows retained in `jobs` when periodic retention pruning runs.
+const MAX_LEDGER_ROWS: i64 = 10_000;
+/// Run retention pruning once every N recorded jobs to amortize scans.
+const PRUNE_INTERVAL: i64 = 100;
+
+const PRAGMAS: &str = "PRAGMA busy_timeout=5000;
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;";
+
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS jobs(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts TEXT NOT NULL,
@@ -44,6 +53,7 @@ pub struct Job<'a> {
 fn open(home: &Path) -> Result<Connection, GoatError> {
     mkdir_parents(home)?;
     let connection = Connection::open(home.join(LEDGER_FILE)).map_err(sql_error)?;
+    connection.execute_batch(PRAGMAS).map_err(sql_error)?;
     connection.execute_batch(SCHEMA).map_err(sql_error)?;
     Ok(connection)
 }
@@ -66,7 +76,21 @@ pub fn record_job(home: &Path, job: &Job<'_>) -> Result<i64, GoatError> {
             ],
         )
         .map_err(sql_error)?;
-    Ok(connection.last_insert_rowid())
+    let id = connection.last_insert_rowid();
+    if id % PRUNE_INTERVAL == 0 {
+        let _ = prune_old_jobs(&connection, MAX_LEDGER_ROWS);
+    }
+    Ok(id)
+}
+
+/// Deletes rows beyond the newest `max_rows` or older than 90 days.
+fn prune_old_jobs(connection: &Connection, max_rows: i64) -> rusqlite::Result<usize> {
+    connection.execute(
+        "DELETE FROM jobs \
+         WHERE id <= COALESCE((SELECT id FROM jobs ORDER BY id DESC LIMIT 1 OFFSET ?), -1) \
+            OR ts < strftime('%Y-%m-%dT%H:%M:%S','now','localtime','-90 days')",
+        params![max_rows],
+    )
 }
 
 /// `cmd_jobs`: the newest `limit` rows, newest first; a negative limit lists every row.
@@ -223,4 +247,43 @@ fn count_key(key: &str, result: &Map<String, Value>) -> String {
         .iter()
         .find(|(name, _)| *name == key)
         .map_or_else(|| format!("{key}_count"), |(_, count)| (*count).to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ledger_opens_in_wal_mode_and_prunes_old_rows() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let empty = json!({});
+        let job = Job {
+            verb: "count",
+            status: "success",
+            inputs: &empty,
+            outputs: &empty,
+            detail: &empty,
+            message: None,
+            duration_ms: 1,
+        };
+        let id = record_job(dir.path(), &job).expect("record");
+        assert_eq!(id, 1);
+
+        let conn = open(dir.path()).expect("open");
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .expect("journal_mode");
+        assert_eq!(mode.to_lowercase(), "wal");
+
+        for _ in 0..5 {
+            record_job(dir.path(), &job).expect("record");
+        }
+        let removed = prune_old_jobs(&conn, 3).expect("prune");
+        assert_eq!(removed, 3);
+        let remaining: i64 = conn
+            .query_row("SELECT count(*) FROM jobs", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(remaining, 3);
+    }
 }
